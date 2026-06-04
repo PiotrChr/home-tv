@@ -124,7 +124,7 @@ jobs:
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
-          : "${NOMAD_ADDR:=http://192.168.1.119:4646}"
+          : "${NOMAD_ADDR:=http://127.0.0.1:4646}"
           : "${HOME_TV_NOMAD_NODE_CLASS_REGEX:=nas}"
           : "${IMAGE_NAME:=pchrusciel/home-tv}"
           : "${REGISTRY:=192.168.1.119:3001}"
@@ -143,5 +143,32 @@ jobs:
           export HOME_TV_IMAGE
           export HOME_TV_FORCE_PULL
 
-          scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl
-          nomad job run /tmp/home-tv.nomad.hcl
+          deploy_env_file="$PWD/.gitea-deploy.env"
+          rm -f "$deploy_env_file"
+          trap 'rm -f "$deploy_env_file"' EXIT
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const lines = [];
+          for (const key of Object.keys(process.env).sort()) {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+              continue;
+            }
+            const value = process.env[key] ?? "";
+            if (value.includes("\n")) {
+              continue;
+            }
+            lines.push(`${key}=${value.replace(/\r/g, "")}`);
+          }
+
+          fs.writeFileSync(".gitea-deploy.env", `${lines.join("\n")}\n`, { mode: 0o600 });
+          NODE
+
+          docker run --rm \
+            --network host \
+            --volumes-from "$(hostname)" \
+            --env-file "$deploy_env_file" \
+            -w "$PWD" \
+            192.168.1.119:3001/pchrusciel/deploy-toolkit:latest \
+            sh -c 'scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl && nomad job run /tmp/home-tv.nomad.hcl'
