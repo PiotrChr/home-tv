@@ -82,7 +82,7 @@ class OpenSubtitlesClient:
     async def _ensure_login(self) -> None:
         if self._token or not (self.settings.opensubtitles_username and self.settings.opensubtitles_password):
             return
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
             response = await client.post(
                 f"{self._base_url}/login",
                 headers=self._headers(bearer=False),
@@ -115,7 +115,7 @@ class OpenSubtitlesClient:
             params["season_number"] = context["season_number"]
         if context.get("episode_number"):
             params["episode_number"] = context["episode_number"]
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             response = await client.get(
                 f"{self._base_url}/subtitles",
                 headers=self._headers(),
@@ -151,7 +151,7 @@ class OpenSubtitlesClient:
         if not self.configured:
             raise RuntimeError("OpenSubtitles is not configured")
         await self._ensure_login()
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             response = await client.post(
                 f"{self._base_url}/download",
                 headers=self._headers(),
@@ -200,7 +200,7 @@ class SubdlClient:
             params["season_number"] = context["season_number"]
         if context.get("episode_number"):
             params["episode_number"] = context["episode_number"]
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             response = await client.get(f"{self._base_url}/subtitles", params=params)
             response.raise_for_status()
             data = response.json()
@@ -235,7 +235,7 @@ class SubdlClient:
         url = file_id if file_id.startswith("http") else f"{self._download_base_url}/{file_id.lstrip('/')}"
         separator = "&" if "?" in url else "?"
         url_with_key = f"{url}{separator}{urlencode({'api_key': self.settings.subdl_api_key})}"
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             response = await client.get(url_with_key, headers={"x-api-key": self.settings.subdl_api_key})
             response.raise_for_status()
             body = response.content

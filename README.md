@@ -97,6 +97,7 @@ to the deployed NAS values:
 | --- | --- |
 | `REGISTRY_USERNAME` | `pchrusciel` |
 | `IMAGE_NAME` | `pchrusciel/home-tv` |
+| `PYTHON_BASE_IMAGE` | `git.home:3001/pchrusciel/deploy-toolkit:latest` in the Gitea workflow; `python:3.12-slim` for generic local Docker builds |
 | `NOMAD_ADDR` | `http://127.0.0.1:4646` |
 | `HOME_TV_NOMAD_JOB_NAME` | `home-tv` |
 | `HOME_TV_NOMAD_DATACENTER` | `home` |
@@ -167,5 +168,12 @@ mark duplicate movie rows so they do not appear as duplicate cards.
   OMDb for IMDb/Rotten Tomatoes/Metacritic-style ratings and stores them on the
   media row. Without it, Home TV displays the critic/audience ratings already
   imported from Plex.
+- `PYTHON_BASE_IMAGE`: optional build-time base image override. Defaults to
+  `python:3.12-slim`.
 
 Do not commit real keys to this repo. Keep deployment keys in `nas-server/.env`.
+
+The home Gitea workflow defaults `PYTHON_BASE_IMAGE` to the internal
+`deploy-toolkit` image so deploys do not depend on Docker Hub DNS. For public or
+generic local Docker builds, leave the Dockerfile default (`python:3.12-slim`) or
+set `PYTHON_BASE_IMAGE` to your own mirrored Python base.

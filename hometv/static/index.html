@@ -194,6 +194,20 @@
     </main>
 
     <div id="resume-bar" class="resume-bar hidden" role="region" aria-label="Resume playback"></div>
+    <div id="mini-player" class="mini-player hidden" role="region" aria-label="Mini player">
+      <div id="mini-player-stage" class="mini-player-stage"></div>
+      <div class="mini-player-overlay">
+        <button id="mini-player-restore" class="mini-player-copy" type="button" title="Restore player" aria-label="Restore player">
+          <strong id="mini-player-title"></strong>
+          <small id="mini-player-meta"></small>
+        </button>
+        <div class="mini-player-actions">
+          <button id="mini-player-restore-control" class="icon-button" type="button" title="Restore player" aria-label="Restore player"><i data-lucide="maximize"></i></button>
+          <button id="mini-player-play" class="icon-button" type="button" title="Play or pause" aria-label="Play or pause"><i data-lucide="play"></i></button>
+          <button id="mini-player-close" class="icon-button" type="button" title="Stop playback" aria-label="Stop playback"><i data-lucide="x"></i></button>
+        </div>
+      </div>
+    </div>
 
     <dialog id="media-detail-dialog" class="media-detail-dialog">
       <section id="media-detail-content" class="media-detail-content"></section>
@@ -209,7 +223,7 @@
             </div>
             <button id="close-player" class="icon-button" aria-label="Close"><i data-lucide="x"></i></button>
           </div>
-          <div class="player-stage">
+          <div id="player-stage" class="player-stage">
             <video id="video-player" playsinline class="hidden"></video>
             <div id="audio-stage" class="audio-stage hidden"></div>
             <audio id="audio-player" class="hidden"></audio>

@@ -1,4 +1,5 @@
-FROM python:3.12-slim
+ARG PYTHON_BASE_IMAGE=python:3.12-slim
+FROM ${PYTHON_BASE_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,13 +13,25 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN if ! command -v python3 >/dev/null 2>&1; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends python3 python3-venv \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi \
+    && if ! python3 -m venv /opt/venv >/tmp/home-tv-venv.log 2>&1; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends python3-venv \
+      && rm -rf /var/lib/apt/lists/* \
+      && python3 -m venv /opt/venv; \
+    fi \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+ENV PATH="/opt/venv/bin:$PATH"
 
 COPY hometv ./hometv
 
-RUN mkdir -p /data && useradd -u 1000 -m appuser && chown -R appuser:appuser /data /app
-USER appuser
+RUN mkdir -p /data && chown -R 1000:1000 /data /app /opt/venv
+USER 1000:1000
 
 EXPOSE 8099
 CMD ["sh", "-c", "uvicorn hometv.app:app --host ${HOME_TV_HOST:-0.0.0.0} --port ${HOME_TV_PORT:-8099}"]
-

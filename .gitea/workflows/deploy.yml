@@ -10,6 +10,7 @@ env:
   GITEA_SERVER_URL: http://192.168.1.119:3001
   REGISTRY: 192.168.1.119:3001
   IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+  PYTHON_BASE_IMAGE: ${{ vars.PYTHON_BASE_IMAGE }}
   REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME }}
   NOMAD_ADDR: ${{ vars.NOMAD_ADDR }}
   HOME_TV_NOMAD_JOB_NAME: ${{ vars.HOME_TV_NOMAD_JOB_NAME }}
@@ -73,16 +74,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker build --network host -f - . <<'DOCKERFILE'
-          FROM python:3.12-slim
-          WORKDIR /app
-          COPY pyproject.toml requirements.txt ./
-          COPY hometv ./hometv
-          COPY tests ./tests
-          RUN python -m pip install --upgrade pip \
-            && python -m pip install -e ".[test]" \
-            && python -m pytest -q
-          DOCKERFILE
+          python_bin="$(command -v python3 || command -v python || true)"
+          if [ -z "$python_bin" ]; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3 python3-venv
+            rm -rf /var/lib/apt/lists/*
+            python_bin="$(command -v python3)"
+          fi
+          if ! "$python_bin" -m venv .venv >/tmp/home-tv-venv.log 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3-venv
+            rm -rf /var/lib/apt/lists/*
+            "$python_bin" -m venv .venv
+          fi
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e ".[test]"
+          .venv/bin/python -m pytest -q
 
       - name: Build and push
         shell: bash
@@ -93,13 +100,16 @@ jobs:
           user="${REGISTRY_USERNAME:-pchrusciel}"
           image_name="${IMAGE_NAME:-pchrusciel/home-tv}"
           registry="${REGISTRY:-192.168.1.119:3001}"
+          python_base_image="${PYTHON_BASE_IMAGE:-git.home:3001/pchrusciel/deploy-toolkit:latest}"
           image="${registry}/${image_name}:${GITHUB_SHA}"
           latest="${registry}/${image_name}:latest"
 
           if [ -n "${REGISTRY_TOKEN:-}" ]; then
             printf '%s' "$REGISTRY_TOKEN" | docker login "$registry" --username "$user" --password-stdin
           fi
-          docker build --network host -t "$image" -t "$latest" .
+          DOCKER_BUILDKIT=0 docker build --network host --pull=false \
+            --build-arg "PYTHON_BASE_IMAGE=${python_base_image}" \
+            -t "$image" -t "$latest" .
           docker push "$image"
           docker push "$latest"
 

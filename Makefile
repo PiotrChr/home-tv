@@ -4,6 +4,7 @@ NAS_SERVER_DIR ?= ../nas-server
 NAS_ENV_FILE ?= $(NAS_SERVER_DIR)/.env
 ENV_FILE ?= .env
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
+PYTHON_BASE_IMAGE ?= python:3.12-slim
 IMAGE_REPOSITORY ?= home-tv
 IMAGE_TAG ?= local
 IMAGE ?= $(IMAGE_REPOSITORY):$(IMAGE_TAG)
@@ -20,10 +21,10 @@ run:
 		$(PYTHON) -m uvicorn hometv.app:app --host "$${HOME_TV_HOST:-0.0.0.0}" --port "$${HOME_TV_PORT:-8099}"'
 
 build:
-	@docker buildx build --platform "$(PLATFORM)" -t "$(IMAGE)" --load .
+	@docker buildx build --platform "$(PLATFORM)" --build-arg "PYTHON_BASE_IMAGE=$(PYTHON_BASE_IMAGE)" -t "$(IMAGE)" --load .
 
 push:
-	@docker buildx build --platform "$(PLATFORM)" -t "$(IMAGE)" --push .
+	@docker buildx build --platform "$(PLATFORM)" --build-arg "PYTHON_BASE_IMAGE=$(PYTHON_BASE_IMAGE)" -t "$(IMAGE)" --push .
 
 render-nomad:
 	@bash -lc 'set -euo pipefail; \
@@ -47,7 +48,8 @@ remote-build:
 			--exclude .git --exclude .venv --exclude .pytest_cache \
 			--exclude __pycache__ --exclude data --exclude sample \
 			-e "ssh $$ssh_key_arg" ./ "$$USER@$$HOST:$(REMOTE_DIR)/"; \
-		ssh $$ssh_key_arg "$$USER@$$HOST" "cd $(REMOTE_DIR) && sudo docker build -t $$image . && case $$image in *:*/?*) sudo docker push $$image ;; esac"'
+		python_base_image="$${PYTHON_BASE_IMAGE:-$(PYTHON_BASE_IMAGE)}"; \
+		ssh $$ssh_key_arg "$$USER@$$HOST" "cd $(REMOTE_DIR) && sudo docker build --build-arg PYTHON_BASE_IMAGE=$$python_base_image -t $$image . && case $$image in *:*/?*) sudo docker push $$image ;; esac"'
 
 nas-deploy:
 	@$(MAKE) remote-build

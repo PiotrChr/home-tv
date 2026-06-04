@@ -17,6 +17,7 @@ const state = {
   lastProgressSentAt: 0,
   playbackStarted: false,
   playerOpen: false,
+  playerMinimized: false,
   closingPlayer: false,
   startFreshPlayback: false,
   seekingPlayback: false,
@@ -138,6 +139,14 @@ function bindEvents() {
     event.preventDefault();
     closePlayer();
   });
+  el("player-dialog").addEventListener("click", (event) => {
+    if (event.target === el("player-dialog")) minimizePlayer();
+  });
+  el("mini-player-restore").addEventListener("click", restorePlayerFromMini);
+  el("mini-player-restore-control").addEventListener("click", restorePlayerFromMini);
+  el("mini-player-stage").addEventListener("click", restorePlayerFromMini);
+  el("mini-player-play").addEventListener("click", toggleCurrentPlayback);
+  el("mini-player-close").addEventListener("click", closePlayer);
   el("bar-play").addEventListener("click", toggleCurrentPlayback);
   el("bar-back").addEventListener("click", () => seekRelative(-10));
   el("bar-forward").addEventListener("click", () => seekRelative(30));
@@ -1779,11 +1788,13 @@ async function handlePlaybackEnded(player) {
 
 async function openPlayer(id, options = {}) {
   const [item, progress] = await Promise.all([api(`/api/media/${id}`), api(`/api/media/${id}/progress`)]);
+  restorePlayerElements();
   state.selected = item;
   state.selectedProgress = progress;
   state.lastProgressSentAt = 0;
   state.playbackStarted = false;
   state.playerOpen = true;
+  state.playerMinimized = false;
   state.closingPlayer = false;
   state.startFreshPlayback = Boolean(options.startFresh);
   if (item.kind === "music") {
@@ -1820,7 +1831,7 @@ async function openPlayer(id, options = {}) {
   renderMusicPlayerControls();
   updateCustomPlayerBar();
   await renderSubtitles();
-  el("player-dialog").showModal();
+  showPlayerDialog();
   startDirectPlayback();
   icons();
 }
@@ -2026,6 +2037,62 @@ function currentPlayerElement() {
   return state.selected.kind === "music" ? el("audio-player") : el("video-player");
 }
 
+function restorePlayerElements() {
+  const stage = el("player-stage");
+  const video = el("video-player");
+  const audioStage = el("audio-stage");
+  const audio = el("audio-player");
+  if (audioStage.parentElement !== stage) stage.appendChild(audioStage);
+  if (video.parentElement !== stage) stage.insertBefore(video, audioStage);
+  if (audio.parentElement !== stage) stage.appendChild(audio);
+  el("mini-player").classList.add("hidden");
+  state.playerMinimized = false;
+}
+
+function showPlayerDialog() {
+  if (!el("player-dialog").open) el("player-dialog").showModal();
+}
+
+function minimizePlayer() {
+  if (!state.playerOpen || state.playerMinimized || !state.selected) return;
+  const player = currentPlayerElement();
+  if (!player) return;
+  const stage = el("mini-player-stage");
+  stage.innerHTML = "";
+  stage.appendChild(player);
+  el("mini-player-title").textContent = displayTitle(state.selected);
+  el("mini-player-meta").textContent = metaLine(state.selected);
+  el("mini-player").classList.remove("hidden");
+  el("mini-player").classList.toggle("mini-player-audio", state.selected.kind === "music");
+  state.playerMinimized = true;
+  if (el("player-dialog").open) el("player-dialog").close();
+  updateCustomPlayerBar();
+  icons();
+}
+
+function restorePlayerFromMini() {
+  if (!state.playerOpen || !state.playerMinimized) return;
+  restorePlayerElements();
+  showPlayerDialog();
+  updateCustomPlayerBar();
+  icons();
+}
+
+function updateMiniPlayer() {
+  const mini = el("mini-player");
+  const button = el("mini-player-play");
+  if (!mini || !button || mini.classList.contains("hidden")) return;
+  const player = currentPlayerElement();
+  const icon = player && !player.paused ? "pause" : "play";
+  button.innerHTML = `<i data-lucide="${icon}"></i>`;
+  if (state.selected) {
+    const duration = player && Number.isFinite(player.duration) ? player.duration : Number(state.selected.duration_seconds || 0);
+    const position = player ? Number(player.currentTime || 0) : 0;
+    const progress = duration ? `${formatDuration(position)} / ${formatDuration(duration)}` : metaLine(state.selected);
+    el("mini-player-meta").textContent = progress;
+  }
+}
+
 function renderAudioStage(item) {
   const stage = el("audio-stage");
   const isMusic = item.kind === "music";
@@ -2075,6 +2142,7 @@ function updateCustomPlayerBar() {
   }
   volume.value = String(player.volume);
   play.innerHTML = `<i data-lucide="${player.paused ? "play" : "pause"}"></i>`;
+  updateMiniPlayer();
   icons();
 }
 
@@ -2284,33 +2352,48 @@ async function searchSubtitles(event) {
   for (const result of results.items) {
     const row = document.createElement("div");
     row.className = "subtitle-result";
-    const downloads = result.downloads ? `${result.downloads} downloads` : "downloads unknown";
+    const release = result.release || "Untitled subtitle";
+    const downloads = formatSubtitleDownloads(result.downloads);
     const trusted = result.from_trusted ? "trusted" : result.from_trusted === false ? "unverified" : "";
+    const rating = result.ratings ? `rating ${result.ratings}` : "";
+    const meta = [
+      result.provider_label || result.provider || "Provider",
+      result.language || "und",
+      downloads,
+      rating,
+      trusted,
+    ].filter(Boolean);
     row.innerHTML = `
       <div class="subtitle-result-copy">
-        <div>
-          <strong>${escapeHtml(result.release || "Subtitle")}</strong>
-          <span>${escapeHtml(result.provider_label || result.provider)} · ${escapeHtml(result.language)} · ${escapeHtml(downloads)}${trusted ? ` · ${escapeHtml(trusted)}` : ""}</span>
+        <div class="subtitle-result-meta">
+          ${meta.map((part, index) => `<span class="${index === 2 ? "subtitle-download-count" : ""}">${escapeHtml(part)}</span>`).join("")}
         </div>
+        <small class="subtitle-result-title" title="${escapeHtml(release)}">${escapeHtml(release)}</small>
       </div>
-      <button type="button"><i data-lucide="download"></i><span>Download</span></button>
+      <button type="button" class="icon-button subtitle-download-button" title="Save subtitle" aria-label="Save subtitle">
+        <i data-lucide="download"></i>
+      </button>
     `;
     const button = row.querySelector("button");
     button.addEventListener("click", async () => {
       button.disabled = true;
-      button.innerHTML = '<i data-lucide="loader-circle"></i><span>Saving</span>';
+      button.innerHTML = '<i data-lucide="loader-circle"></i>';
       icons();
       try {
         await api(`/api/media/${state.selected.id}/subtitles/download`, {
           method: "POST",
           body: JSON.stringify(result),
         });
-        button.innerHTML = '<i data-lucide="check"></i><span>Saved</span>';
+        button.innerHTML = '<i data-lucide="check"></i>';
+        button.title = "Saved";
+        button.setAttribute("aria-label", "Subtitle saved");
         await renderSubtitles();
         attachTracks(el("video-player"));
       } catch (error) {
         button.disabled = false;
-        button.innerHTML = '<i data-lucide="download"></i><span>Retry</span>';
+        button.innerHTML = '<i data-lucide="download"></i>';
+        button.title = "Retry subtitle download";
+        button.setAttribute("aria-label", "Retry subtitle download");
         searchState.textContent = error.message;
       }
       icons();
@@ -2384,10 +2467,12 @@ async function closePlayer() {
   el("audio-player").pause();
   el("video-player").removeAttribute("src");
   el("audio-player").removeAttribute("src");
+  restorePlayerElements();
   el("audio-stage").innerHTML = "";
   el("audio-stage").classList.add("hidden");
   if (el("player-dialog").open) el("player-dialog").close();
   state.playerOpen = false;
+  state.playerMinimized = false;
   state.selected = null;
   state.selectedProgress = null;
   state.playbackStarted = false;
@@ -2426,6 +2511,16 @@ function labelForFilter(key) {
 function pluralize(count, singular, plural = `${singular}s`) {
   const value = Number(count || 0);
   return `${value} ${value === 1 ? singular : plural}`;
+}
+
+function formatSubtitleDownloads(value) {
+  const count = Number(value);
+  if (!Number.isFinite(count) || count <= 0) return "no count";
+  const formatted = new Intl.NumberFormat(undefined, {
+    notation: count >= 1000 ? "compact" : "standard",
+    maximumFractionDigits: count >= 1000 ? 1 : 0,
+  }).format(count);
+  return `${formatted} dl`;
 }
 
 function seriesMetaLine(show) {
