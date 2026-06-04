@@ -120,14 +120,24 @@ def test_user_lists_default_and_dashboard_previews() -> None:
         memberships = client.get(f"/api/lists/memberships?item_type=media&media_id={movie_id}").json()["items"]
         assert memberships == []
 
+        delete_default = client.delete(f"/api/lists/{watching_id}")
+        assert delete_default.status_code == 400
+        assert delete_default.json()["detail"] == "Default lists cannot be deleted"
+
+        delete_custom = client.delete(f"/api/lists/{custom['id']}")
+        assert delete_custom.status_code == 200
+        lists_after_delete = client.get("/api/lists").json()["items"]
+        assert [item["name"] for item in lists_after_delete] == ["Watching", "Listening"]
+
         notifications = client.get("/api/notifications").json()
         titles = [item["title"] for item in notifications["items"]]
         assert any(title.startswith("Added to Watching") for title in titles)
         assert any(title.startswith("Removed from Watching") for title in titles)
+        assert any(title.startswith("Deleted Weekend") for title in titles)
         assert notifications["unread_count"] >= 2
 
         sidebar = client.get("/api/sidebar").json()["counts"]
-        assert sidebar["lists"] == 3
+        assert sidebar["lists"] == 2
         assert sidebar["notifications"] == notifications["unread_count"]
     finally:
         app_module.app.dependency_overrides.clear()

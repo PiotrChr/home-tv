@@ -850,6 +850,7 @@ function renderListPageDetail(list) {
   detail.classList.toggle("hidden", !list);
   detail.innerHTML = "";
   if (!list) return;
+  const canDelete = !isDefaultList(list);
   detail.innerHTML = `
     <div class="collection-detail-hero">
       <div class="collection-art"><i data-lucide="${listIcon(list)}"></i></div>
@@ -857,10 +858,20 @@ function renderListPageDetail(list) {
         <span>${escapeHtml(listKindLabel(list.kind))}</span>
         <h3>${escapeHtml(list.name)}</h3>
         <p>${escapeHtml(pluralize(list.item_count || 0, "item"))}</p>
+        ${canDelete ? `
+          <div class="collection-actions">
+            <button type="button" class="danger-button" data-action="delete-list" title="Delete list">
+              <i data-lucide="trash-2"></i><span>Delete</span>
+            </button>
+          </div>
+        ` : ""}
       </div>
     </div>
     <div class="member-list list-member-list"></div>
   `;
+  if (canDelete) {
+    detail.querySelector('[data-action="delete-list"]').addEventListener("click", () => deleteList(list));
+  }
   const memberList = detail.querySelector(".member-list");
   if (!(list.items || []).length) {
     memberList.innerHTML = '<div class="muted-row">No items in this list yet.</div>';
@@ -906,6 +917,18 @@ async function removeListItem(listId, itemId) {
   await loadNotifications({ silent: true });
 }
 
+async function deleteList(list) {
+  if (!list || isDefaultList(list)) return;
+  const confirmed = window.confirm(`Delete "${list.name}"? Items are removed from this list only.`);
+  if (!confirmed) return;
+  await api(`/api/lists/${list.id}`, { method: "DELETE" });
+  showToast("List deleted", list.name);
+  if (Number(state.activeListId) === Number(list.id)) state.activeListId = null;
+  await refreshListsAfterMutation();
+  await loadSidebarCounts();
+  await loadNotifications({ silent: true });
+}
+
 async function loadLists() {
   const data = await api("/api/lists");
   state.lists = data.items || [];
@@ -924,6 +947,10 @@ function listKindLabel(kind) {
     listening: "Listening list",
     custom: "Custom list",
   }[kind] || "List";
+}
+
+function isDefaultList(list) {
+  return Boolean(list && ((list.name === "Watching" && list.kind === "watching") || (list.name === "Listening" && list.kind === "listening")));
 }
 
 async function openListDialog(payload) {
@@ -1541,6 +1568,7 @@ function playlistCard(playlist) {
   card.className = "playlist-card";
   card.tabIndex = 0;
   card.setAttribute("role", "button");
+  const canDelete = !isDefaultList(playlist);
   card.innerHTML = `
     <span class="playlist-icon"><i data-lucide="${listIcon(playlist)}"></i></span>
     <span class="playlist-copy">
@@ -1550,6 +1578,7 @@ function playlistCard(playlist) {
     <span class="playlist-actions">
       <button type="button" class="icon-button" data-action="play" title="Play playlist" aria-label="Play ${escapeHtml(playlist.name)}"><i data-lucide="play"></i></button>
       <button type="button" class="icon-button" data-action="shuffle" title="Shuffle playlist" aria-label="Shuffle ${escapeHtml(playlist.name)}"><i data-lucide="shuffle"></i></button>
+      ${canDelete ? `<button type="button" class="icon-button danger-button" data-action="delete" title="Delete playlist" aria-label="Delete ${escapeHtml(playlist.name)}"><i data-lucide="trash-2"></i></button>` : ""}
     </span>
   `;
   card.addEventListener("click", (event) => {
@@ -1573,6 +1602,13 @@ function playlistCard(playlist) {
     const tracks = playlistTracks(detail);
     if (tracks.length) startMusicQueue(tracks, 0, true, detail.name);
   });
+  const deleteButton = card.querySelector('[data-action="delete"]');
+  if (deleteButton) {
+    deleteButton.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      await deleteList(playlist);
+    });
+  }
   return card;
 }
 
@@ -2042,9 +2078,10 @@ async function loadCatalog() {
 function renderCatalog(catalog) {
   const summary = el("catalog-summary");
   const kinds = new Map(catalog.kinds.map((item) => [item.name, item.count]));
+  const movieLikeCount = (kinds.get("movie") || 0) + (kinds.get("video") || 0);
   summary.innerHTML = `
     ${catalogMetric("box", catalog.total, "Total items")}
-    ${catalogMetric("film", kinds.get("movie") || 0, "Movies")}
+    ${catalogMetric("film", movieLikeCount, "Movies")}
     ${catalogMetric("tv", kinds.get("tv") || 0, "Episodes")}
     ${catalogMetric("music", kinds.get("music") || 0, "Tracks")}
   `;
@@ -2961,18 +2998,31 @@ async function searchSubtitles(event) {
 }
 
 async function runLibraryJob(path, label) {
+  const scanButton = el("scan");
+  const restoreScanButton = () => {
+    if (!scanButton) return;
+    scanButton.disabled = false;
+    scanButton.classList.remove("is-loading");
+    scanButton.innerHTML = '<i data-lucide="scan-line"></i>';
+    icons();
+  };
+  if (scanButton) {
+    scanButton.disabled = true;
+    scanButton.classList.add("is-loading");
+    scanButton.innerHTML = '<i data-lucide="loader-circle"></i>';
+    icons();
+  }
   return withLoading("Scanning libraries", async () => {
-    el("status-line").textContent = "Working...";
     try {
       const result = await api(path, { method: "POST" });
       const summary = libraryJobSummary(result);
-      el("status-line").textContent = `${label}: ${summary}`;
       showToast(label, summary);
       await Promise.all([loadSidebarCounts(), loadNotifications({ silent: true })]);
       await loadCurrentView();
     } catch (error) {
-      el("status-line").textContent = error.message;
       showToast(`${label} failed`, error.message, 8000);
+    } finally {
+      restoreScanButton();
     }
   });
 }

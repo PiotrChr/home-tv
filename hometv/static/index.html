@@ -77,10 +77,6 @@
             <i data-lucide="download"></i><span>Imports</span><small class="nav-count hidden"></small>
           </button>
         </nav>
-        <div class="sidebar-actions">
-          <button id="scan" data-tooltip="Scan media folders" title="Scan media folders"><i data-lucide="scan-line"></i><span>Scan</span></button>
-          <button id="logout" data-tooltip="Sign out" title="Sign out"><i data-lucide="log-out"></i><span>Sign Out</span></button>
-        </div>
       </aside>
 
       <section class="content">
@@ -94,9 +90,15 @@
               <i data-lucide="search"></i>
               <input id="search" placeholder="Search" />
             </label>
+            <button id="scan" class="icon-button topbar-icon-action" type="button" title="Scan media folders" aria-label="Scan media folders">
+              <i data-lucide="scan-line"></i>
+            </button>
             <button id="notification-bell" class="icon-button notification-bell" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false">
               <i data-lucide="bell"></i>
               <span id="notification-count" class="notification-count hidden"></span>
+            </button>
+            <button id="logout" class="icon-button topbar-icon-action" type="button" title="Sign out" aria-label="Sign out">
+              <i data-lucide="log-out"></i>
             </button>
           </div>
         </header>

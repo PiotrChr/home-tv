@@ -171,6 +171,10 @@ def clean_list_kind(kind: str | None) -> str:
     return cleaned if cleaned in USER_LIST_KINDS else "custom"
 
 
+def is_default_user_list(row: sqlite3.Row | dict[str, Any]) -> bool:
+    return any(row["name"] == name and row["kind"] == kind for name, kind in DEFAULT_USER_LISTS)
+
+
 def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int) -> None:
     now = utcnow()
     for name, kind in DEFAULT_USER_LISTS:
@@ -1107,11 +1111,12 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
     people_count = conn.execute("SELECT COUNT(*) AS count FROM users WHERE id != ?", (user_id,)).fetchone()["count"]
     import_count = conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"]
     media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
+    movie_like_count = media_counts.get("movie", 0) + media_counts.get("video", 0)
     catalog_total = sum(media_counts.values())
     return {
         "counts": {
             "dashboard": catalog_total,
-            "movies": media_counts.get("movie", 0),
+            "movies": movie_like_count,
             "series": int(series_count or 0),
             "music": media_counts.get("music", 0),
             "catalog": catalog_total,
@@ -1166,7 +1171,7 @@ def list_media(
     clauses = ["duplicate_of_id IS NULL"]
     params: list[Any] = []
     if kind and kind != "all":
-        if kind == "video":
+        if kind in {"movie", "video"}:
             clauses.append("kind IN ('movie', 'video')")
         else:
             clauses.append("kind = ?")
@@ -1298,20 +1303,22 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         """
         SELECT *
          FROM media
-         WHERE kind = 'movie' AND added_at >= ?
+         WHERE kind IN ('movie', 'video') AND added_at >= ?
            AND duplicate_of_id IS NULL
          ORDER BY added_at DESC, sort_title
         """,
         (cutoff,),
     ).fetchall()
     stat_rows = conn.execute("SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind").fetchall()
+    media_stats = {row["kind"]: row["count"] for row in stat_rows}
+    media_stats["movie"] = int(media_stats.get("movie") or 0) + int(media_stats.get("video") or 0)
     completed = conn.execute(
         "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
         (user_id,),
     ).fetchone()["count"]
     return {
         "stats": {
-            "media": {row["kind"]: row["count"] for row in stat_rows},
+            "media": media_stats,
             "completed": completed,
         },
         "continue_watching": media_with_progress_rows(continue_rows),
@@ -1379,6 +1386,29 @@ def create_list(payload: UserListRequest, user: User, conn: Db) -> dict[str, Any
 def get_list(list_id: int, user: User, conn: Db, limit: int = Query(200, ge=1, le=500)) -> dict[str, Any]:
     row = get_user_list(conn, int(user["id"]), list_id)
     return serialize_user_list(conn, row, preview_limit=limit)
+
+
+@app.delete("/api/lists/{list_id}")
+def delete_list(list_id: int, user: User, conn: Db) -> dict[str, str]:
+    user_id = int(user["id"])
+    row = get_user_list(conn, user_id, list_id)
+    if is_default_user_list(row):
+        raise HTTPException(status_code=400, detail="Default lists cannot be deleted")
+    list_name = row["name"]
+    list_kind = row["kind"]
+    cur = conn.execute("DELETE FROM user_lists WHERE id = ? AND user_id = ?", (list_id, user_id))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="List not found")
+    create_notification(
+        conn,
+        user_id,
+        "list_deleted",
+        f"Deleted {list_name}",
+        f"{list_kind.title()} list",
+        {"list_kind": list_kind},
+    )
+    conn.commit()
+    return {"status": "ok"}
 
 
 @app.post("/api/lists/{list_id}/items")
