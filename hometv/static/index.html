@@ -41,7 +41,7 @@
             <strong>Home TV</strong>
             <small id="signed-in"></small>
           </div>
-          <button id="sidebar-toggle" class="icon-button sidebar-toggle" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <button id="sidebar-toggle" class="icon-button sidebar-toggle" type="button" data-tooltip="Collapse sidebar" title="Collapse sidebar" aria-label="Collapse sidebar">
             <i data-lucide="panel-left-close"></i>
           </button>
         </div>
@@ -93,14 +93,14 @@
               </label>
               <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
             </div>
-            <button id="scan" class="icon-button topbar-icon-action" type="button" title="Scan media folders" aria-label="Scan media folders">
+            <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
               <i data-lucide="scan-line"></i>
             </button>
-            <button id="notification-bell" class="icon-button notification-bell" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false">
+            <button id="notification-bell" class="icon-button notification-bell" type="button" data-tooltip="Notifications" title="Notifications" aria-label="Notifications" aria-expanded="false">
               <i data-lucide="bell"></i>
               <span id="notification-count" class="notification-count hidden"></span>
             </button>
-            <button id="logout" class="icon-button topbar-icon-action" type="button" title="Sign out" aria-label="Sign out">
+            <button id="logout" class="icon-button topbar-icon-action" type="button" data-tooltip="Sign out" title="Sign out" aria-label="Sign out">
               <i data-lucide="log-out"></i>
             </button>
           </div>
@@ -214,6 +214,35 @@
         </section>
 
         <section id="people-view" class="people-view hidden">
+          <section class="people-header">
+            <div>
+              <p class="eyebrow">People</p>
+              <h3>Friends and discovery</h3>
+            </div>
+            <label class="search people-search">
+              <i data-lucide="search"></i>
+              <input id="people-search" placeholder="Search users" autocomplete="off" />
+            </label>
+          </section>
+          <div class="people-layout">
+            <section class="dashboard-section people-main-section">
+              <div class="section-heading">
+                <div>
+                  <h3>Newest users</h3>
+                  <p id="users-summary" class="section-subtitle"></p>
+                </div>
+              </div>
+              <div id="users-list" class="social-list"></div>
+              <div id="users-empty" class="empty compact-empty hidden">No users found.</div>
+            </section>
+            <section class="dashboard-section">
+              <div class="section-heading">
+                <h3>Friend activity</h3>
+              </div>
+              <div id="friend-activity-list" class="social-list"></div>
+              <div id="friend-activity-empty" class="empty compact-empty hidden">No shared friend activity yet.</div>
+            </section>
+          </div>
           <section class="dashboard-section">
             <div class="section-heading">
               <h3>Recommendations</h3>
@@ -221,20 +250,11 @@
             <div id="recommendations-list" class="social-list"></div>
             <div id="recommendations-empty" class="empty compact-empty hidden">No recommendations yet.</div>
           </section>
-          <section class="dashboard-section">
-            <div class="section-heading">
-              <h3>Friend activity</h3>
-            </div>
-            <div id="friend-activity-list" class="social-list"></div>
-            <div id="friend-activity-empty" class="empty compact-empty hidden">No shared friend activity yet.</div>
-          </section>
-          <section class="dashboard-section">
-            <div class="section-heading">
-              <h3>Users</h3>
-            </div>
-            <div id="users-list" class="social-list"></div>
-            <div id="users-empty" class="empty compact-empty hidden">No other users yet.</div>
-          </section>
+        </section>
+
+        <section id="user-profile-view" class="user-profile-view hidden">
+          <button id="profile-back" class="ghost-button profile-back" type="button"><i data-lucide="arrow-left"></i><span>People</span></button>
+          <div id="user-profile-content"></div>
         </section>
 
         <section id="settings-view" class="settings-view hidden">
@@ -288,6 +308,7 @@
 
     <div id="resume-bar" class="resume-bar hidden" role="region" aria-label="Resume playback"></div>
     <div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
+    <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
     <div id="mini-player" class="mini-player hidden" role="region" aria-label="Mini player">
       <div id="mini-player-stage" class="mini-player-stage"></div>
       <div class="mini-player-overlay">

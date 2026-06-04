@@ -10,6 +10,8 @@ const state = {
   listMemberships: new Map(),
   activeListId: null,
   friends: [],
+  peopleQuery: "",
+  profileUserId: null,
   notifications: [],
   unreadNotifications: 0,
   notificationPoll: null,
@@ -42,6 +44,7 @@ const state = {
 };
 
 const el = (id) => document.getElementById(id);
+let activeTooltipTarget = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -86,6 +89,83 @@ function formatValidationIssue(issue) {
 
 function icons() {
   if (window.lucide) window.lucide.createIcons();
+}
+
+function setupTooltips() {
+  if (setupTooltips.bound) return;
+  setupTooltips.bound = true;
+  document.addEventListener("pointerover", handleTooltipShow, true);
+  document.addEventListener("focusin", handleTooltipShow, true);
+  document.addEventListener("pointerout", handleTooltipHide, true);
+  document.addEventListener("focusout", handleTooltipHide, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideTooltip();
+  });
+  window.addEventListener("resize", hideTooltip);
+  document.addEventListener("scroll", hideTooltip, true);
+}
+
+function tooltipTargetFromEvent(event) {
+  if (!(event.target instanceof Element)) return null;
+  return event.target.closest("[data-tooltip], [title]");
+}
+
+function tooltipText(target) {
+  const title = target.getAttribute("title");
+  if (title) {
+    if (!target.dataset.tooltip) target.dataset.tooltip = title;
+    target.removeAttribute("title");
+  }
+  return target.dataset.tooltip || "";
+}
+
+function handleTooltipShow(event) {
+  const target = tooltipTargetFromEvent(event);
+  if (!target) return;
+  showTooltip(target);
+}
+
+function handleTooltipHide(event) {
+  const target = tooltipTargetFromEvent(event);
+  if (!target) return;
+  if (event.relatedTarget instanceof Node && target.contains(event.relatedTarget)) return;
+  hideTooltip();
+}
+
+function showTooltip(target) {
+  const tooltip = el("tooltip");
+  if (!tooltip) return;
+  const text = tooltipText(target);
+  if (!text) return;
+  activeTooltipTarget?.removeAttribute("aria-describedby");
+  activeTooltipTarget = target;
+  target.setAttribute("aria-describedby", "tooltip");
+  tooltip.textContent = text;
+  tooltip.classList.remove("hidden");
+  positionTooltip(target, tooltip);
+}
+
+function positionTooltip(target, tooltip) {
+  const gap = 8;
+  const rect = target.getBoundingClientRect();
+  const tooltipRect = tooltip.getBoundingClientRect();
+  let top = rect.top - tooltipRect.height - gap;
+  if (top < gap) top = rect.bottom + gap;
+  const left = Math.min(
+    window.innerWidth - tooltipRect.width - gap,
+    Math.max(gap, rect.left + rect.width / 2 - tooltipRect.width / 2),
+  );
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
+
+function hideTooltip() {
+  const tooltip = el("tooltip");
+  if (!tooltip) return;
+  tooltip.classList.add("hidden");
+  tooltip.textContent = "";
+  activeTooltipTarget?.removeAttribute("aria-describedby");
+  activeTooltipTarget = null;
 }
 
 async function withLoading(label, task) {
@@ -146,6 +226,7 @@ async function boot() {
 }
 
 function bindEvents() {
+  setupTooltips();
   el("auth-login-tab").addEventListener("click", () => setAuthMode("login"));
   el("auth-register-tab").addEventListener("click", () => setAuthMode("register"));
   el("auth-form").addEventListener("submit", async (event) => {
@@ -177,6 +258,7 @@ function bindEvents() {
       state.kind = button.dataset.kind || "all";
       state.filters = {};
       state.query = "";
+      state.profileUserId = null;
       clearHeaderSearch();
       el("view-title").textContent = button.querySelector("span").textContent;
       await loadCurrentView();
@@ -199,6 +281,12 @@ function bindEvents() {
     if (el("search").value.trim().length >= 2) renderGlobalSearchResults();
   });
   el("search").addEventListener("keydown", handleGlobalSearchKeydown);
+  const debouncedPeopleSearch = debounce(loadPeopleUsers, 220);
+  el("people-search").addEventListener("input", (event) => {
+    state.peopleQuery = event.target.value.trim();
+    debouncedPeopleSearch();
+  });
+  el("profile-back").addEventListener("click", showPeoplePage);
   el("scan").addEventListener("click", () => runLibraryJob("/api/libraries/scan", "Scan complete"));
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
@@ -330,6 +418,7 @@ function setSidebarCollapsed(collapsed) {
   const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
   button.setAttribute("aria-label", label);
   button.setAttribute("title", label);
+  button.dataset.tooltip = label;
   button.innerHTML = `<i data-lucide="${icon}"></i>`;
   icons();
 }
@@ -542,8 +631,11 @@ function renderSidebarCounts() {
     if (!badge) return;
     badge.textContent = formatCompactCount(count);
     badge.classList.toggle("hidden", count <= 0);
-    const label = button.dataset.tooltip || button.querySelector("span")?.textContent || "";
-    button.title = count > 0 ? `${label} (${formatNumber(count)})` : label;
+    const label = button.dataset.tooltipBase || button.dataset.tooltip || button.querySelector("span")?.textContent || "";
+    button.dataset.tooltipBase = label;
+    const tooltip = count > 0 ? `${label} (${formatNumber(count)})` : label;
+    button.dataset.tooltip = tooltip;
+    button.title = tooltip;
   });
   const notificationCount = el("notification-count");
   const unread = Number(state.sidebarCounts.notifications ?? state.unreadNotifications ?? 0);
@@ -697,6 +789,11 @@ async function loadCurrentView() {
     await loadPeople();
     return;
   }
+  if (state.view === "user-profile") {
+    el("user-profile-view").classList.remove("hidden");
+    await loadUserProfile();
+    return;
+  }
   if (state.view === "settings") {
     el("settings-view").classList.remove("hidden");
     await loadSettings();
@@ -712,7 +809,17 @@ async function loadCurrentView() {
 }
 
 function hideViews() {
-  ["dashboard-view", "library-view", "downloads-view", "catalog-view", "lists-view", "series-view", "people-view", "settings-view"].forEach((id) => {
+  [
+    "dashboard-view",
+    "library-view",
+    "downloads-view",
+    "catalog-view",
+    "lists-view",
+    "series-view",
+    "people-view",
+    "user-profile-view",
+    "settings-view",
+  ].forEach((id) => {
     el(id).classList.add("hidden");
   });
 }
@@ -1392,24 +1499,49 @@ async function refreshListsAfterMutation() {
 async function loadPeople() {
   return withLoading("Loading people", async () => {
     const [users, friends, recommendations, activity] = await Promise.all([
-      api("/api/users"),
+      fetchPeopleUsers(),
       api("/api/friends"),
       api("/api/recommendations"),
       api("/api/friends/activity"),
     ]);
     state.friends = friends.accepted || [];
-    renderUsers(users.items || []);
+    renderUsers(users);
     renderRecommendations(recommendations.incoming || []);
     renderFriendActivity(activity.items || []);
   });
 }
 
-function renderUsers(users) {
+function fetchPeopleUsers() {
+  const params = new URLSearchParams({ limit: "5" });
+  const query = state.peopleQuery || el("people-search")?.value.trim() || "";
+  if (query) params.set("q", query);
+  return api(`/api/users?${params}`);
+}
+
+async function loadPeopleUsers() {
+  if (state.view !== "people") return;
+  try {
+    renderUsers(await fetchPeopleUsers());
+  } catch (error) {
+    el("users-summary").textContent = error.message;
+  }
+}
+
+function renderUsers(data) {
+  const users = data.items || [];
+  const total = Number(data.total || users.length);
+  const query = data.query || "";
   const container = el("users-list");
   container.innerHTML = "";
   el("users-empty").classList.toggle("hidden", users.length > 0);
+  if (query) {
+    el("users-summary").textContent = `${pluralize(total, "matching user")} found. Showing ${Math.min(users.length, total)}.`;
+  } else {
+    el("users-summary").textContent = total > users.length ? `Showing ${users.length} newest of ${total}.` : `${pluralize(total, "user")} available.`;
+  }
   for (const user of users) {
     const row = socialRow(user.username, friendshipStatusLine(user), "user-round");
+    makeSocialRowClickable(row, () => showUserProfile(user.id), `Open ${user.username}'s profile`);
     const actions = row.querySelector(".social-actions");
     actions.appendChild(friendshipActionButton(user));
     if (user.friendship_status === "incoming") {
@@ -1429,6 +1561,7 @@ function renderUsers(users) {
 
 function friendshipStatusLine(user) {
   return {
+    self: "You",
     friends: "Friend",
     incoming: "Sent you a friend request",
     outgoing: "Friend request pending",
@@ -1440,7 +1573,10 @@ function friendshipActionButton(user) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "social-action";
-  if (user.friendship_status === "friends") {
+  if (user.friendship_status === "self") {
+    button.disabled = true;
+    button.innerHTML = '<i data-lucide="user"></i><span>You</span>';
+  } else if (user.friendship_status === "friends") {
     button.disabled = true;
     button.innerHTML = '<i data-lucide="check"></i><span>Friend</span>';
   } else if (user.friendship_status === "incoming") {
@@ -1462,7 +1598,7 @@ async function requestFriend(userId, button) {
     await api(`/api/users/${userId}/friend-request`, { method: "POST" });
     showToast("Friend request sent");
     await loadNotifications({ silent: true });
-    await loadPeople();
+    await refreshPeopleContext();
   } catch (error) {
     el("status-line").textContent = error.message;
     if (button) button.disabled = false;
@@ -1476,10 +1612,19 @@ async function updateFriendship(friendshipId, action, button = null) {
     await api(`/api/friends/${friendshipId}/${action}`, { method: "POST" });
     showToast(action === "accept" ? "Friend request accepted" : "Friend request declined");
     await loadNotifications({ silent: true });
-    await loadPeople();
+    await refreshPeopleContext();
   } catch (error) {
     el("status-line").textContent = error.message;
     if (button) button.disabled = false;
+  }
+}
+
+async function refreshPeopleContext() {
+  await loadSidebarCounts();
+  if (state.view === "user-profile") {
+    await loadUserProfile();
+  } else if (state.view === "people") {
+    await loadPeople();
   }
 }
 
@@ -1565,9 +1710,22 @@ function renderFriendActivity(items) {
     });
     row.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) return;
       event.preventDefault();
       if (media.id) openMediaItem(media);
     });
+    const actions = row.querySelector(".social-actions");
+    if (item.friend?.id) {
+      const profile = document.createElement("button");
+      profile.type = "button";
+      profile.className = "social-action";
+      profile.innerHTML = '<i data-lucide="user-round"></i><span>Profile</span>';
+      profile.addEventListener("click", (event) => {
+        event.stopPropagation();
+        showUserProfile(item.friend.id);
+      });
+      actions.appendChild(profile);
+    }
     container.appendChild(row);
   }
   icons();
@@ -1576,6 +1734,116 @@ function renderFriendActivity(items) {
 function activityStatus(item) {
   if (item.completed) return `watched ${formatDate(item.last_watched_at)}`;
   return `started ${formatDate(item.last_watched_at)}`;
+}
+
+async function showPeoplePage() {
+  const peopleNav = document.querySelector('.nav[data-view="people"]');
+  if (peopleNav) activateNav(peopleNav);
+  state.view = "people";
+  state.kind = "all";
+  state.profileUserId = null;
+  el("view-title").textContent = "People";
+  await loadCurrentView();
+}
+
+async function showUserProfile(userId) {
+  if (!userId) return;
+  const peopleNav = document.querySelector('.nav[data-view="people"]');
+  if (peopleNav) activateNav(peopleNav);
+  state.view = "user-profile";
+  state.kind = "all";
+  state.profileUserId = userId;
+  el("view-title").textContent = "Profile";
+  clearHeaderSearch();
+  await loadCurrentView();
+}
+
+async function loadUserProfile() {
+  if (!state.profileUserId) {
+    await showPeoplePage();
+    return;
+  }
+  return withLoading("Loading profile", async () => {
+    const data = await api(`/api/users/${state.profileUserId}/profile?limit=12`);
+    renderUserProfile(data);
+  });
+}
+
+function renderUserProfile(data) {
+  const user = data.user || {};
+  const status = friendshipStatusLine(user);
+  const joined = user.created_at ? `Joined ${formatDate(user.created_at)}` : "";
+  const stats = data.stats || {};
+  el("user-profile-content").innerHTML = `
+    <section class="profile-hero">
+      <span class="profile-avatar"><i data-lucide="user-round"></i></span>
+      <div class="profile-copy">
+        <p class="eyebrow">${escapeHtml(status)}</p>
+        <h3>${escapeHtml(user.username || "User")}</h3>
+        <p>${escapeHtml([joined, user.role].filter(Boolean).join(" · "))}</p>
+      </div>
+      <div class="profile-actions"></div>
+    </section>
+    <div class="profile-stats">
+      <div class="metric"><strong>${escapeHtml(formatNumber(stats.completed || 0))}</strong><span>Completed</span></div>
+      <div class="metric"><strong>${escapeHtml(formatNumber(stats.activity_items || 0))}</strong><span>Activity items</span></div>
+      <div class="metric"><strong>${escapeHtml(formatNumber(stats.lists || 0))}</strong><span>Lists</span></div>
+    </div>
+    <section class="dashboard-section">
+      <div class="section-heading">
+        <div>
+          <h3>Recent activity</h3>
+          <p class="section-subtitle">${escapeHtml(profileActivitySummary(data))}</p>
+        </div>
+      </div>
+      <div id="profile-activity-list" class="social-list"></div>
+      <div id="profile-activity-empty" class="empty compact-empty hidden">${escapeHtml(profileActivityEmptyText(data))}</div>
+    </section>
+  `;
+  const actions = el("user-profile-content").querySelector(".profile-actions");
+  if (user.friendship_status !== "self") {
+    actions.appendChild(friendshipActionButton(user));
+    if (user.friendship_status === "incoming") {
+      const decline = document.createElement("button");
+      decline.type = "button";
+      decline.className = "icon-button";
+      decline.dataset.tooltip = "Decline request";
+      decline.setAttribute("aria-label", `Decline ${user.username}`);
+      decline.innerHTML = '<i data-lucide="x"></i>';
+      decline.addEventListener("click", () => updateFriendship(user.friendship_id, "decline"));
+      actions.appendChild(decline);
+    }
+  }
+  renderProfileActivity(data.activity || [], Boolean(data.activity_visible));
+  icons();
+}
+
+function profileActivitySummary(data) {
+  if (!data.activity_visible) return "Private unless this friend enables activity sharing.";
+  const count = data.activity?.length || 0;
+  return count ? `${pluralize(count, "recent item")}` : "No shared activity yet.";
+}
+
+function profileActivityEmptyText(data) {
+  return data.activity_visible ? "No recent activity yet." : "This user's activity is private.";
+}
+
+function renderProfileActivity(items, visible) {
+  const container = el("profile-activity-list");
+  container.innerHTML = "";
+  el("profile-activity-empty").classList.toggle("hidden", visible && items.length > 0);
+  if (!visible) return;
+  for (const item of items) {
+    const row = socialRow(displayTitle(item), `${profileActivityStatus(item)} · ${metaLine(item)}`, item.kind === "music" ? "music" : item.kind === "tv" ? "tv" : "clapperboard");
+    makeSocialRowClickable(row, () => openMediaItem(item), `Open ${displayTitle(item)}`);
+    container.appendChild(row);
+  }
+}
+
+function profileActivityStatus(item) {
+  const date = formatDate(item.last_watched_at);
+  if (item.progress_completed) return ["Completed", date].filter(Boolean).join(" ");
+  return ["Started", date].filter(Boolean).join(" ");
 }
 
 async function loadSettings() {
@@ -1622,6 +1890,22 @@ function socialRow(title, subtitle, icon) {
     <span class="social-actions"></span>
   `;
   return row;
+}
+
+function makeSocialRowClickable(row, action, label) {
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  if (label) row.setAttribute("aria-label", label);
+  row.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) return;
+    action();
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) return;
+    event.preventDefault();
+    action();
+  });
 }
 
 async function loadMedia() {

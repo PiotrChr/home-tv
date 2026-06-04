@@ -34,6 +34,7 @@ def test_friendship_recommendations_and_activity() -> None:
     try:
         alice = TestClient(app_module.app)
         bob = TestClient(app_module.app)
+        charlie = TestClient(app_module.app)
         alice_user = alice.post(
             "/api/auth/register",
             json={"username": "alice", "password": "correct horse battery staple"},
@@ -42,6 +43,10 @@ def test_friendship_recommendations_and_activity() -> None:
             "/api/auth/register",
             json={"username": "bob", "password": "correct horse battery staple"},
         ).json()
+        charlie_user = charlie.post(
+            "/api/auth/register",
+            json={"username": "charlie", "password": "correct horse battery staple"},
+        ).json()
 
         bob.put(
             f"/api/media/{movie_id}/progress",
@@ -49,8 +54,12 @@ def test_friendship_recommendations_and_activity() -> None:
         )
 
         users = alice.get("/api/users").json()["items"]
+        assert users[0]["id"] == charlie_user["id"]
         bob_directory = next(item for item in users if item["id"] == bob_user["id"])
         assert bob_directory["friendship_status"] == "none"
+        bob_search = alice.get("/api/users", params={"q": "bo", "limit": 1}).json()
+        assert bob_search["total"] == 1
+        assert bob_search["items"][0]["id"] == bob_user["id"]
 
         blocked_recommendation = alice.post(
             f"/api/users/{bob_user['id']}/recommendations",
@@ -59,6 +68,10 @@ def test_friendship_recommendations_and_activity() -> None:
         assert blocked_recommendation.status_code == 403
         blocked_activity = alice.get(f"/api/friends/{bob_user['id']}/activity")
         assert blocked_activity.status_code == 403
+        private_profile = alice.get(f"/api/users/{bob_user['id']}/profile").json()
+        assert private_profile["user"]["friendship_status"] == "none"
+        assert private_profile["activity_visible"] is False
+        assert private_profile["activity"] == []
 
         request = alice.post(f"/api/users/{bob_user['id']}/friend-request")
         assert request.status_code == 200
@@ -108,6 +121,12 @@ def test_friendship_recommendations_and_activity() -> None:
         assert activity[0]["friend"]["username"] == "bob"
         assert activity[0]["media"]["title"] == "Example Movie"
         assert activity[0]["media"]["progress_seconds"] == 55
+        public_profile = alice.get(f"/api/users/{bob_user['id']}/profile").json()
+        assert public_profile["activity_visible"] is True
+        assert public_profile["activity"][0]["title"] == "Example Movie"
+        assert public_profile["stats"]["activity_items"] == 1
+        own_profile = alice.get(f"/api/users/{alice_user['id']}/profile").json()
+        assert own_profile["user"]["friendship_status"] == "self"
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

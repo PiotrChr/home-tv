@@ -1000,6 +1000,28 @@ def friend_activity_items(
     return items
 
 
+def user_activity_items(conn: sqlite3.Connection, user_id: int, limit: int = 12) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT m.*,
+               p.position_seconds AS progress_seconds,
+               p.duration_seconds AS progress_duration_seconds,
+               p.completed AS progress_completed,
+               p.last_watched_at,
+               p.play_count
+          FROM user_media_progress p
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id = ?
+           AND m.kind IN ('movie', 'tv', 'video', 'music')
+           AND m.duplicate_of_id IS NULL
+         ORDER BY p.last_watched_at DESC
+         LIMIT ?
+        """,
+        (user_id, limit),
+    ).fetchall()
+    return media_with_progress_rows(rows)
+
+
 def set_session_cookie(response: Response, user_id: int) -> None:
     token = sign_session({"uid": user_id}, settings.secret_key)
     response.set_cookie(
@@ -1141,18 +1163,81 @@ def update_notification_read(
 
 
 @app.get("/api/users")
-def list_users(user: User, conn: Db) -> dict[str, Any]:
+def list_users(
+    user: User,
+    conn: Db,
+    q: str | None = None,
+    limit: int = Query(5, ge=1, le=50),
+) -> dict[str, Any]:
     user_id = int(user["id"])
+    filters = ["id != ?"]
+    params: list[Any] = [user_id]
+    query = " ".join((q or "").strip().split())
+    if query:
+        filters.append("lower(username) LIKE ?")
+        params.append(f"%{query.lower()}%")
+    total = conn.execute(
+        f"SELECT COUNT(*) AS count FROM users WHERE {' AND '.join(filters)}",
+        params,
+    ).fetchone()["count"]
+    params.append(limit)
     rows = conn.execute(
-        """
+        f"""
         SELECT id, username, role, created_at
           FROM users
-         WHERE id != ?
-         ORDER BY lower(username)
+         WHERE {' AND '.join(filters)}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?
         """,
-        (user_id,),
+        params,
     ).fetchall()
-    return {"items": [serialize_user_for_directory(conn, row, user_id) for row in rows]}
+    return {
+        "items": [serialize_user_for_directory(conn, row, user_id) for row in rows],
+        "total": int(total or 0),
+        "limit": limit,
+        "query": query,
+    }
+
+
+@app.get("/api/users/{target_user_id}/profile")
+def user_profile(
+    target_user_id: int,
+    user: User,
+    conn: Db,
+    limit: int = Query(12, ge=1, le=50),
+) -> dict[str, Any]:
+    viewer_id = int(user["id"])
+    row = get_public_user(conn, target_user_id)
+    profile_user = serialize_user_for_directory(conn, row, viewer_id) if target_user_id != viewer_id else public_user(row) or {}
+    if target_user_id == viewer_id:
+        profile_user["friendship_status"] = "self"
+        profile_user["friendship_id"] = None
+    settings_row = ensure_user_settings(conn, target_user_id)
+    list_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_lists WHERE user_id = ?",
+        (target_user_id,),
+    ).fetchone()["count"]
+    completed_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
+        (target_user_id,),
+    ).fetchone()["count"]
+    progress_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ?",
+        (target_user_id,),
+    ).fetchone()["count"]
+    can_view_activity = target_user_id == viewer_id or (
+        are_friends(conn, viewer_id, target_user_id) and bool(settings_row["show_activity"])
+    )
+    return {
+        "user": profile_user,
+        "stats": {
+            "lists": int(list_count or 0),
+            "completed": int(completed_count or 0),
+            "activity_items": int(progress_count or 0),
+        },
+        "activity_visible": can_view_activity,
+        "activity": user_activity_items(conn, target_user_id, limit) if can_view_activity else [],
+    }
 
 
 @app.get("/api/friends")
