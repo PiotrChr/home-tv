@@ -60,9 +60,9 @@ The Nomad client must already define the host volumes named in `.env`:
 
 ## Gitea Actions deployment
 
-`.gitea/workflows/deploy.yml` runs tests, builds a Docker image, pushes it to a
-registry, renders the Nomad job, and runs `nomad job run`. The default trigger is
-a push to `main`, plus manual `workflow_dispatch`.
+`.gitea/workflows/deploy.yml` runs tests, builds a Docker image, renders the
+Nomad job, and runs `nomad job run`. The default trigger is a push to `main`,
+plus manual `workflow_dispatch`.
 
 The workflow is tuned for the current home runner:
 
@@ -71,6 +71,12 @@ The workflow is tuned for the current home runner:
 - registry: `192.168.1.119:3001`
 - default image: `192.168.1.119:3001/pchrusciel/home-tv`
 - default Nomad API from the runner: `http://127.0.0.1:4646`
+
+If `REGISTRY_TOKEN` is not set, the workflow keeps the image local on the
+runner/Nomad node as `home-tv:<commit-sha>` and deploys with
+`HOME_TV_FORCE_PULL=false`. If `REGISTRY_TOKEN` is set, it also pushes
+`192.168.1.119:3001/pchrusciel/home-tv:<commit-sha>` and deploys with
+`HOME_TV_FORCE_PULL=true`.
 
 For the current NAS, only this Gitea secret is required:
 
@@ -88,7 +94,7 @@ These secrets are optional, but enable provider integrations:
 | `SUBDL_API_KEY` | Your SubDL API key. |
 | `OMDB_API_KEY` | Optional OMDb key for external ratings and metadata enrichment. |
 | `NOMAD_TOKEN` | Nomad ACL token, only if ACLs are enabled. |
-| `REGISTRY_TOKEN` | Optional Docker registry token/password if the runner is not already logged in. |
+| `REGISTRY_TOKEN` | Optional Docker registry token/password. Without it, the NAS workflow deploys the locally built image. |
 
 Repository variables are optional because the workflow and render script default
 to the deployed NAS values:
@@ -98,6 +104,7 @@ to the deployed NAS values:
 | `REGISTRY_USERNAME` | `pchrusciel` |
 | `IMAGE_NAME` | `pchrusciel/home-tv` |
 | `PYTHON_BASE_IMAGE` | `git.home:3001/pchrusciel/deploy-toolkit:latest` in the Gitea workflow; `python:3.12-slim` for generic local Docker builds |
+| `HOME_TV_FORCE_PULL` | `false` for local-image deploys; the Gitea workflow sets it to `true` only when it pushes a registry image |
 | `NOMAD_ADDR` | `http://127.0.0.1:4646` |
 | `HOME_TV_NOMAD_JOB_NAME` | `home-tv` |
 | `HOME_TV_NOMAD_DATACENTER` | `home` |
@@ -170,6 +177,9 @@ mark duplicate movie rows so they do not appear as duplicate cards.
   imported from Plex.
 - `PYTHON_BASE_IMAGE`: optional build-time base image override. Defaults to
   `python:3.12-slim`.
+- `HOME_TV_FORCE_PULL`: optional Nomad Docker pull control. Use `true` for
+  registry-backed deploys and `false` when deploying an image already present on
+  the Nomad client.
 
 Do not commit real keys to this repo. Keep deployment keys in `nas-server/.env`.
 

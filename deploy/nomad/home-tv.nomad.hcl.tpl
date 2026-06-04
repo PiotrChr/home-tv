@@ -68,7 +68,7 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
       config {
         image        = "${HOME_TV_IMAGE}"
         network_mode = "host"
-        force_pull   = true
+        force_pull   = ${HOME_TV_FORCE_PULL}
         ports        = ["http"]
       }
 
