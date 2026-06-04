@@ -99,6 +99,10 @@ class MediaTagsRequest(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=32)
 
 
+class UserSettingsRequest(BaseModel):
+    show_activity: bool | None = None
+
+
 def db() -> sqlite3.Connection:
     conn = connect(settings.db_path)
     try:
@@ -173,6 +177,28 @@ def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int) -> None:
             (user_id, name, kind, now, now),
         )
     conn.commit()
+
+
+def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
+    now = utcnow()
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_settings (user_id, show_activity, created_at, updated_at)
+        VALUES (?, 0, ?, ?)
+        """,
+        (user_id, now, now),
+    )
+    row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+    conn.commit()
+    return row
+
+
+def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    return {
+        "show_activity": bool(data.get("show_activity")),
+        "updated_at": data.get("updated_at"),
+    }
 
 
 def user_list_rows(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
@@ -535,8 +561,10 @@ def friend_activity_items(
                m.*
           FROM user_media_progress p
           JOIN users u ON u.id = p.user_id
+          LEFT JOIN user_settings us ON us.user_id = p.user_id
           JOIN media m ON m.id = p.media_id
          WHERE p.user_id IN ({placeholders})
+           AND COALESCE(us.show_activity, 0) = 1
            AND m.kind IN ('movie', 'tv', 'video')
          ORDER BY p.last_watched_at DESC
          LIMIT ?
@@ -601,6 +629,7 @@ def register(credentials: Credentials, response: Response, conn: Db) -> dict[str
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Username already exists") from None
     ensure_default_user_lists(conn, int(cur.lastrowid))
+    ensure_user_settings(conn, int(cur.lastrowid))
     set_session_cookie(response, int(cur.lastrowid))
     return {"id": cur.lastrowid, "username": credentials.username.strip(), "role": role}
 
@@ -611,6 +640,7 @@ def login(credentials: Credentials, response: Response, conn: Db) -> dict[str, A
     if not row or not verify_password(credentials.password, row["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     ensure_default_user_lists(conn, int(row["id"]))
+    ensure_user_settings(conn, int(row["id"]))
     set_session_cookie(response, int(row["id"]))
     return {"id": row["id"], "username": row["username"], "role": row["role"]}
 
@@ -624,6 +654,29 @@ def logout(response: Response) -> dict[str, str]:
 @app.get("/api/me")
 def me(user: User) -> dict[str, Any]:
     return user
+
+
+@app.get("/api/settings")
+def get_settings(user: User, conn: Db) -> dict[str, Any]:
+    return serialize_user_settings(ensure_user_settings(conn, int(user["id"])))
+
+
+@app.patch("/api/settings")
+def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    ensure_user_settings(conn, user_id)
+    updates: list[str] = []
+    values: list[Any] = []
+    if payload.show_activity is not None:
+        updates.append("show_activity = ?")
+        values.append(int(payload.show_activity))
+    if updates:
+        updates.append("updated_at = ?")
+        values.extend([utcnow(), user_id])
+        conn.execute(f"UPDATE user_settings SET {', '.join(updates)} WHERE user_id = ?", values)
+        conn.commit()
+    row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+    return serialize_user_settings(row)
 
 
 @app.get("/api/users")

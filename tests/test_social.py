@@ -85,6 +85,15 @@ def test_friendship_recommendations_and_activity() -> None:
         assert incoming[0]["message"] == "Watch this"
 
         activity = alice.get("/api/friends/activity").json()["items"]
+        assert activity == []
+
+        settings = bob.get("/api/settings").json()
+        assert settings["show_activity"] is False
+        updated_settings = bob.patch("/api/settings", json={"show_activity": True})
+        assert updated_settings.status_code == 200
+        assert updated_settings.json()["show_activity"] is True
+
+        activity = alice.get("/api/friends/activity").json()["items"]
         assert activity[0]["friend"]["username"] == "bob"
         assert activity[0]["media"]["title"] == "Example Movie"
         assert activity[0]["media"]["progress_seconds"] == 55

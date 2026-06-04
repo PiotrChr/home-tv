@@ -53,6 +53,8 @@ class Settings:
     subtitle_languages: str = os.getenv("HOME_TV_SUBTITLE_LANGUAGES", "en,pl")
     omdb_api_key: str = os.getenv("OMDB_API_KEY", "")
     omdb_base_url: str = os.getenv("OMDB_BASE_URL", "https://www.omdbapi.com/")
+    tvmaze_enabled: bool = _bool_env("HOME_TV_TVMAZE_ENABLED", True)
+    tvmaze_base_url: str = os.getenv("TVMAZE_BASE_URL", "https://api.tvmaze.com")
 
     @property
     def db_path(self) -> Path:

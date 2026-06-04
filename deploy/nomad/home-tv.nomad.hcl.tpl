@@ -134,6 +134,8 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         OPENSUBTITLES_PASSWORD          = "${OPENSUBTITLES_PASSWORD}"
         SUBDL_API_KEY                   = "${SUBDL_API_KEY}"
         OMDB_API_KEY                    = "${OMDB_API_KEY}"
+        HOME_TV_TVMAZE_ENABLED          = "${HOME_TV_TVMAZE_ENABLED}"
+        TVMAZE_BASE_URL                 = "${TVMAZE_BASE_URL}"
       }
 
       service {

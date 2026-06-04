@@ -1057,10 +1057,18 @@ class MediaScanner:
                     subtitles += discover_subtitles(conn, media_id, path, self.settings)
                     scanned += 1
         repairs = repair_catalog_metadata(conn, self.settings)
+        episode_titles = enrich_tv_episode_metadata(conn, self.settings)
         propagate_music_album_art(conn)
         duplicates = mark_duplicate_media(conn)
         conn.commit()
-        return {"media": scanned, "subtitles": subtitles, "pruned": pruned, "repairs": repairs, "duplicates": duplicates}
+        return {
+            "media": scanned,
+            "subtitles": subtitles,
+            "pruned": pruned,
+            "repairs": repairs,
+            "episode_titles": episode_titles,
+            "duplicates": duplicates,
+        }
 
 
 def prune_ignored_media(conn: sqlite3.Connection) -> int:
@@ -1202,6 +1210,142 @@ def fetch_omdb_ratings(settings: Settings, title: str | None, year: Any) -> list
         kind = "critic" if "tomato" in source.lower() or "metacritic" in source.lower() else "audience"
         ratings.append({"source": source, "kind": kind, "value": value, "percent": percent})
     return ratings
+
+
+def clean_html_summary(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = re.sub(r"<[^>]+>", " ", value)
+    text = collapse_whitespace(text)
+    return text or None
+
+
+def tvmaze_show_match_key(value: str | None) -> str:
+    return normalized_folder_key(canonical_show_title(value) or value)
+
+
+def fetch_tvmaze_episodes(settings: Settings, show_title: str) -> dict[tuple[int, int], dict[str, Any]]:
+    if not settings.tvmaze_enabled or not show_title:
+        return {}
+    base_url = settings.tvmaze_base_url.rstrip("/")
+    try:
+        search_response = httpx.get(
+            f"{base_url}/search/shows",
+            params={"q": show_title},
+            timeout=8,
+            follow_redirects=True,
+        )
+        search_response.raise_for_status()
+        search_results = search_response.json()
+    except (httpx.HTTPError, ValueError):
+        return {}
+    if not isinstance(search_results, list) or not search_results:
+        return {}
+    expected_key = tvmaze_show_match_key(show_title)
+    selected_show = None
+    for result in search_results:
+        show = result.get("show") if isinstance(result, dict) else None
+        if isinstance(show, dict) and tvmaze_show_match_key(show.get("name")) == expected_key:
+            selected_show = show
+            break
+    if selected_show is None:
+        first = search_results[0]
+        selected_show = first.get("show") if isinstance(first, dict) else None
+    show_id = selected_show.get("id") if isinstance(selected_show, dict) else None
+    if not show_id:
+        return {}
+    try:
+        episodes_response = httpx.get(
+            f"{base_url}/shows/{show_id}/episodes",
+            params={"specials": "1"},
+            timeout=12,
+            follow_redirects=True,
+        )
+        episodes_response.raise_for_status()
+        episodes = episodes_response.json()
+    except (httpx.HTTPError, ValueError):
+        return {}
+    if not isinstance(episodes, list):
+        return {}
+    keyed: dict[tuple[int, int], dict[str, Any]] = {}
+    for episode in episodes:
+        if not isinstance(episode, dict):
+            continue
+        season = safe_int(episode.get("season"))
+        number = safe_int(episode.get("number"))
+        name = str(episode.get("name") or "").strip()
+        if season is None or number is None or not name:
+            continue
+        keyed[(season, number)] = episode
+    return keyed
+
+
+def enrich_tv_episode_metadata(conn: sqlite3.Connection, settings: Settings) -> int:
+    if not settings.tvmaze_enabled:
+        return 0
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind = 'tv'
+           AND show_title IS NOT NULL
+           AND show_title != ''
+           AND season_number IS NOT NULL
+           AND episode_number IS NOT NULL
+           AND COALESCE(source, '') != 'plex'
+           AND COALESCE(metadata_source, '') != 'plex'
+        """
+    ).fetchall()
+    by_show: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        by_show.setdefault(row["show_title"], []).append(row)
+    updated = 0
+    now = utcnow()
+    for show_title, show_rows in by_show.items():
+        episodes = fetch_tvmaze_episodes(settings, show_title)
+        if not episodes:
+            continue
+        for row in show_rows:
+            season = safe_int(row["season_number"])
+            number = safe_int(row["episode_number"])
+            if season is None or number is None:
+                continue
+            episode = episodes.get((season, number))
+            if not episode:
+                continue
+            episode_title = str(episode.get("name") or "").strip()
+            if not episode_title:
+                continue
+            airdate = str(episode.get("airdate") or "").strip() or None
+            year = safe_int(airdate[:4]) if airdate else None
+            summary = clean_html_summary(episode.get("summary"))
+            sort_title = normalize_sort_title(f"{show_title} {season:02d} {number:03d} {episode_title}")
+            desired: dict[str, Any] = {
+                "title": episode_title,
+                "sort_title": sort_title,
+                "episode_title": episode_title,
+                "metadata_source": "tvmaze",
+            }
+            if summary and not row["summary"]:
+                desired["summary"] = summary
+            if airdate and not row["originally_available_at"]:
+                desired["originally_available_at"] = airdate
+            if year and not row["year"]:
+                desired["year"] = year
+            updates: list[str] = []
+            values: list[Any] = []
+            for column, value in desired.items():
+                if row[column] == value:
+                    continue
+                updates.append(f"{column} = ?")
+                values.append(value)
+            if not updates:
+                continue
+            updates.append("updated_at = ?")
+            values.extend([now, row["id"]])
+            conn.execute(f"UPDATE media SET {', '.join(updates)} WHERE id = ?", values)
+            updated += 1
+    return updated
 
 
 def merged_external_ratings(primary: list[dict[str, Any]], fallback: list[dict[str, Any]]) -> list[dict[str, Any]]:

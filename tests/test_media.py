@@ -210,6 +210,69 @@ def test_scanner_catalogs_media_and_sidecar_subtitle(tmp_path: Path) -> None:
     assert media["year"] == 2020
 
 
+def test_scanner_scrapes_episode_names_from_tvmaze(tmp_path: Path, monkeypatch) -> None:
+    tv = tmp_path / "tv"
+    movies = tmp_path / "movies"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for path in [movies, tv, music, downloads, subtitles]:
+        path.mkdir()
+    make_sparse_file(tv / "Devs.S01E03.Release.Name.1080p.mkv", 30 * 1024 * 1024)
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/search/shows"):
+            return FakeResponse([{"score": 1.0, "show": {"id": 42, "name": "Devs"}}])
+        if url.endswith("/shows/42/episodes"):
+            return FakeResponse(
+                [
+                    {
+                        "season": 1,
+                        "number": 3,
+                        "name": "The Episode",
+                        "summary": "<p>A cleaner title.</p>",
+                        "airdate": "2020-03-12",
+                    }
+                ]
+            )
+        raise AssertionError(url)
+
+    monkeypatch.setattr("hometv.media.httpx.get", fake_get)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=False,
+        tvmaze_enabled=True,
+        tvmaze_base_url="https://api.tvmaze.test",
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    result = MediaScanner(settings).scan(conn)
+    assert result["episode_titles"] == 1
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["title"] == "The Episode"
+    assert media["episode_title"] == "The Episode"
+    assert media["summary"] == "A cleaner title."
+    assert media["year"] == 2020
+    assert media["metadata_source"] == "tvmaze"
+
+
 def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
     movies = tmp_path / "movies"
     tv = tmp_path / "tv"

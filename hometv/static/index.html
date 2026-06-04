@@ -11,9 +11,14 @@
       <section class="auth-panel">
         <div>
           <p class="eyebrow">Home TV</p>
-          <h1>Your media library</h1>
+          <h1 id="auth-title">Sign in</h1>
+          <p id="auth-subtitle" class="auth-subtitle">Use your Home TV account.</p>
         </div>
-        <form id="auth-form">
+        <div class="auth-mode-switch" role="tablist" aria-label="Authentication mode">
+          <button id="auth-login-tab" type="button" class="active" role="tab" aria-selected="true">Sign in</button>
+          <button id="auth-register-tab" type="button" role="tab" aria-selected="false">Create account</button>
+        </div>
+        <form id="auth-form" novalidate>
           <label>
             Username
             <input id="username" autocomplete="username" required minlength="2" />
@@ -22,10 +27,7 @@
             Password
             <input id="password" type="password" autocomplete="current-password" required minlength="8" />
           </label>
-          <div class="auth-actions">
-            <button type="submit" data-mode="login"><i data-lucide="log-in"></i><span>Sign In</span></button>
-            <button type="button" id="register"><i data-lucide="user-plus"></i><span>Register</span></button>
-          </div>
+          <button id="auth-submit" type="submit"><i data-lucide="log-in"></i><span>Sign in</span></button>
           <p id="auth-error" class="error"></p>
         </form>
       </section>
@@ -51,6 +53,7 @@
           <button class="nav" data-kind="music"><i data-lucide="music"></i><span>Music</span></button>
           <button class="nav" data-view="catalog"><i data-lucide="tags"></i><span>Catalog</span></button>
           <button class="nav" data-view="people"><i data-lucide="users"></i><span>People</span></button>
+          <button class="nav" data-view="settings"><i data-lucide="settings"></i><span>Settings</span></button>
           <button class="nav" data-view="downloads"><i data-lucide="download"></i><span>Imports</span></button>
         </nav>
         <div class="sidebar-actions">
@@ -149,7 +152,7 @@
               <h3>Friend activity</h3>
             </div>
             <div id="friend-activity-list" class="social-list"></div>
-            <div id="friend-activity-empty" class="empty compact-empty hidden">No friend activity yet.</div>
+            <div id="friend-activity-empty" class="empty compact-empty hidden">No shared friend activity yet.</div>
           </section>
           <section class="dashboard-section">
             <div class="section-heading">
@@ -157,6 +160,22 @@
             </div>
             <div id="users-list" class="social-list"></div>
             <div id="users-empty" class="empty compact-empty hidden">No other users yet.</div>
+          </section>
+        </section>
+
+        <section id="settings-view" class="settings-view hidden">
+          <section class="dashboard-section settings-panel">
+            <div class="section-heading">
+              <h3>User settings</h3>
+            </div>
+            <label class="toggle-row">
+              <input id="settings-show-activity" type="checkbox" />
+              <span>
+                <strong>Show others my activity</strong>
+                <small>Friends can see recently watched movies and episodes.</small>
+              </span>
+            </label>
+            <p id="settings-status" class="subtitle-search-state"></p>
           </section>
         </section>
 
@@ -194,6 +213,7 @@
     </main>
 
     <div id="resume-bar" class="resume-bar hidden" role="region" aria-label="Resume playback"></div>
+    <div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
     <div id="mini-player" class="mini-player hidden" role="region" aria-label="Mini player">
       <div id="mini-player-stage" class="mini-player-stage"></div>
       <div class="mini-player-overlay">

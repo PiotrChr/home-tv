@@ -1,5 +1,6 @@
 const state = {
   user: null,
+  authMode: "login",
   view: "dashboard",
   kind: "all",
   query: "",
@@ -7,6 +8,7 @@ const state = {
   media: [],
   lists: [],
   friends: [],
+  settings: null,
   currentPlayback: null,
   selected: null,
   pendingListItem: null,
@@ -41,13 +43,36 @@ async function api(path, options = {}) {
   if (!response.ok) {
     let detail = response.statusText;
     try {
-      detail = (await response.json()).detail || detail;
+      detail = formatApiDetail((await response.json()).detail || detail);
     } catch (_) {
       // Ignore non-JSON error bodies.
     }
     throw new Error(detail);
   }
   return response.json();
+}
+
+function formatApiDetail(detail) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(formatValidationIssue).filter(Boolean).join("; ") || "Request failed";
+  }
+  if (detail && typeof detail === "object") {
+    for (const key of ["message", "msg", "detail", "error"]) {
+      if (typeof detail[key] === "string") return detail[key];
+    }
+    const values = Object.values(detail).filter((value) => typeof value === "string");
+    if (values.length) return values.join("; ");
+  }
+  return "Request failed";
+}
+
+function formatValidationIssue(issue) {
+  if (!issue || typeof issue !== "object") return String(issue || "");
+  const loc = Array.isArray(issue.loc) ? issue.loc.filter((part) => part !== "body") : [];
+  const field = loc.length ? String(loc[loc.length - 1]).replace(/_/g, " ") : "";
+  const label = field ? `${field.charAt(0).toUpperCase()}${field.slice(1)}: ` : "";
+  return `${label}${issue.msg || "Invalid value"}`;
 }
 
 function icons() {
@@ -78,6 +103,25 @@ function renderLoadingIndicator() {
   if (visible) icons();
 }
 
+function showToast(title, detail = "", timeoutMs = 5200) {
+  const stack = el("toast-stack");
+  if (!stack) return;
+  const toast = document.createElement("article");
+  toast.className = "toast";
+  toast.innerHTML = `
+    <span>
+      <strong>${escapeHtml(title)}</strong>
+      ${detail ? `<small>${escapeHtml(detail)}</small>` : ""}
+    </span>
+    <button type="button" class="icon-button" title="Dismiss" aria-label="Dismiss"><i data-lucide="x"></i></button>
+  `;
+  const remove = () => toast.remove();
+  toast.querySelector("button").addEventListener("click", remove);
+  stack.prepend(toast);
+  window.setTimeout(remove, timeoutMs);
+  icons();
+}
+
 async function boot() {
   try {
     state.user = await api("/api/me");
@@ -92,11 +136,12 @@ async function boot() {
 }
 
 function bindEvents() {
+  el("auth-login-tab").addEventListener("click", () => setAuthMode("login"));
+  el("auth-register-tab").addEventListener("click", () => setAuthMode("register"));
   el("auth-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    await authenticate("login");
+    await authenticate(state.authMode);
   });
-  el("register").addEventListener("click", () => authenticate("register"));
   el("logout").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
     showAuth();
@@ -170,21 +215,53 @@ function bindEvents() {
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
   el("subtitle-search").addEventListener("submit", searchSubtitles);
   el("download-form").addEventListener("submit", createDownload);
+  el("settings-show-activity").addEventListener("change", saveUserSettings);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") sendPlaybackBeacon("progress");
   });
 }
 
+function setAuthMode(mode) {
+  state.authMode = mode === "register" ? "register" : "login";
+  const isRegister = state.authMode === "register";
+  el("auth-title").textContent = isRegister ? "Create account" : "Sign in";
+  el("auth-subtitle").textContent = isRegister ? "Open registration is enabled." : "Use your Home TV account.";
+  el("password").autocomplete = isRegister ? "new-password" : "current-password";
+  el("auth-submit").innerHTML = isRegister
+    ? '<i data-lucide="user-plus"></i><span>Create account</span>'
+    : '<i data-lucide="log-in"></i><span>Sign in</span>';
+  el("auth-login-tab").classList.toggle("active", !isRegister);
+  el("auth-register-tab").classList.toggle("active", isRegister);
+  el("auth-login-tab").setAttribute("aria-selected", String(!isRegister));
+  el("auth-register-tab").setAttribute("aria-selected", String(isRegister));
+  el("auth-error").textContent = "";
+  icons();
+}
+
+function validateAuthPayload(payload) {
+  if (!payload.username) return "Enter a username.";
+  if (payload.username.length < 2) return "Username must be at least 2 characters.";
+  if (!payload.password) return "Enter a password.";
+  if (payload.password.length < 8) return "Password must be at least 8 characters.";
+  return "";
+}
+
 async function authenticate(mode) {
   el("auth-error").textContent = "";
+  const payload = {
+    username: el("username").value.trim(),
+    password: el("password").value,
+  };
+  const validationError = validateAuthPayload(payload);
+  if (validationError) {
+    el("auth-error").textContent = validationError;
+    return;
+  }
   try {
     state.user = await api(`/api/auth/${mode}`, {
       method: "POST",
-      body: JSON.stringify({
-        username: el("username").value,
-        password: el("password").value,
-      }),
+      body: JSON.stringify(payload),
     });
     showApp();
     restoreSidebarState();
@@ -195,6 +272,7 @@ async function authenticate(mode) {
 }
 
 function showAuth() {
+  setAuthMode("login");
   el("auth").classList.remove("hidden");
   el("app").classList.add("hidden");
 }
@@ -276,6 +354,11 @@ async function loadCurrentView() {
     await loadPeople();
     return;
   }
+  if (state.view === "settings") {
+    el("settings-view").classList.remove("hidden");
+    await loadSettings();
+    return;
+  }
   if (state.view === "dashboard") {
     el("dashboard-view").classList.remove("hidden");
     await loadDashboard();
@@ -286,7 +369,7 @@ async function loadCurrentView() {
 }
 
 function hideViews() {
-  ["dashboard-view", "library-view", "downloads-view", "catalog-view", "series-view", "people-view"].forEach((id) => {
+  ["dashboard-view", "library-view", "downloads-view", "catalog-view", "series-view", "people-view", "settings-view"].forEach((id) => {
     el(id).classList.add("hidden");
   });
 }
@@ -866,6 +949,38 @@ function renderFriendActivity(items) {
 function activityStatus(item) {
   if (item.completed) return `watched ${formatDate(item.last_watched_at)}`;
   return `started ${formatDate(item.last_watched_at)}`;
+}
+
+async function loadSettings() {
+  return withLoading("Loading settings", async () => {
+    state.settings = await api("/api/settings");
+    renderSettings();
+  });
+}
+
+function renderSettings() {
+  el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
+  el("settings-status").textContent = "";
+}
+
+async function saveUserSettings(event) {
+  const checkbox = event.target;
+  checkbox.disabled = true;
+  el("settings-status").textContent = "Saving...";
+  try {
+    state.settings = await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ show_activity: checkbox.checked }),
+    });
+    renderSettings();
+    el("settings-status").textContent = "Saved";
+    showToast("Settings saved", state.settings.show_activity ? "Activity sharing is on." : "Activity sharing is off.");
+  } catch (error) {
+    checkbox.checked = !checkbox.checked;
+    el("settings-status").textContent = error.message;
+  } finally {
+    checkbox.disabled = false;
+  }
 }
 
 function socialRow(title, subtitle, icon) {
@@ -2407,12 +2522,30 @@ async function runLibraryJob(path, label) {
   const loadingLabel = path.includes("plex-import") ? "Importing from Plex" : "Scanning libraries";
   return withLoading(loadingLabel, async () => {
     el("status-line").textContent = "Working...";
-    const result = await api(path, { method: "POST" });
-    const art = result.artwork ? `, ${result.artwork} art` : "";
-    const duplicates = result.duplicates ? `, ${result.duplicates} duplicates hidden` : "";
-    el("status-line").textContent = `${label}: ${result.media ?? result.imported ?? 0} media, ${result.subtitles ?? 0} subtitles${art}${duplicates}`;
-    await loadCurrentView();
+    try {
+      const result = await api(path, { method: "POST" });
+      const summary = libraryJobSummary(result);
+      el("status-line").textContent = `${label}: ${summary}`;
+      showToast(label, summary);
+      await loadCurrentView();
+    } catch (error) {
+      el("status-line").textContent = error.message;
+      showToast(`${label} failed`, error.message, 8000);
+    }
   });
+}
+
+function libraryJobSummary(result) {
+  const mediaCount = result.media ?? result.imported ?? 0;
+  const parts = [`${pluralize(mediaCount, "media", "media")}`];
+  if (Number(result.subtitles || 0) > 0) parts.push(pluralize(result.subtitles, "subtitle"));
+  if (Number(result.episode_titles || 0) > 0) parts.push(`${pluralize(result.episode_titles, "episode title")} scraped`);
+  if (Number(result.artwork || 0) > 0) parts.push(`${pluralize(result.artwork, "art item")} copied`);
+  if (Number(result.repairs || 0) > 0) parts.push(`${pluralize(result.repairs, "catalog fix")} applied`);
+  if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);
+  if (Number(result.duplicates || 0) > 0) parts.push(`${pluralize(result.duplicates, "duplicate")} hidden`);
+  if (result.error) parts.push(result.error);
+  return parts.join(", ");
 }
 
 async function createDownload(event) {

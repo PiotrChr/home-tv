@@ -114,6 +114,8 @@ to the deployed NAS values:
 | `HOME_TV_OPEN_REGISTRATION` | `true` |
 | `HOME_TV_PROBE_ON_SCAN` | `false` |
 | `HOME_TV_GENERATE_ART` | `true` |
+| `HOME_TV_TVMAZE_ENABLED` | `true` |
+| `TVMAZE_BASE_URL` | `https://api.tvmaze.com` |
 | `HOME_TV_ENABLE_DIRECT_DOWNLOADS` | `true` |
 | `HOME_TV_CPU` | `3000` |
 | `HOME_TV_MEMORY` | `4096` |
@@ -176,6 +178,9 @@ mark duplicate movie rows so they do not appear as duplicate cards.
   OMDb for IMDb/Rotten Tomatoes/Metacritic-style ratings and stores them on the
   media row. Without it, Home TV displays the critic/audience ratings already
   imported from Plex.
+- `HOME_TV_TVMAZE_ENABLED`: optional TV episode metadata toggle. Defaults to
+  `true`; scans use TVmaze to replace filename-derived episode labels when a
+  show, season, and episode number can be matched.
 - `PYTHON_BASE_IMAGE`: optional build-time base image override. Defaults to
   `python:3.12-slim`.
 - `HOME_TV_FORCE_PULL`: optional Nomad Docker pull control. Use `true` for
