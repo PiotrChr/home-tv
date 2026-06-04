@@ -70,7 +70,7 @@ The workflow is tuned for the current home runner:
 - container: `git.home:3001/pchrusciel/deploy-toolkit:latest`
 - registry: `192.168.1.119:3001`
 - default image: `192.168.1.119:3001/pchrusciel/home-tv`
-- default Nomad API from the runner: `http://127.0.0.1:4646`
+- default Nomad API from the Gitea job container: `http://192.168.1.119:4646`
 
 If `REGISTRY_TOKEN` is not set, the workflow keeps the image local on the
 runner/Nomad node as `home-tv:<commit-sha>` and deploys with
@@ -105,7 +105,7 @@ to the deployed NAS values:
 | `IMAGE_NAME` | `pchrusciel/home-tv` |
 | `PYTHON_BASE_IMAGE` | `git.home:3001/pchrusciel/deploy-toolkit:latest` in the Gitea workflow; `python:3.12-slim` for generic local Docker builds |
 | `HOME_TV_FORCE_PULL` | `false` for local-image deploys; the Gitea workflow sets it to `true` only when it pushes a registry image |
-| `NOMAD_ADDR` | `http://127.0.0.1:4646` |
+| `NOMAD_ADDR` | `http://192.168.1.119:4646` in the Gitea workflow; `http://127.0.0.1:4646` for local CLI deploys |
 | `HOME_TV_NOMAD_JOB_NAME` | `home-tv` |
 | `HOME_TV_NOMAD_DATACENTER` | `home` |
 | `HOME_TV_NOMAD_NODE_CLASS_REGEX` | `nas` |
