@@ -1,5 +1,5 @@
 ARG PYTHON_BASE_IMAGE=python:3.12-slim
-FROM ${PYTHON_BASE_IMAGE}
+FROM ${PYTHON_BASE_IMAGE} AS app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -30,6 +30,13 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY hometv ./hometv
 
+FROM app AS test
+COPY pyproject.toml ./
+COPY tests ./tests
+RUN /opt/venv/bin/pip install -e ".[test]" \
+    && /opt/venv/bin/python -m pytest -q
+
+FROM app AS runtime
 RUN mkdir -p /data && chown -R 1000:1000 /data /app /opt/venv
 USER 1000:1000
 
