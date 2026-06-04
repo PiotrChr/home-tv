@@ -1,0 +1,93 @@
+import sqlite3
+
+from fastapi.testclient import TestClient
+
+from hometv import app as app_module
+from hometv.database import SCHEMA
+from hometv.media import upsert_media
+
+
+def test_friendship_recommendations_and_activity() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    movie_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/example.mkv",
+            "title": "Example Movie",
+            "sort_title": "example movie",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        alice = TestClient(app_module.app)
+        bob = TestClient(app_module.app)
+        alice_user = alice.post(
+            "/api/auth/register",
+            json={"username": "alice", "password": "correct horse battery staple"},
+        ).json()
+        bob_user = bob.post(
+            "/api/auth/register",
+            json={"username": "bob", "password": "correct horse battery staple"},
+        ).json()
+
+        bob.put(
+            f"/api/media/{movie_id}/progress",
+            json={"position_seconds": 55, "duration_seconds": 120, "event": "start"},
+        )
+
+        users = alice.get("/api/users").json()["items"]
+        bob_directory = next(item for item in users if item["id"] == bob_user["id"])
+        assert bob_directory["friendship_status"] == "none"
+
+        blocked_recommendation = alice.post(
+            f"/api/users/{bob_user['id']}/recommendations",
+            json={"item_type": "media", "media_id": movie_id, "message": "Watch this"},
+        )
+        assert blocked_recommendation.status_code == 403
+        blocked_activity = alice.get(f"/api/friends/{bob_user['id']}/activity")
+        assert blocked_activity.status_code == 403
+
+        request = alice.post(f"/api/users/{bob_user['id']}/friend-request")
+        assert request.status_code == 200
+        assert request.json()["friendship"]["status"] == "pending"
+
+        bob_users = bob.get("/api/users").json()["items"]
+        alice_directory = next(item for item in bob_users if item["id"] == alice_user["id"])
+        assert alice_directory["friendship_status"] == "incoming"
+
+        accepted = bob.post(f"/api/friends/{alice_directory['friendship_id']}/accept")
+        assert accepted.status_code == 200
+        assert accepted.json()["friendship"]["status"] == "accepted"
+
+        recommendation = alice.post(
+            f"/api/users/{bob_user['id']}/recommendations",
+            json={"item_type": "media", "media_id": movie_id, "message": "Watch this"},
+        )
+        assert recommendation.status_code == 200
+        assert recommendation.json()["recommendation"]["media"]["title"] == "Example Movie"
+
+        incoming = bob.get("/api/recommendations").json()["incoming"]
+        assert incoming[0]["from_user"]["username"] == "alice"
+        assert incoming[0]["media"]["id"] == movie_id
+        assert incoming[0]["message"] == "Watch this"
+
+        activity = alice.get("/api/friends/activity").json()["items"]
+        assert activity[0]["friend"]["username"] == "bob"
+        assert activity[0]["media"]["title"] == "Example Movie"
+        assert activity[0]["media"]["progress_seconds"] == 55
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

@@ -1,0 +1,167 @@
+# Home TV
+
+Home TV is a small self-hosted media server for personal libraries. It catalogs
+movie, TV, and music folders, streams files with HTTP range support, can start
+HLS transcodes with ffmpeg, imports Plex library database entries, manages local
+subtitles, supports music playlists with queue/shuffle playback, and supports
+direct HTTP(S) imports for media you are allowed to use.
+
+It is intentionally not a torrent or piracy automation tool. Magnet links and
+`.torrent` inputs are rejected.
+
+## Local run
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[test]"
+cp .env.example .env
+make run
+```
+
+Open `http://localhost:8099`, register the first account, then scan libraries.
+
+## Docker
+
+```bash
+make build
+docker run --rm -p 8099:8099 \
+  -e HOME_TV_SECRET_KEY=change-me \
+  -v "$PWD/data:/data" \
+  -v "/path/to/Movies:/data/movies:ro" \
+  -v "/path/to/TV:/data/tv:ro" \
+  -v "/path/to/Music:/data/music:ro" \
+  home-tv:local
+```
+
+## Nomad deployment
+
+The repo includes a generic Nomad job template at
+`deploy/nomad/home-tv.nomad.hcl.tpl`. It is rendered from environment variables,
+so local `.env` files and CI secrets can use the same deployment path.
+
+Render the job locally:
+
+```bash
+cp .env.example .env
+$EDITOR .env
+make render-nomad
+```
+
+Deploy it with a local Nomad CLI:
+
+```bash
+NOMAD_ADDR=http://127.0.0.1:4646 make deploy-nomad
+```
+
+The Nomad client must already define the host volumes named in `.env`:
+`home_tv_data`, `movies_library`, `tv_library`, `music_library`,
+`torrent_downloads`, `subtitles_library`, and `plex_config`.
+
+## Gitea Actions deployment
+
+`.gitea/workflows/deploy.yml` runs tests, builds a Docker image, pushes it to a
+registry, renders the Nomad job, and runs `nomad job run`. The default trigger is
+a push to `main`, plus manual `workflow_dispatch`.
+
+Runner prerequisites:
+
+- Docker with buildx enabled.
+- Network access to the Docker registry and Nomad API.
+- If using an HTTP local registry, Docker on the runner must trust it as an
+  insecure registry.
+
+Set these Gitea repository variables for the current NAS:
+
+| Variable | Value |
+| --- | --- |
+| `REGISTRY_HOST` | `192.168.1.119:5000` |
+| `HOME_TV_IMAGE_REPOSITORY` | `192.168.1.119:5000/home-tv` |
+| `HOME_TV_PLATFORM` | `linux/amd64` |
+| `NOMAD_ADDR` | `http://192.168.1.119:4646` |
+| `NOMAD_VERSION` | `1.10.5` |
+| `HOME_TV_NOMAD_JOB_NAME` | `home-tv` |
+| `HOME_TV_NOMAD_DATACENTER` | `home` |
+| `HOME_TV_NOMAD_NODE_CLASS_REGEX` | `nas` |
+| `HOME_TV_PORT` | `8099` |
+| `HOME_TV_OPEN_REGISTRATION` | `true` |
+| `HOME_TV_PROBE_ON_SCAN` | `false` |
+| `HOME_TV_GENERATE_ART` | `true` |
+| `HOME_TV_ENABLE_DIRECT_DOWNLOADS` | `true` |
+| `HOME_TV_CPU` | `3000` |
+| `HOME_TV_MEMORY` | `4096` |
+| `HOME_TV_VOLUME_DATA` | `home_tv_data` |
+| `HOME_TV_VOLUME_MOVIES` | `movies_library` |
+| `HOME_TV_VOLUME_TV` | `tv_library` |
+| `HOME_TV_VOLUME_MUSIC` | `music_library` |
+| `HOME_TV_VOLUME_DOWNLOADS` | `torrent_downloads` |
+| `HOME_TV_VOLUME_SUBTITLES` | `subtitles_library` |
+| `HOME_TV_VOLUME_PLEX_CONFIG` | `plex_config` |
+
+Set these Gitea repository secrets:
+
+| Secret | Value |
+| --- | --- |
+| `HOME_TV_SECRET_KEY` | A long random value; copy the current value from `nas-server/.env` if keeping existing sessions. |
+| `OPENSUBTITLES_API_KEY` | Your OpenSubtitles API key. |
+| `OPENSUBTITLES_USERNAME` | Optional but needed for the authenticated OpenSubtitles download flow. |
+| `OPENSUBTITLES_PASSWORD` | Optional but needed with `OPENSUBTITLES_USERNAME`. |
+| `SUBDL_API_KEY` | Your SubDL API key. |
+| `OMDB_API_KEY` | Optional OMDb key for external ratings and metadata enrichment. |
+| `NOMAD_TOKEN` | Nomad ACL token, only if ACLs are enabled. |
+| `REGISTRY_USERNAME` | Registry username, only if the registry requires login. |
+| `REGISTRY_PASSWORD` | Registry password, only if the registry requires login. |
+
+## Existing NAS helper
+
+For this workstation, the sibling `nas-server` repo still contains the live
+Nomad/Caddy wiring. Runtime secrets and local deployment settings live in:
+
+```bash
+/Users/piotrchrusciel/Documents/Work/Programming.nosync/nas-server/.env
+```
+
+Build and push the image on the NAS:
+
+```bash
+make remote-build
+```
+
+Deploy through the sibling repo:
+
+```bash
+make deploy
+```
+
+Verify health:
+
+```bash
+curl -sS http://192.168.1.119:8099/healthz
+curl -ksS https://hometv.home/healthz
+curl -ksS https://home-tv.home/healthz
+```
+
+After deploy or library path changes, run a scan from the UI. Scans catalog new
+files, discover sidecar subtitles, import music covers from album folders, and
+mark duplicate movie rows so they do not appear as duplicate cards.
+
+## Useful environment
+
+- `HOME_TV_SECRET_KEY`: required in production.
+- `HOME_TV_DATA_DIR`: app database, posters, subtitles, and transcode cache.
+- `HOME_TV_MOVIES_DIR`, `HOME_TV_TV_DIR`, `HOME_TV_MUSIC_DIR`: library roots.
+- `HOME_TV_DOWNLOADS_DIR`: direct import target.
+- `HOME_TV_SUBTITLES_DIR`: optional external subtitle store.
+- `HOME_TV_PLEX_CONFIG_DIR`: Plex config root for database discovery.
+- `HOME_TV_PLEX_DB_PATH`: explicit Plex SQLite database path.
+- `OPENSUBTITLES_API_KEY`, `OPENSUBTITLES_USERNAME`, `OPENSUBTITLES_PASSWORD`:
+  optional OpenSubtitles credentials. The API key enables provider access;
+  username/password are needed for the login token flow used by authenticated
+  downloads.
+- `SUBDL_API_KEY`: optional SubDL subtitle search/download credential.
+- `OMDB_API_KEY`: optional metadata credential. When set, Plex import also asks
+  OMDb for IMDb/Rotten Tomatoes/Metacritic-style ratings and stores them on the
+  media row. Without it, Home TV displays the critic/audience ratings already
+  imported from Plex.
+
+Do not commit real keys to this repo. Keep deployment keys in `nas-server/.env`.

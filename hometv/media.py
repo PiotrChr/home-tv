@@ -1,0 +1,1480 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+import httpx
+
+from .config import Settings
+
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m2ts"}
+AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
+SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+MOVIE_LIKE_KINDS = {"movie", "video"}
+COVER_FILENAMES = {
+    "cover",
+    "folder",
+    "front",
+    "album",
+    "albumart",
+    "album art",
+}
+MEDIA_LIST_FIELDS = {"genres", "tags", "collections", "countries", "directors", "writers", "actors"}
+MEDIA_JSON_FIELDS = {"external_ratings"}
+MEDIA_REQUIRED_COLUMNS = ["title", "sort_title", "kind", "library", "container", "mime_type", "size_bytes"]
+MEDIA_OPTIONAL_COLUMNS = [
+    "year",
+    "duration_seconds",
+    "width",
+    "height",
+    "artist",
+    "album",
+    "track",
+    "summary",
+    "plex_guid",
+    "plex_rating_key",
+    "metadata_source",
+    "content_rating",
+    "rating",
+    "audience_rating",
+    "external_ratings",
+    "originally_available_at",
+    "tagline",
+    "studio",
+    "genres",
+    "tags",
+    "collections",
+    "countries",
+    "directors",
+    "writers",
+    "actors",
+    "show_title",
+    "season_number",
+    "episode_number",
+    "episode_title",
+    "parent_title",
+    "grandparent_title",
+    "art_path",
+]
+MUSIC_RELEASE_NOISE_RE = re.compile(
+    r"\b("
+    r"discograph(?:y|ies)|dyscograph(?:y|ies)|flac|mp3|m4a|aac|ogg|opus|wav|lossless|"
+    r"logs?|scans?|cue|eac|covers?|booklets?|wallpapers?|comics?|"
+    r"mfsl|ultradisc|remaster(?:ed)?|deluxe|expanded|anniversary|"
+    r"editions?|vinyl|sacd|cd|24bit|16bit|"
+    r"rutracker|torrent|webrip|web-dl|bluray|x264|x265|h264|h265"
+    r")\b",
+    flags=re.I,
+)
+TRAILING_UPLOADER_RE = re.compile(r"\s+\b[a-z][a-z0-9]*\d{2,}[a-z0-9]*\b\s*$", flags=re.I)
+TITLE_SMALL_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "but",
+    "by",
+    "for",
+    "from",
+    "in",
+    "nor",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "with",
+}
+MUSIC_CATEGORY_FOLDERS = {
+    "album",
+    "albums",
+    "ep",
+    "eps",
+    "single",
+    "singles",
+    "soundtrack",
+    "soundtracks",
+}
+MUSIC_LIBRARY_ROOTS = {"data", "downloads", "music", "movies", "tv", "plex"}
+MUSIC_DISC_FOLDER_RE = re.compile(r"^(?:cd|disc|disk)\s*[-_ ]?\s*0*\d{1,2}(?:\s*(?:[\[(].*[\])]|\b.*))?$", flags=re.I)
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def supported_media(path: Path) -> bool:
+    return (
+        not ignored_media_path(path)
+        and path.suffix.lower() in VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+        and not auxiliary_media_path(path)
+    )
+
+
+def ignored_media_path(path: Path) -> bool:
+    return path.name.startswith(".") or any(part.startswith("._") for part in path.parts)
+
+
+def auxiliary_media_path(path: Path) -> bool:
+    if path.suffix.lower() not in VIDEO_EXTENSIONS:
+        return False
+    normalized_parts = [re.sub(r"[\s._-]+", " ", part).strip().lower() for part in path.parts]
+    stem = re.sub(r"[\s._-]+", " ", path.stem).strip().lower()
+    if stem in {"sample", "trailer", "extras", "featurette", "featurettes"}:
+        return True
+    if re.search(r"\b(sample|trailer|theatrical trailer|featurette|behind the scenes|deleted scenes)\b", stem):
+        return True
+    if any(part in {"samples", "sample", "trailers", "trailer", "extras", "featurettes", "featurette"} for part in normalized_parts):
+        return True
+    try:
+        if path.stat().st_size < 25 * 1024 * 1024:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def media_kind_for_path(path: Path, default_kind: str = "movie") -> str:
+    suffix = path.suffix.lower()
+    if suffix in AUDIO_EXTENSIONS:
+        return "music"
+    if default_kind == "tv":
+        return "tv"
+    if default_kind == "download":
+        return "video"
+    return "movie"
+
+
+def clean_title(raw: str) -> tuple[str, int | None]:
+    name = re.sub(r"[._]+", " ", raw)
+    name = re.sub(r"\s+", " ", name).strip()
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
+    year = int(year_match.group(1)) if year_match else None
+    if year_match:
+        name = name[: year_match.start()]
+    name = re.sub(r"\b(1080p|720p|2160p|4k|bluray|webrip|web-dl|x264|x265|h264|h265)\b", "", name, flags=re.I)
+    name = clean_title_punctuation(name)
+    return (name or raw, year)
+
+
+def collapse_whitespace(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip(" -_")
+
+
+def clean_title_punctuation(value: str) -> str:
+    text = re.sub(r"\s+", " ", value).strip(" -_.")
+    text = re.sub(r"[\s._-]*[\[({]+$", "", text)
+    text = re.sub(r"^[\])}]+[\s._-]*", "", text)
+    return text.strip(" -_.")
+
+
+def display_title_case(value: str) -> str:
+    words = re.split(r"(\s+)", collapse_whitespace(value))
+    cased: list[str] = []
+    word_index = 0
+    for token in words:
+        if not token or token.isspace():
+            cased.append(token)
+            continue
+        lower = token.lower()
+        if lower in TITLE_SMALL_WORDS and word_index > 0:
+            cased.append(lower)
+        elif token.isupper() and 1 < len(token) <= 4:
+            cased.append(token)
+        else:
+            cased.append(token[:1].upper() + token[1:].lower())
+        word_index += 1
+    return "".join(cased).strip()
+
+
+def canonical_show_title(value: str | None) -> str | None:
+    if not value:
+        return None
+    title, _ = clean_title(str(value))
+    title = clean_title_punctuation(title)
+    if not title:
+        return None
+    return display_title_case(title)
+
+
+def normalized_folder_key(value: str | None) -> str:
+    if not value:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+
+
+def is_music_category_folder(value: str | None) -> bool:
+    return normalized_folder_key(value) in MUSIC_CATEGORY_FOLDERS
+
+
+def is_music_library_root(value: str | None) -> bool:
+    return normalized_folder_key(value) in MUSIC_LIBRARY_ROOTS
+
+
+def music_release_date_match(value: str | None) -> re.Match[str] | None:
+    if not value:
+        return None
+    return re.match(r"^(19\d{2}|20\d{2})(?:[\s._-]+(?:\d{1,2}|xx)){0,2}\s*[-–]\s*(.+)$", str(value), flags=re.I)
+
+
+def looks_like_release_date_only(value: str | None) -> bool:
+    if not value:
+        return False
+    return bool(re.fullmatch(r"(19\d{2}|20\d{2})(?:[\s._-]+(?:\d{1,2}|xx)){0,2}", str(value).strip(), flags=re.I))
+
+
+def is_music_disc_folder(value: str | None) -> bool:
+    if not value:
+        return False
+    return bool(MUSIC_DISC_FOLDER_RE.fullmatch(collapse_whitespace(re.sub(r"[._]+", " ", str(value)))))
+
+
+def music_disc_number_from_path(path: str | None) -> int | None:
+    if not path:
+        return None
+    for part in reversed(Path(path).parts[:-1]):
+        if not is_music_disc_folder(part):
+            continue
+        match = re.search(r"(?:cd|disc|disk)\s*[-_ ]?\s*0*(\d{1,2})", part, flags=re.I)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def music_track_order(item: dict[str, Any]) -> tuple[Any, ...]:
+    try:
+        track = int(item.get("track") or 9999)
+    except (TypeError, ValueError):
+        track = 9999
+    return (
+        music_disc_number_from_path(item.get("path")) or 1,
+        track,
+        normalize_sort_title(str(item.get("title") or "")),
+        str(item.get("path") or "").lower(),
+    )
+
+
+def has_music_release_noise(value: str | None) -> bool:
+    return bool(value and MUSIC_RELEASE_NOISE_RE.search(value))
+
+
+def strip_noisy_brackets(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        content = match.group(1)
+        return " " if has_music_release_noise(content) else match.group(0)
+
+    return re.sub(r"[\[(]([^\])]+)[\])]", replace, value)
+
+
+def clean_music_release_text(value: str | None, *, strip_discography: bool = True) -> str | None:
+    if not value:
+        return None
+    original = str(value)
+    noisy = has_music_release_noise(original)
+    cleaned = re.sub(r"[._]+", " ", original)
+    cleaned = strip_noisy_brackets(cleaned)
+    if strip_discography:
+        cleaned = re.sub(r"\b(?:discograph|dyscograph)(?:y|ies)\b\s*(?:\d{4}\s*[-–]\s*\d{4})?", " ", cleaned, flags=re.I)
+    if noisy:
+        cleaned = TRAILING_UPLOADER_RE.sub("", cleaned)
+    cleaned = collapse_whitespace(cleaned)
+    return cleaned or None
+
+
+def restore_music_initialisms(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        letters = re.split(r"\s+", match.group(1).strip())
+        return ".".join(letter.upper() for letter in letters) + "."
+
+    return re.sub(r"\b([A-Za-z](?!')(?:\s+[A-Za-z](?!')){1,})\b", replace, value)
+
+
+def clean_music_folder_title(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = re.sub(r"[._]+", " ", str(value))
+    if has_music_release_noise(cleaned):
+        cleaned = TRAILING_UPLOADER_RE.sub("", cleaned)
+    cleaned = collapse_whitespace(cleaned)
+    return restore_music_initialisms(cleaned) if cleaned else None
+
+
+def sanitize_music_artist(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = collapse_whitespace(re.sub(r"[._]+", " ", str(value)))
+    if is_music_category_folder(text) or is_music_library_root(text) or looks_like_release_date_only(text) or is_music_disc_folder(text):
+        return None
+    if " - " in text:
+        left, right = text.split(" - ", 1)
+        if has_music_release_noise(right):
+            text = left
+    return clean_music_release_text(text) or None
+
+
+def sanitize_music_album(value: str | None) -> tuple[str | None, int | None]:
+    if is_music_disc_folder(value) or is_music_category_folder(value) or is_music_library_root(value):
+        return None, None
+    text = clean_music_release_text(value)
+    if not text:
+        return None, None
+    year = None
+    match = music_release_date_match(text)
+    if match:
+        year = int(match.group(1))
+        text = collapse_whitespace(match.group(2))
+    text = restore_music_initialisms(text)
+    return text or None, year
+
+
+def music_metadata_from_path(path: str | Path | None) -> dict[str, Any]:
+    if not path:
+        return {}
+    parts = list(Path(path).parts)
+    if len(parts) < 3:
+        return {}
+    parent = parts[-2]
+    album_folder = parent
+    artist_index = len(parts) - 3
+    disc_title = None
+    if is_music_disc_folder(parent) and len(parts) >= 4:
+        disc_title = parent
+        album_folder = parts[-3]
+        artist_index = len(parts) - 4
+    artist_folder = parts[artist_index] if artist_index >= 0 else None
+    category = None
+    if is_music_category_folder(artist_folder) and artist_index - 1 >= 0:
+        category = artist_folder
+        artist_folder = parts[artist_index - 1]
+    elif is_music_library_root(artist_folder):
+        artist_folder = None
+
+    artist = sanitize_music_artist(artist_folder)
+    album, year = sanitize_music_album(album_folder)
+    if not album and normalized_folder_key(album_folder) in {"soundtrack", "soundtracks"}:
+        album = display_title_case(str(album_folder))
+        if artist_folder:
+            clean_artist, artist_year = clean_title(str(artist_folder))
+            artist = canonical_show_title(clean_artist) or artist
+            year = year or artist_year
+    if not artist and album_folder and " - " in album_folder:
+        candidate_artist, candidate_album = album_folder.split(" - ", 1)
+        artist = sanitize_music_artist(candidate_artist)
+        album, candidate_year = sanitize_music_album(candidate_album)
+        year = year or candidate_year
+
+    folder_title = clean_music_folder_title(album_folder)
+    if folder_title and is_music_disc_folder(folder_title):
+        folder_title = None
+    return {
+        "artist": artist,
+        "album": album,
+        "year": year,
+        "folder_title": folder_title,
+        "category": category,
+        "disc_title": disc_title,
+    }
+
+
+def bad_music_artist(value: str | None) -> bool:
+    return (
+        not value
+        or is_music_category_folder(value)
+        or is_music_library_root(value)
+        or is_music_disc_folder(value)
+        or looks_like_release_date_only(value)
+        or bool(value and has_music_release_noise(value))
+    )
+
+
+def bad_music_album(value: str | None) -> bool:
+    return (
+        not value
+        or is_music_category_folder(value)
+        or is_music_library_root(value)
+        or is_music_disc_folder(value)
+        or looks_like_release_date_only(value)
+    )
+
+
+def repair_music_metadata_from_path(item: dict[str, Any]) -> dict[str, Any]:
+    path_meta = music_metadata_from_path(item.get("path"))
+    if path_meta.get("artist") and bad_music_artist(item.get("artist")):
+        item["artist"] = path_meta["artist"]
+    if path_meta.get("album") and bad_music_album(item.get("album")):
+        item["album"] = path_meta["album"]
+    if path_meta.get("year") and not item.get("year"):
+        item["year"] = path_meta["year"]
+    folder_title = path_meta.get("folder_title")
+    if folder_title and folder_title != item.get("album"):
+        item["parent_title"] = folder_title
+    if path_meta.get("artist"):
+        item["grandparent_title"] = path_meta["artist"]
+    return item
+
+
+def sanitize_music_title(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = re.sub(r"^\s*\d{1,3}\s*[/.-]?\s*[-_.]\s*", "", str(value))
+    title, _ = clean_title(text)
+    return clean_music_release_text(title, strip_discography=False) or collapse_whitespace(str(value)) or None
+
+
+def music_sort_title(item: dict[str, Any]) -> str:
+    track = item.get("track")
+    try:
+        track_text = f"{int(track):03d}" if track is not None else ""
+    except (TypeError, ValueError):
+        track_text = ""
+    return normalize_sort_title(
+        " ".join(
+            part
+            for part in [
+                item.get("artist") or "",
+                item.get("album") or "",
+                track_text,
+                item.get("title") or "",
+            ]
+            if part
+        )
+    )
+
+
+def sanitize_media_item(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("kind") != "music":
+        return item
+    title = sanitize_music_title(item.get("title"))
+    if title:
+        item["title"] = title
+    artist = sanitize_music_artist(item.get("artist"))
+    if artist:
+        item["artist"] = artist
+    album, album_year = sanitize_music_album(item.get("album"))
+    if album:
+        item["album"] = album
+    if album_year and not item.get("year"):
+        item["year"] = album_year
+    parent_title, parent_year = sanitize_music_album(item.get("parent_title"))
+    if parent_title:
+        item["parent_title"] = parent_title
+    if parent_year and not item.get("year"):
+        item["year"] = parent_year
+    grandparent_title = sanitize_music_artist(item.get("grandparent_title"))
+    if grandparent_title:
+        item["grandparent_title"] = grandparent_title
+    item = repair_music_metadata_from_path(item)
+    item["sort_title"] = music_sort_title(item)
+    return item
+
+
+def parse_episode_filename(raw: str) -> dict[str, Any] | None:
+    name = re.sub(r"[._]+", " ", raw)
+    name = re.sub(r"\s+", " ", name).strip()
+    patterns = [
+        r"(?P<show>.+?)\s+S(?P<season>\d{1,2})E(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
+        r"(?P<show>.+?)\s+(?P<season>\d{1,2})x(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, name, flags=re.I)
+        if not match:
+            continue
+        show_title = canonical_show_title(match.group("show"))
+        episode_title = clean_episode_title(match.group("title") or "")
+        return {
+            "show_title": show_title,
+            "season_number": int(match.group("season")),
+            "episode_number": int(match.group("episode")),
+            "episode_title": episode_title,
+        }
+    return None
+
+
+def clean_episode_title(raw: str) -> str | None:
+    if not raw:
+        return None
+    title, _ = clean_title(raw)
+    if not title:
+        return None
+    if re.fullmatch(r"(1080p|720p|2160p|4k|bluray|webrip|web-dl|x264|x265|h264|h265)", title, flags=re.I):
+        return None
+    return title
+
+
+def parse_media_file(path: Path, library: str, default_kind: str) -> dict[str, Any]:
+    title, year = clean_title(path.stem)
+    kind = media_kind_for_path(path, default_kind)
+    episode = parse_episode_filename(path.stem) if path.suffix.lower() in VIDEO_EXTENSIONS else None
+    if episode:
+        kind = "tv"
+        title = episode["episode_title"] or f"S{episode['season_number']:02d}E{episode['episode_number']:02d}"
+    artist = album = None
+    track = None
+    if kind == "music":
+        path_meta = music_metadata_from_path(path)
+        artist = path_meta.get("artist")
+        album = path_meta.get("album")
+        track_match = re.match(r"^\s*(\d{1,3})[\s.\-_]+(.+)$", path.stem)
+        if track_match:
+            track = int(track_match.group(1))
+            title, _ = clean_title(track_match.group(2))
+        title = sanitize_music_title(title) or title
+        year = year or path_meta.get("year")
+    mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    try:
+        size_bytes = path.stat().st_size
+    except OSError:
+        size_bytes = 0
+    sort_title = music_sort_title({"title": title, "artist": artist, "album": album, "track": track}) if kind == "music" else normalize_sort_title(title)
+    if episode:
+        sort_title = normalize_sort_title(
+            f"{episode['show_title']} {episode['season_number']:02d} {episode['episode_number']:03d} {title}"
+        )
+    item = {
+        "path": str(path),
+        "title": title,
+        "sort_title": sort_title,
+        "kind": kind,
+        "library": library,
+        "container": path.suffix.lower().lstrip("."),
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "year": year,
+        "duration_seconds": None,
+        "width": None,
+        "height": None,
+        "artist": artist,
+        "album": album,
+        "track": track,
+        "summary": None,
+        "source": "scan",
+    }
+    if kind == "music":
+        folder_title = path_meta.get("folder_title") if "path_meta" in locals() else None
+        if folder_title and folder_title != album:
+            item["parent_title"] = folder_title
+        if artist:
+            item["grandparent_title"] = artist
+    if episode:
+        item.update(episode)
+    return item
+
+
+def normalize_sort_title(title: str) -> str:
+    lowered = title.strip().lower()
+    return re.sub(r"^(the|a|an)\s+", "", lowered)
+
+
+def media_part_number(path: str | None) -> int | None:
+    if not path:
+        return None
+    stem = Path(path).stem
+    match = re.search(r"(?:^|[\s._-])(?:cd|disc|disk|part|pt)\s*0*([1-9]\d?)(?:$|[\s._-])", stem, flags=re.I)
+    return int(match.group(1)) if match else None
+
+
+def media_duplicate_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    kind = item.get("kind")
+    if kind not in MOVIE_LIKE_KINDS:
+        return ("media", item.get("id"))
+    title = str(item.get("sort_title") or item.get("title") or "").strip().lower()
+    year = item.get("year")
+    if title and year:
+        return ("title-year", title, int(year))
+    plex_rating_key = item.get("plex_rating_key")
+    if plex_rating_key:
+        return ("plex", str(plex_rating_key))
+    return ("media", item.get("id"))
+
+
+def media_preference(item: dict[str, Any]) -> tuple[Any, ...]:
+    part_number = media_part_number(item.get("path"))
+    library_rank = {"Movies": 0, "TV": 1, "Downloads": 2}.get(str(item.get("library") or ""), 3)
+    source_rank = 0 if item.get("source") == "plex" else 1
+    size = int(item.get("size_bytes") or 0)
+    path = str(item.get("path") or "")
+    try:
+        item_id = int(item.get("id") or 0)
+    except (TypeError, ValueError):
+        item_id = 0
+    return (
+        part_number if part_number is not None else 0,
+        library_rank,
+        source_rank,
+        -size,
+        path.count("/"),
+        path.lower(),
+        item_id,
+    )
+
+
+def dedupe_media_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    best: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for item in items:
+        key = media_duplicate_key(item)
+        if key not in best:
+            best[key] = item
+            order.append(key)
+            continue
+        if media_preference(item) < media_preference(best[key]):
+            best[key] = item
+    return [best[key] for key in order]
+
+
+def mark_duplicate_media(conn: sqlite3.Connection) -> int:
+    rows = conn.execute("SELECT * FROM media WHERE kind IN ('movie', 'video')").fetchall()
+    items = media_rows_to_dicts(rows)
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for item in items:
+        groups.setdefault(media_duplicate_key(item), []).append(item)
+
+    conn.execute("UPDATE media SET duplicate_of_id = NULL WHERE duplicate_of_id IS NOT NULL")
+    marked = 0
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        keeper = min(group, key=media_preference)
+        keeper_id = int(keeper["id"])
+        for item in group:
+            media_id = int(item["id"])
+            if media_id == keeper_id:
+                continue
+            conn.execute("UPDATE media SET duplicate_of_id = ?, updated_at = ? WHERE id = ?", (keeper_id, utcnow(), media_id))
+            marked += 1
+    return marked
+
+
+def probe_media(path: Path) -> dict[str, Any]:
+    if not shutil.which("ffprobe"):
+        return {}
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {}
+    result: dict[str, Any] = {}
+    fmt = data.get("format") or {}
+    if fmt.get("duration"):
+        try:
+            result["duration_seconds"] = float(fmt["duration"])
+        except (TypeError, ValueError):
+            pass
+    tags = fmt.get("tags") or {}
+    if tags.get("title"):
+        result["title"] = tags["title"]
+        result["sort_title"] = normalize_sort_title(tags["title"])
+    if tags.get("artist"):
+        result["artist"] = tags["artist"]
+    if tags.get("album"):
+        result["album"] = tags["album"]
+    if tags.get("track"):
+        try:
+            result["track"] = int(str(tags["track"]).split("/")[0])
+        except ValueError:
+            pass
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") == "video":
+            result["width"] = stream.get("width")
+            result["height"] = stream.get("height")
+            break
+    return result
+
+
+def encode_media_value(column: str, value: Any) -> Any:
+    if column in MEDIA_JSON_FIELDS:
+        if value is None or value == "":
+            return None
+        try:
+            return json.dumps(value)
+        except (TypeError, ValueError):
+            return None
+    if column not in MEDIA_LIST_FIELDS:
+        return value
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split("|") if part.strip()]
+        return json.dumps(parts) if parts else None
+    if isinstance(value, (list, tuple, set)):
+        parts = [str(part).strip() for part in value if str(part).strip()]
+        return json.dumps(parts) if parts else None
+    return None
+
+
+def decode_media_value(column: str, value: Any) -> Any:
+    if column in MEDIA_JSON_FIELDS:
+        if value is None or value == "":
+            return []
+        if isinstance(value, (list, dict)):
+            return value
+        if not isinstance(value, str):
+            return []
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    if column not in MEDIA_LIST_FIELDS:
+        return value
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, str):
+        return []
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        parsed = [part.strip() for part in value.split("|") if part.strip()]
+    if not isinstance(parsed, list):
+        return []
+    return [str(part).strip() for part in parsed if str(part).strip()]
+
+
+def media_item_to_dict(item: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
+    if item is None:
+        return None
+    if isinstance(item, sqlite3.Row):
+        data = {key: item[key] for key in item.keys()}
+    else:
+        data = dict(item)
+    for field in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS:
+        if field in data:
+            data[field] = decode_media_value(field, data[field])
+    return data
+
+
+def media_rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [media_item_to_dict(row) or {} for row in rows]
+
+
+def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
+    now = utcnow()
+    existing = conn.execute("SELECT id, added_at, source, metadata_source FROM media WHERE path = ?", (item["path"],)).fetchone()
+    payload = sanitize_media_item(dict(item))
+    payload.setdefault("summary", None)
+    for column in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS:
+        if column in payload:
+            payload[column] = encode_media_value(column, payload[column])
+    if existing:
+        media_id = int(existing["id"])
+        source = payload.get("source", "scan")
+        preserve_plex_identity = source == "scan" and (
+            existing["source"] == "plex" or existing["metadata_source"] == "plex"
+        )
+        assignments: list[str] = []
+        values: list[Any] = []
+        for column in MEDIA_REQUIRED_COLUMNS:
+            if preserve_plex_identity and column in {"title", "sort_title", "kind", "library"}:
+                continue
+            assignments.append(f"{column} = ?")
+            values.append(payload[column])
+        for column in MEDIA_OPTIONAL_COLUMNS:
+            assignments.append(f"{column} = COALESCE(?, {column})")
+            values.append(payload.get(column))
+        assignments.append("source = CASE WHEN source = 'plex' AND ? = 'scan' THEN source ELSE ? END")
+        values.extend([source, source])
+        assignments.extend(["updated_at = ?", "last_seen_at = ?"])
+        values.extend([now, now, media_id])
+        conn.execute(
+            f"UPDATE media SET {', '.join(assignments)} WHERE id = ?",
+            values,
+        )
+        return media_id
+    columns = ["path", *MEDIA_REQUIRED_COLUMNS, *MEDIA_OPTIONAL_COLUMNS, "source", "added_at", "updated_at", "last_seen_at"]
+    values = [
+        payload.get(column)
+        for column in columns
+        if column not in {"source", "added_at", "updated_at", "last_seen_at"}
+    ]
+    values.extend([payload.get("source", "scan"), now, now, now])
+    placeholders = ", ".join("?" for _ in columns)
+    cur = conn.execute(
+        f"INSERT INTO media ({', '.join(columns)}) VALUES ({placeholders})",
+        values,
+    )
+    return int(cur.lastrowid)
+
+
+def repair_catalog_metadata(conn: sqlite3.Connection) -> int:
+    rows = conn.execute("SELECT * FROM media WHERE kind IN ('music', 'tv')").fetchall()
+    repaired = 0
+    columns = [
+        "title",
+        "sort_title",
+        "year",
+        "artist",
+        "album",
+        "parent_title",
+        "grandparent_title",
+        "show_title",
+        "episode_title",
+    ]
+    now = utcnow()
+    for row in rows:
+        item = media_item_to_dict(row) or {}
+        next_item = dict(item)
+        if next_item.get("kind") == "music":
+            next_item = sanitize_media_item(next_item)
+        elif next_item.get("kind") == "tv":
+            show_title = canonical_show_title(next_item.get("show_title"))
+            if show_title:
+                next_item["show_title"] = show_title
+                title = next_item.get("episode_title") or next_item.get("title") or ""
+                season = next_item.get("season_number")
+                episode = next_item.get("episode_number")
+                if season is not None and episode is not None:
+                    next_item["sort_title"] = normalize_sort_title(f"{show_title} {int(season):02d} {int(episode):03d} {title}")
+        updates: list[str] = []
+        values: list[Any] = []
+        for column in columns:
+            if next_item.get(column) == item.get(column):
+                continue
+            updates.append(f"{column} = ?")
+            values.append(next_item.get(column))
+        if not updates:
+            continue
+        updates.append("updated_at = ?")
+        values.extend([now, item["id"]])
+        conn.execute(f"UPDATE media SET {', '.join(updates)} WHERE id = ?", values)
+        repaired += 1
+    return repaired
+
+
+def detect_subtitle_language(path: Path) -> str:
+    parts = path.stem.lower().split(".")
+    for part in reversed(parts):
+        if re.fullmatch(r"[a-z]{2,3}(-[a-z]{2})?", part):
+            return part
+    return "und"
+
+
+def upsert_subtitle(
+    conn: sqlite3.Connection, media_id: int, path: Path, source: str = "local", language: str | None = None
+) -> None:
+    lang = language or detect_subtitle_language(path)
+    label = f"{lang.upper()} - {source}" if lang != "und" else source.title()
+    conn.execute(
+        """
+        INSERT INTO subtitles (media_id, path, language, label, format, source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(media_id, path) DO UPDATE SET
+          language = excluded.language,
+          label = excluded.label,
+          format = excluded.format,
+          source = excluded.source
+        """,
+        (media_id, str(path), lang, label, path.suffix.lower().lstrip("."), source, utcnow()),
+    )
+
+
+def discover_subtitles(conn: sqlite3.Connection, media_id: int, media_path: Path, settings: Settings) -> int:
+    count = 0
+    candidates: list[Path] = []
+    if media_path.parent.exists():
+        for candidate in media_path.parent.glob(f"{media_path.stem}*"):
+            if candidate.suffix.lower() in SUBTITLE_EXTENSIONS:
+                candidates.append(candidate)
+    for root in [settings.subtitles_dir / str(media_id), settings.managed_subtitles_dir / str(media_id)]:
+        if root.exists():
+            candidates.extend(path for path in root.iterdir() if path.suffix.lower() in SUBTITLE_EXTENSIONS)
+    for candidate in candidates:
+        if candidate.exists():
+            upsert_subtitle(conn, media_id, candidate)
+            count += 1
+    return count
+
+
+class MediaScanner:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    def scan(self, conn: sqlite3.Connection) -> dict[str, int]:
+        scanned = 0
+        subtitles = 0
+        pruned = prune_ignored_media(conn)
+        for library, default_kind, root in self.settings.libraries:
+            if not root.exists():
+                continue
+            for dirpath, _, filenames in os.walk(root):
+                for filename in filenames:
+                    path = Path(dirpath) / filename
+                    if not supported_media(path):
+                        continue
+                    item = parse_media_file(path, library, default_kind)
+                    if self.settings.probe_on_scan:
+                        item.update(probe_media(path))
+                    media_id = upsert_media(conn, item)
+                    if item["kind"] == "music":
+                        current = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
+                        if current and current["art_path"]:
+                            art_path = None
+                        else:
+                            art_path = discover_music_art(media_id, path, self.settings)
+                        if art_path:
+                            conn.execute(
+                                "UPDATE media SET art_path = COALESCE(art_path, ?), updated_at = ? WHERE id = ?",
+                                (art_path, utcnow(), media_id),
+                            )
+                    subtitles += discover_subtitles(conn, media_id, path, self.settings)
+                    scanned += 1
+        repairs = repair_catalog_metadata(conn)
+        propagate_music_album_art(conn)
+        duplicates = mark_duplicate_media(conn)
+        conn.commit()
+        return {"media": scanned, "subtitles": subtitles, "pruned": pruned, "repairs": repairs, "duplicates": duplicates}
+
+
+def prune_ignored_media(conn: sqlite3.Connection) -> int:
+    rows = conn.execute("SELECT id, path FROM media").fetchall()
+    pruned = 0
+    for row in rows:
+        path = Path(row["path"])
+        if ignored_media_path(path) or auxiliary_media_path(path):
+            conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))
+            pruned += 1
+    return pruned
+
+
+def find_plex_database(settings: Settings) -> Path | None:
+    if settings.plex_db_path:
+        explicit = Path(settings.plex_db_path)
+        if explicit.exists():
+            return explicit
+    roots = [
+        settings.plex_config_dir,
+        settings.plex_config_dir / "Library/Application Support/Plex Media Server",
+    ]
+    for root in roots:
+        if not root.exists():
+            continue
+        matches = list(root.glob("**/com.plexapp.plugins.library.db"))
+        if matches:
+            return matches[0]
+    return None
+
+
+def find_plex_metadata_root(settings: Settings) -> Path | None:
+    roots = [
+        settings.plex_config_dir / "Library/Application Support/Plex Media Server/Metadata",
+        settings.plex_config_dir / "Metadata",
+    ]
+    for root in roots:
+        if root.exists():
+            return root
+    return None
+
+
+def find_plex_bundle(settings: Settings, item_hash: str | None) -> Path | None:
+    if not item_hash or len(item_hash) < 2:
+        return None
+    root = find_plex_metadata_root(settings)
+    if not root:
+        return None
+    for match in root.glob(f"*/{item_hash[0]}/{item_hash[1:]}.bundle"):
+        if match.is_dir():
+            return match
+    return None
+
+
+def plex_timestamp_to_date(value: Any) -> str | None:
+    if value in {None, ""}:
+        return None
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)).date().isoformat()
+
+
+def split_plex_tags(*values: Any) -> list[str]:
+    for value in values:
+        if not value:
+            continue
+        if isinstance(value, str):
+            parts = [part.strip() for part in value.split("|") if part.strip()]
+            if parts:
+                return parts
+    return []
+
+
+def rating_percent(value: Any) -> int | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 10:
+        number *= 10
+    return max(0, min(100, round(number)))
+
+
+def parse_rating_value(value: str | None) -> int | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("%"):
+        try:
+            return max(0, min(100, round(float(text.rstrip("%")))))
+        except ValueError:
+            return None
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)$", text)
+    if match:
+        try:
+            numerator = float(match.group(1))
+            denominator = float(match.group(2))
+        except ValueError:
+            return None
+        if denominator > 0:
+            return max(0, min(100, round((numerator / denominator) * 100)))
+    return None
+
+
+def plex_external_ratings(row: sqlite3.Row) -> list[dict[str, Any]]:
+    ratings: list[dict[str, Any]] = []
+    critic = rating_percent(row["rating"])
+    if critic is not None:
+        ratings.append({"source": "Plex critic", "kind": "critic", "value": f"{critic}%", "percent": critic})
+    audience = rating_percent(row["audience_rating"])
+    if audience is not None:
+        ratings.append({"source": "Plex audience", "kind": "audience", "value": f"{audience}%", "percent": audience})
+    return ratings
+
+
+def fetch_omdb_ratings(settings: Settings, title: str | None, year: Any) -> list[dict[str, Any]]:
+    if not settings.omdb_api_key or not title:
+        return []
+    params: dict[str, Any] = {"apikey": settings.omdb_api_key, "t": title, "plot": "short", "r": "json"}
+    if year:
+        params["y"] = year
+    try:
+        response = httpx.get(settings.omdb_base_url, params=params, timeout=8)
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    if data.get("Response") == "False":
+        return []
+    ratings = []
+    for rating in data.get("Ratings") or []:
+        source = str(rating.get("Source") or "").strip()
+        value = str(rating.get("Value") or "").strip()
+        percent = parse_rating_value(value)
+        if not source or not value:
+            continue
+        kind = "critic" if "tomato" in source.lower() or "metacritic" in source.lower() else "audience"
+        ratings.append({"source": source, "kind": kind, "value": value, "percent": percent})
+    return ratings
+
+
+def merged_external_ratings(primary: list[dict[str, Any]], fallback: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rating in [*primary, *fallback]:
+        source = str(rating.get("source") or "").strip()
+        if not source:
+            continue
+        key = source.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(rating)
+    return merged
+
+
+def image_suffix(source: Path) -> str | None:
+    try:
+        header = source.read_bytes()[:16]
+    except OSError:
+        return None
+    if header.startswith(b"\xff\xd8"):
+        return ".jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return ".webp"
+    if header.startswith(b"GIF87a") or header.startswith(b"GIF89a"):
+        return ".gif"
+    return None
+
+
+def copy_image_art(settings: Settings, media_id: int, source: Path) -> str | None:
+    suffix = image_suffix(source)
+    if not suffix:
+        return None
+    destination = settings.art_dir / f"{media_id}{suffix}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for stale in settings.art_dir.glob(f"{media_id}.*"):
+        if stale != destination:
+            stale.unlink(missing_ok=True)
+    shutil.copyfile(source, destination)
+    return str(destination)
+
+
+def discover_music_sidecar_art(media_path: Path, settings: Settings, media_id: int) -> str | None:
+    if not settings.generate_art or not media_path.parent.exists():
+        return None
+    candidates: list[Path] = []
+    for sibling in media_path.parent.iterdir():
+        if sibling.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        stem = re.sub(r"[-_.]+", " ", sibling.stem).strip().lower()
+        if stem in COVER_FILENAMES or "cover" in stem or "front" in stem:
+            candidates.append(sibling)
+    if not candidates:
+        candidates = [path for path in media_path.parent.iterdir() if path.suffix.lower() in IMAGE_EXTENSIONS]
+    for source in sorted(candidates, key=lambda path: (path.name.lower() not in {"cover.jpg", "folder.jpg"}, path.name.lower())):
+        copied = copy_image_art(settings, media_id, source)
+        if copied:
+            return copied
+    return None
+
+
+def extract_embedded_audio_art(media_path: Path, settings: Settings, media_id: int) -> str | None:
+    if not settings.generate_art or not shutil.which("ffmpeg"):
+        return None
+    destination = settings.art_dir / f"{media_id}.jpg"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(media_path),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-y",
+        str(destination),
+    ]
+    try:
+        proc = subprocess.run(cmd, timeout=20, check=False, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        destination.unlink(missing_ok=True)
+        return None
+    if proc.returncode == 0 and destination.exists() and image_suffix(destination):
+        return str(destination)
+    destination.unlink(missing_ok=True)
+    return None
+
+
+def discover_music_art(media_id: int, media_path: Path, settings: Settings) -> str | None:
+    return discover_music_sidecar_art(media_path, settings, media_id) or extract_embedded_audio_art(
+        media_path, settings, media_id
+    )
+
+
+def propagate_music_album_art(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        """
+        SELECT artist, album, MIN(art_path) AS art_path
+          FROM media
+         WHERE kind = 'music'
+           AND artist IS NOT NULL
+           AND album IS NOT NULL
+           AND art_path IS NOT NULL
+         GROUP BY artist, album
+        """
+    ).fetchall()
+    updated = 0
+    now = utcnow()
+    for row in rows:
+        cur = conn.execute(
+            """
+            UPDATE media
+               SET art_path = ?, updated_at = ?
+             WHERE kind = 'music'
+               AND artist = ?
+               AND album = ?
+               AND art_path IS NULL
+            """,
+            (row["art_path"], now, row["artist"], row["album"]),
+        )
+        updated += cur.rowcount
+    return updated
+
+
+def plex_metadata_url_path(bundle: Path, url: str | None) -> Path | None:
+    if not url or not url.startswith("metadata://"):
+        return None
+    parsed = urlparse(url)
+    kind = parsed.netloc
+    name = unquote(parsed.path.lstrip("/"))
+    if not kind or not name:
+        return None
+    return bundle / "Contents" / "_combined" / kind / name
+
+
+def plex_bundle_art_candidates(bundle: Path) -> list[Path]:
+    candidates: list[Path] = []
+    for folder in ["posters", "squareArt", "art"]:
+        root = bundle / "Contents" / "_combined" / folder
+        if root.exists():
+            candidates.extend(path for path in root.iterdir() if path.is_file())
+    return candidates
+
+
+def copy_plex_art(settings: Settings, media_id: int, sources: list[tuple[str | None, str | None]]) -> str | None:
+    if not settings.generate_art:
+        return None
+    seen: set[Path] = set()
+    for item_hash, url in sources:
+        bundle = find_plex_bundle(settings, item_hash)
+        if not bundle:
+            continue
+        candidates: list[Path] = []
+        selected = plex_metadata_url_path(bundle, url)
+        if selected:
+            candidates.append(selected)
+        candidates.extend(plex_bundle_art_candidates(bundle))
+        for source in candidates:
+            if source in seen or not source.exists():
+                continue
+            seen.add(source)
+            suffix = image_suffix(source)
+            if not suffix:
+                continue
+            destination = settings.art_dir / f"{media_id}{suffix}"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            for stale in settings.art_dir.glob(f"{media_id}.*"):
+                if stale != destination:
+                    stale.unlink(missing_ok=True)
+            shutil.copyfile(source, destination)
+            return str(destination)
+    return None
+
+
+def plex_art_sources(row: sqlite3.Row, kind: str) -> list[tuple[str | None, str | None]]:
+    if kind == "tv":
+        return [
+            (row["grandparent_hash"], row["thumb_url"]),
+            (row["grandparent_hash"], row["grandparent_thumb_url"]),
+            (row["grandparent_hash"], row["grandparent_art_url"]),
+            (row["parent_hash"], row["parent_thumb_url"]),
+            (row["hash"], row["thumb_url"]),
+            (row["hash"], row["art_url"]),
+        ]
+    if kind == "music":
+        return [
+            (row["parent_hash"], row["parent_thumb_url"]),
+            (row["parent_hash"], row["thumb_url"]),
+            (row["grandparent_hash"], row["grandparent_thumb_url"]),
+            (row["hash"], row["thumb_url"]),
+        ]
+    return [
+        (row["hash"], row["thumb_url"]),
+        (row["hash"], row["art_url"]),
+    ]
+
+
+def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int | str | None]:
+    source_db = find_plex_database(settings)
+    if not source_db:
+        return {"imported": 0, "subtitles": 0, "artwork": 0, "db_path": None}
+    settings.ensure_dirs()
+    with tempfile.NamedTemporaryFile(prefix="plex-", suffix=".sqlite", dir=settings.data_dir, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        shutil.copyfile(source_db, temp_path)
+        plex = sqlite3.connect(temp_path)
+        plex.row_factory = sqlite3.Row
+        rows = plex.execute(
+            """
+            SELECT mi.id AS plex_rating_key,
+                   mi.guid,
+                   mi.hash,
+                   mi.title,
+                   mi.original_title,
+                   mi.title_sort,
+                   mi.year,
+                   mi.summary,
+                   mi.metadata_type,
+                   mi."index" AS item_index,
+                   mi.duration AS metadata_duration,
+                   mi.content_rating,
+                   mi.rating,
+                   mi.audience_rating,
+                   mi.originally_available_at,
+                   mi.tagline,
+                   mi.studio,
+                   mi.tags_genre,
+                   mi.tags_collection,
+                   mi.tags_director,
+                   mi.tags_writer,
+                   mi.tags_star,
+                   mi.tags_country,
+                   mi.user_thumb_url AS thumb_url,
+                   mi.user_art_url AS art_url,
+                   ls.name AS library_name,
+                   mdi.width,
+                   mdi.height,
+                   mdi.container AS media_container,
+                   mdi.duration AS media_duration,
+                   parent.title AS parent_title,
+                   parent.year AS parent_year,
+                   parent."index" AS parent_index,
+                   parent.hash AS parent_hash,
+                   parent.tags_genre AS parent_tags_genre,
+                   parent.tags_collection AS parent_tags_collection,
+                   parent.tags_director AS parent_tags_director,
+                   parent.tags_writer AS parent_tags_writer,
+                   parent.tags_star AS parent_tags_star,
+                   parent.tags_country AS parent_tags_country,
+                   parent.user_thumb_url AS parent_thumb_url,
+                   parent.user_art_url AS parent_art_url,
+                   grandparent.title AS grandparent_title,
+                   grandparent.year AS grandparent_year,
+                   grandparent."index" AS grandparent_index,
+                   grandparent.hash AS grandparent_hash,
+                   grandparent.tags_genre AS grandparent_tags_genre,
+                   grandparent.tags_collection AS grandparent_tags_collection,
+                   grandparent.tags_director AS grandparent_tags_director,
+                   grandparent.tags_writer AS grandparent_tags_writer,
+                   grandparent.tags_star AS grandparent_tags_star,
+                   grandparent.tags_country AS grandparent_tags_country,
+                   grandparent.user_thumb_url AS grandparent_thumb_url,
+                   grandparent.user_art_url AS grandparent_art_url,
+                   mp.file AS file_path,
+                   mp.size AS file_size,
+                   mp.duration AS part_duration
+              FROM media_parts mp
+              JOIN media_items mdi ON mp.media_item_id = mdi.id
+              JOIN metadata_items mi ON mdi.metadata_item_id = mi.id
+              LEFT JOIN metadata_items parent ON mi.parent_id = parent.id
+              LEFT JOIN metadata_items grandparent ON parent.parent_id = grandparent.id
+              LEFT JOIN library_sections ls ON mi.library_section_id = ls.id
+             WHERE mp.file IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        try:
+            plex.close()
+        except UnboundLocalError:
+            pass
+        temp_path.unlink(missing_ok=True)
+
+    imported = 0
+    subtitles = 0
+    artwork = 0
+    for row in rows:
+        path = Path(row["file_path"])
+        if not path.exists() or not supported_media(path):
+            continue
+        metadata_type = row["metadata_type"]
+        default_kind = "music" if metadata_type in {8, 9, 10} else "tv" if metadata_type == 4 else "movie"
+        item = parse_media_file(path, row["library_name"] or "Plex", default_kind)
+        title = row["title"] or row["original_title"] or item["title"]
+        if title:
+            item["title"] = title
+            item["sort_title"] = normalize_sort_title(title)
+        kind = item["kind"]
+        if metadata_type == 4:
+            kind = "tv"
+            show_title = canonical_show_title(row["grandparent_title"] or item.get("show_title"))
+            season_number = row["parent_index"] or item.get("season_number")
+            episode_number = row["item_index"] or item.get("episode_number")
+            item["kind"] = "tv"
+            item["show_title"] = show_title
+            item["season_number"] = season_number
+            item["episode_number"] = episode_number
+            item["episode_title"] = title
+            item["parent_title"] = row["parent_title"]
+            item["grandparent_title"] = row["grandparent_title"]
+            if show_title and season_number is not None and episode_number is not None:
+                item["sort_title"] = normalize_sort_title(f"{show_title} {int(season_number):02d} {int(episode_number):03d} {title}")
+        elif metadata_type == 10:
+            kind = "music"
+            item["kind"] = "music"
+            item["artist"] = row["grandparent_title"] or item.get("artist")
+            item["album"] = row["parent_title"] or item.get("album")
+            item["track"] = row["item_index"] or item.get("track")
+            item["parent_title"] = row["parent_title"]
+            item["grandparent_title"] = row["grandparent_title"]
+            item["year"] = row["parent_year"] or row["year"] or item["year"]
+            item["sort_title"] = normalize_sort_title(
+                f"{item.get('artist') or ''} {item.get('album') or ''} {int(item.get('track') or 0):03d} {title}"
+            )
+        else:
+            item["kind"] = "movie" if metadata_type == 1 else item["kind"]
+        item["year"] = item.get("year") or row["year"] or row["parent_year"] or row["grandparent_year"]
+        item["summary"] = row["summary"]
+        item["plex_guid"] = row["guid"]
+        item["plex_rating_key"] = row["plex_rating_key"]
+        item["metadata_source"] = "plex"
+        item["content_rating"] = row["content_rating"]
+        item["rating"] = row["rating"]
+        item["audience_rating"] = row["audience_rating"]
+        if item["kind"] in {"movie", "video"}:
+            item["external_ratings"] = merged_external_ratings(
+                fetch_omdb_ratings(settings, item.get("title"), item.get("year")),
+                plex_external_ratings(row),
+            )
+        item["originally_available_at"] = plex_timestamp_to_date(row["originally_available_at"])
+        item["tagline"] = row["tagline"]
+        item["studio"] = row["studio"]
+        item["genres"] = split_plex_tags(row["tags_genre"], row["grandparent_tags_genre"], row["parent_tags_genre"])
+        item["collections"] = split_plex_tags(row["tags_collection"], row["grandparent_tags_collection"], row["parent_tags_collection"])
+        item["countries"] = split_plex_tags(row["tags_country"], row["grandparent_tags_country"], row["parent_tags_country"])
+        item["directors"] = split_plex_tags(row["tags_director"], row["grandparent_tags_director"], row["parent_tags_director"])
+        item["writers"] = split_plex_tags(row["tags_writer"], row["grandparent_tags_writer"], row["parent_tags_writer"])
+        item["actors"] = split_plex_tags(row["tags_star"], row["grandparent_tags_star"], row["parent_tags_star"])
+        item["source"] = "plex"
+        duration = row["media_duration"] or row["metadata_duration"] or row["part_duration"]
+        if duration:
+            item["duration_seconds"] = float(duration) / 1000.0
+        if row["width"]:
+            item["width"] = row["width"]
+        if row["height"]:
+            item["height"] = row["height"]
+        if row["media_container"]:
+            item["container"] = row["media_container"]
+        if row["file_size"]:
+            item["size_bytes"] = int(row["file_size"])
+        media_id = upsert_media(conn, item)
+        art_path = copy_plex_art(settings, media_id, plex_art_sources(row, kind))
+        if art_path:
+            conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (art_path, utcnow(), media_id))
+            artwork += 1
+        subtitles += discover_subtitles(conn, media_id, path, settings)
+        imported += 1
+    repairs = repair_catalog_metadata(conn)
+    artwork += propagate_music_album_art(conn)
+    duplicates = mark_duplicate_media(conn)
+    conn.commit()
+    return {
+        "imported": imported,
+        "subtitles": subtitles,
+        "artwork": artwork,
+        "repairs": repairs,
+        "duplicates": duplicates,
+        "db_path": str(source_db),
+    }

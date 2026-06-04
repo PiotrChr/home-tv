@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw)
+
+
+def _path_env(name: str, default: str) -> Path:
+    return Path(os.getenv(name, default)).expanduser()
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path = _path_env("HOME_TV_DATA_DIR", "/data")
+    movies_dir: Path = _path_env("HOME_TV_MOVIES_DIR", "/data/movies")
+    tv_dir: Path = _path_env("HOME_TV_TV_DIR", "/data/tv")
+    music_dir: Path = _path_env("HOME_TV_MUSIC_DIR", "/data/music")
+    downloads_dir: Path = _path_env("HOME_TV_DOWNLOADS_DIR", "/downloads")
+    subtitles_dir: Path = _path_env("HOME_TV_SUBTITLES_DIR", "/subtitles")
+    plex_config_dir: Path = _path_env("HOME_TV_PLEX_CONFIG_DIR", "/plex-config")
+    plex_db_path: str = os.getenv("HOME_TV_PLEX_DB_PATH", "")
+    host: str = os.getenv("HOME_TV_HOST", "0.0.0.0")
+    port: int = _int_env("HOME_TV_PORT", 8099)
+    secret_key: str = os.getenv("HOME_TV_SECRET_KEY", "dev-insecure-change-me")
+    open_registration: bool = _bool_env("HOME_TV_OPEN_REGISTRATION", True)
+    enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
+    max_direct_download_gb: int = _int_env("HOME_TV_MAX_DIRECT_DOWNLOAD_GB", 80)
+    probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", False)
+    generate_art: bool = _bool_env("HOME_TV_GENERATE_ART", True)
+    opensubtitles_api_key: str = os.getenv("OPENSUBTITLES_API_KEY", "")
+    opensubtitles_username: str = os.getenv("OPENSUBTITLES_USERNAME", "")
+    opensubtitles_password: str = os.getenv("OPENSUBTITLES_PASSWORD", "")
+    opensubtitles_base_url: str = os.getenv(
+        "OPENSUBTITLES_BASE_URL", "https://api.opensubtitles.com/api/v1"
+    )
+    subdl_api_key: str = os.getenv("SUBDL_API_KEY", "")
+    subdl_base_url: str = os.getenv("SUBDL_BASE_URL", "https://api.subdl.com/api/v1")
+    subdl_download_base_url: str = os.getenv("SUBDL_DOWNLOAD_BASE_URL", "https://dl.subdl.com")
+    subtitle_languages: str = os.getenv("HOME_TV_SUBTITLE_LANGUAGES", "en,pl")
+    omdb_api_key: str = os.getenv("OMDB_API_KEY", "")
+    omdb_base_url: str = os.getenv("OMDB_BASE_URL", "https://www.omdbapi.com/")
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "home-tv.sqlite"
+
+    @property
+    def art_dir(self) -> Path:
+        return self.data_dir / "art"
+
+    @property
+    def transcode_dir(self) -> Path:
+        return self.data_dir / "transcodes"
+
+    @property
+    def managed_subtitles_dir(self) -> Path:
+        return self.data_dir / "subtitles"
+
+    @property
+    def libraries(self) -> list[tuple[str, str, Path]]:
+        return [
+            ("Movies", "movie", self.movies_dir),
+            ("TV", "tv", self.tv_dir),
+            ("Music", "music", self.music_dir),
+            ("Downloads", "download", self.downloads_dir),
+        ]
+
+    @property
+    def subtitle_language_list(self) -> list[str]:
+        return [part.strip() for part in self.subtitle_languages.split(",") if part.strip()]
+
+    @property
+    def direct_download_limit_bytes(self) -> int:
+        return self.max_direct_download_gb * 1024 * 1024 * 1024
+
+    def ensure_dirs(self) -> None:
+        for path in [
+            self.data_dir,
+            self.art_dir,
+            self.transcode_dir,
+            self.managed_subtitles_dir,
+        ]:
+            path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # External media/download mounts may be read-only or absent in tests.
+            pass
+
+
+settings = Settings()

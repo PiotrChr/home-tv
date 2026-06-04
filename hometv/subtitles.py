@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+import io
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+
+from .config import Settings
+
+try:
+    from charset_normalizer import from_bytes
+except ImportError:  # pragma: no cover - optional quality improvement.
+    from_bytes = None
+
+
+def srt_to_vtt(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    output = ["WEBVTT", ""]
+    for line in lines:
+        if "-->" in line:
+            line = line.replace(",", ".")
+        output.append(line)
+    return "\n".join(output)
+
+
+def decode_subtitle_bytes(body: bytes) -> str:
+    for encoding in ["utf-8-sig", "utf-8", "cp1250", "iso-8859-2", "cp1252", "latin-1"]:
+        try:
+            text = body.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if "\ufffd" not in text:
+            return text
+    detected = from_bytes(body).best() if from_bytes else None
+    if detected:
+        return str(detected)
+    return body.decode("utf-8", errors="replace")
+
+
+def subtitle_body(path: Path) -> tuple[str, str]:
+    text = decode_subtitle_bytes(path.read_bytes())
+    if path.suffix.lower() == ".vtt":
+        return text, "text/vtt; charset=utf-8"
+    if path.suffix.lower() == ".srt":
+        return srt_to_vtt(text), "text/vtt; charset=utf-8"
+    return text, "text/plain; charset=utf-8"
+
+
+@dataclass(frozen=True)
+class SubtitleDownload:
+    body: bytes
+    extension: str
+
+
+class OpenSubtitlesClient:
+    name = "opensubtitles"
+    label = "OpenSubtitles"
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._token: str | None = None
+        self._base_url = settings.opensubtitles_base_url.rstrip("/")
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.settings.opensubtitles_api_key)
+
+    def _headers(self, bearer: bool = True) -> dict[str, str]:
+        headers = {
+            "User-Agent": "HomeTV v0.1",
+            "Api-Key": self.settings.opensubtitles_api_key,
+        }
+        if bearer and self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    async def _ensure_login(self) -> None:
+        if self._token or not (self.settings.opensubtitles_username and self.settings.opensubtitles_password):
+            return
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                f"{self._base_url}/login",
+                headers=self._headers(bearer=False),
+                json={
+                    "username": self.settings.opensubtitles_username,
+                    "password": self.settings.opensubtitles_password,
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+            if data.get("token"):
+                self._token = data["token"]
+            if data.get("base_url"):
+                self._base_url = normalize_opensubtitles_base_url(str(data["base_url"]))
+
+    async def search(self, context: dict[str, Any], languages: list[str]) -> list[dict[str, Any]]:
+        if not self.configured:
+            return []
+        await self._ensure_login()
+        query = context.get("show_title") if context.get("kind") == "tv" else context.get("title")
+        params: dict[str, Any] = {
+            "query": query or context.get("title") or "",
+            "languages": ",".join(languages) if languages else "en",
+            "order_by": "download_count",
+            "order_direction": "desc",
+        }
+        if context.get("year") and context.get("kind") != "tv":
+            params["year"] = context["year"]
+        if context.get("season_number"):
+            params["season_number"] = context["season_number"]
+        if context.get("episode_number"):
+            params["episode_number"] = context["episode_number"]
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(
+                f"{self._base_url}/subtitles",
+                headers=self._headers(),
+                params=params,
+            )
+            response.raise_for_status()
+            data = response.json()
+        results: list[dict[str, Any]] = []
+        for item in data.get("data", [])[:20]:
+            attrs = item.get("attributes") or {}
+            files = attrs.get("files") or []
+            if not files:
+                continue
+            file_id = files[0].get("file_id")
+            if not file_id:
+                continue
+            results.append(
+                {
+                    "provider": self.name,
+                    "provider_label": self.label,
+                    "id": item.get("id"),
+                    "file_id": str(file_id),
+                    "language": attrs.get("language") or attrs.get("language_code") or "und",
+                    "release": attrs.get("release") or attrs.get("feature_details", {}).get("title"),
+                    "downloads": attrs.get("download_count"),
+                    "ratings": attrs.get("ratings"),
+                    "from_trusted": attrs.get("from_trusted"),
+                }
+            )
+        return results
+
+    async def download(self, file_id: str) -> SubtitleDownload:
+        if not self.configured:
+            raise RuntimeError("OpenSubtitles is not configured")
+        await self._ensure_login()
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{self._base_url}/download",
+                headers=self._headers(),
+                json={"file_id": int(file_id)},
+            )
+            response.raise_for_status()
+            data = response.json()
+            link = data.get("link")
+            if not link:
+                raise RuntimeError("OpenSubtitles did not return a download link")
+            file_response = await client.get(link)
+            file_response.raise_for_status()
+            return SubtitleDownload(body=file_response.content, extension="srt")
+
+
+class SubdlClient:
+    name = "subdl"
+    label = "SubDL"
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._base_url = settings.subdl_base_url.rstrip("/")
+        self._download_base_url = settings.subdl_download_base_url.rstrip("/")
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.settings.subdl_api_key)
+
+    async def search(self, context: dict[str, Any], languages: list[str]) -> list[dict[str, Any]]:
+        if not self.configured:
+            return []
+        kind = "tv" if context.get("kind") == "tv" else "movie"
+        title = context.get("show_title") if kind == "tv" else context.get("title")
+        params: dict[str, Any] = {
+            "api_key": self.settings.subdl_api_key,
+            "film_name": title or context.get("title") or "",
+            "file_name": Path(context.get("path") or "").name,
+            "type": kind,
+            "languages": ",".join(language.upper() for language in languages) if languages else "EN",
+            "subs_per_page": 30,
+            "unpack": 1,
+        }
+        if context.get("year") and kind == "movie":
+            params["year"] = context["year"]
+        if context.get("season_number"):
+            params["season_number"] = context["season_number"]
+        if context.get("episode_number"):
+            params["episode_number"] = context["episode_number"]
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(f"{self._base_url}/subtitles", params=params)
+            response.raise_for_status()
+            data = response.json()
+        if not data.get("status"):
+            return []
+        results: list[dict[str, Any]] = []
+        for item in data.get("subtitles", [])[:30]:
+            unpacked = item.get("unpack_files") or []
+            entries = unpacked or [item]
+            for entry in entries:
+                url = entry.get("url") or item.get("url")
+                if not url:
+                    continue
+                results.append(
+                    {
+                        "provider": self.name,
+                        "provider_label": self.label,
+                        "id": entry.get("file_n_id") or item.get("n_id") or url,
+                        "file_id": url,
+                        "language": str(entry.get("language") or item.get("language") or "und").lower(),
+                        "release": entry.get("release_name") or item.get("release_name") or entry.get("name") or item.get("name"),
+                        "downloads": item.get("downloads"),
+                        "ratings": item.get("rating"),
+                        "from_trusted": None,
+                    }
+                )
+        return results[:30]
+
+    async def download(self, file_id: str) -> SubtitleDownload:
+        if not self.configured:
+            raise RuntimeError("SubDL is not configured")
+        url = file_id if file_id.startswith("http") else f"{self._download_base_url}/{file_id.lstrip('/')}"
+        separator = "&" if "?" in url else "?"
+        url_with_key = f"{url}{separator}{urlencode({'api_key': self.settings.subdl_api_key})}"
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(url_with_key, headers={"x-api-key": self.settings.subdl_api_key})
+            response.raise_for_status()
+            body = response.content
+            content_type = response.headers.get("content-type", "")
+        if body.startswith(b"PK") or "zip" in content_type:
+            return unpack_subtitle_zip(body)
+        suffix = Path(file_id.split("?", 1)[0]).suffix.lower().lstrip(".")
+        return SubtitleDownload(body=body, extension=suffix if suffix in {"srt", "vtt", "ass", "ssa"} else "srt")
+
+
+def unpack_subtitle_zip(body: bytes) -> SubtitleDownload:
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        names = [
+            name
+            for name in archive.namelist()
+            if Path(name).suffix.lower() in {".srt", ".vtt", ".ass", ".ssa"} and not name.endswith("/")
+        ]
+        if not names:
+            raise RuntimeError("Subtitle archive did not contain a supported subtitle file")
+        preferred = sorted(names, key=lambda name: (Path(name).suffix.lower() != ".srt", name.lower()))[0]
+        extension = Path(preferred).suffix.lower().lstrip(".")
+        return SubtitleDownload(body=archive.read(preferred), extension=extension)
+
+
+class SubtitleProviderManager:
+    def __init__(self, settings: Settings):
+        self.providers = [OpenSubtitlesClient(settings), SubdlClient(settings)]
+
+    @property
+    def configured(self) -> bool:
+        return any(provider.configured for provider in self.providers)
+
+    def status(self) -> list[dict[str, Any]]:
+        return [
+            {"name": provider.name, "label": provider.label, "configured": provider.configured}
+            for provider in self.providers
+        ]
+
+    async def search(self, context: dict[str, Any], languages: list[str]) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        for provider in self.providers:
+            if not provider.configured:
+                continue
+            try:
+                items.extend(await provider.search(context, languages))
+            except Exception as exc:  # noqa: BLE001 - provider-specific errors are returned to the UI.
+                errors.append({"provider": provider.name, "detail": str(exc)})
+        items.sort(key=lambda item: (item.get("language") or "", -(item.get("downloads") or 0)))
+        return {"items": items[:50], "providers": self.status(), "errors": errors}
+
+    async def download(self, provider_name: str, file_id: str) -> SubtitleDownload:
+        for provider in self.providers:
+            if provider.name == provider_name:
+                return await provider.download(file_id)
+        raise RuntimeError(f"Unsupported subtitle provider: {provider_name}")
+
+
+def normalize_opensubtitles_base_url(value: str) -> str:
+    base = value.strip().rstrip("/")
+    if not base:
+        return "https://api.opensubtitles.com/api/v1"
+    if not base.startswith("http"):
+        base = f"https://{base}"
+    if not base.endswith("/api/v1"):
+        base = f"{base}/api/v1"
+    return base

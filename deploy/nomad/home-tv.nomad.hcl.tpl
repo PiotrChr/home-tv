@@ -1,0 +1,160 @@
+job "${HOME_TV_NOMAD_JOB_NAME}" {
+  datacenters = ["${HOME_TV_NOMAD_DATACENTER}"]
+  type        = "service"
+
+  constraint {
+    attribute = "${node.class}"
+    operator  = "regexp"
+    value     = "${HOME_TV_NOMAD_NODE_CLASS_REGEX}"
+  }
+
+  group "home-tv" {
+    count = 1
+
+    network {
+      mode = "host"
+
+      port "http" {
+        static = ${HOME_TV_PORT}
+        to     = ${HOME_TV_PORT}
+      }
+    }
+
+    volume "data" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_DATA}"
+      read_only = false
+    }
+
+    volume "movies" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_MOVIES}"
+      read_only = true
+    }
+
+    volume "tv" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_TV}"
+      read_only = true
+    }
+
+    volume "music" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_MUSIC}"
+      read_only = true
+    }
+
+    volume "downloads" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_DOWNLOADS}"
+      read_only = false
+    }
+
+    volume "subtitles" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_SUBTITLES}"
+      read_only = false
+    }
+
+    volume "plex_config" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_PLEX_CONFIG}"
+      read_only = true
+    }
+
+    task "home-tv" {
+      driver = "docker"
+
+      config {
+        image        = "${HOME_TV_IMAGE}"
+        network_mode = "host"
+        force_pull   = true
+        ports        = ["http"]
+      }
+
+      volume_mount {
+        volume      = "data"
+        destination = "/data"
+        read_only   = false
+      }
+
+      volume_mount {
+        volume      = "movies"
+        destination = "/data/movies"
+        read_only   = true
+      }
+
+      volume_mount {
+        volume      = "tv"
+        destination = "/data/tv"
+        read_only   = true
+      }
+
+      volume_mount {
+        volume      = "music"
+        destination = "/data/music"
+        read_only   = true
+      }
+
+      volume_mount {
+        volume      = "downloads"
+        destination = "/downloads"
+        read_only   = false
+      }
+
+      volume_mount {
+        volume      = "subtitles"
+        destination = "/subtitles"
+        read_only   = false
+      }
+
+      volume_mount {
+        volume      = "plex_config"
+        destination = "/plex-config"
+        read_only   = true
+      }
+
+      env {
+        HOME_TV_HOST                    = "0.0.0.0"
+        HOME_TV_PORT                    = "${HOME_TV_PORT}"
+        HOME_TV_SECRET_KEY              = "${HOME_TV_SECRET_KEY}"
+        HOME_TV_OPEN_REGISTRATION       = "${HOME_TV_OPEN_REGISTRATION}"
+        HOME_TV_DATA_DIR                = "/data"
+        HOME_TV_MOVIES_DIR              = "/data/movies"
+        HOME_TV_TV_DIR                  = "/data/tv"
+        HOME_TV_MUSIC_DIR               = "/data/music"
+        HOME_TV_DOWNLOADS_DIR           = "/downloads"
+        HOME_TV_SUBTITLES_DIR           = "/subtitles"
+        HOME_TV_PLEX_CONFIG_DIR         = "/plex-config"
+        HOME_TV_PROBE_ON_SCAN           = "${HOME_TV_PROBE_ON_SCAN}"
+        HOME_TV_GENERATE_ART            = "${HOME_TV_GENERATE_ART}"
+        HOME_TV_ENABLE_DIRECT_DOWNLOADS = "${HOME_TV_ENABLE_DIRECT_DOWNLOADS}"
+        OPENSUBTITLES_API_KEY           = "${OPENSUBTITLES_API_KEY}"
+        OPENSUBTITLES_USERNAME          = "${OPENSUBTITLES_USERNAME}"
+        OPENSUBTITLES_PASSWORD          = "${OPENSUBTITLES_PASSWORD}"
+        SUBDL_API_KEY                   = "${SUBDL_API_KEY}"
+        OMDB_API_KEY                    = "${OMDB_API_KEY}"
+      }
+
+      service {
+        name = "home-tv"
+        port = "http"
+        tags = ["media", "home-tv"]
+
+        check {
+          name     = "http"
+          type     = "http"
+          path     = "/healthz"
+          interval = "15s"
+          timeout  = "3s"
+          port     = "http"
+        }
+      }
+
+      resources {
+        cpu    = ${HOME_TV_CPU}
+        memory = ${HOME_TV_MEMORY}
+      }
+    }
+  }
+}

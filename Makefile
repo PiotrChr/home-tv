@@ -1,0 +1,56 @@
+.PHONY: test run build push render-nomad deploy-nomad remote-build nas-deploy deploy
+
+NAS_SERVER_DIR ?= ../nas-server
+NAS_ENV_FILE ?= $(NAS_SERVER_DIR)/.env
+ENV_FILE ?= .env
+PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
+IMAGE_REPOSITORY ?= home-tv
+IMAGE_TAG ?= local
+IMAGE ?= $(IMAGE_REPOSITORY):$(IMAGE_TAG)
+PLATFORM ?= linux/amd64
+REMOTE_DIR ?= /tmp/home-tv-build
+NOMAD_RENDER_OUT ?= .render/home-tv.nomad.hcl
+
+test:
+	@$(PYTHON) -m pytest -q
+
+run:
+	@bash -lc 'set -euo pipefail; \
+		if [[ -f "$(ENV_FILE)" ]]; then set -a; source "$(ENV_FILE)"; set +a; fi; \
+		$(PYTHON) -m uvicorn hometv.app:app --host "$${HOME_TV_HOST:-0.0.0.0}" --port "$${HOME_TV_PORT:-8099}"'
+
+build:
+	@docker buildx build --platform "$(PLATFORM)" -t "$(IMAGE)" --load .
+
+push:
+	@docker buildx build --platform "$(PLATFORM)" -t "$(IMAGE)" --push .
+
+render-nomad:
+	@bash -lc 'set -euo pipefail; \
+		if [[ -f "$(ENV_FILE)" ]]; then set -a; source "$(ENV_FILE)"; set +a; fi; \
+		mkdir -p "$$(dirname "$(NOMAD_RENDER_OUT)")"; \
+		scripts/render_nomad.sh > "$(NOMAD_RENDER_OUT)"; \
+		echo "Rendered $(NOMAD_RENDER_OUT)"'
+
+deploy-nomad: render-nomad
+	@bash -lc 'set -euo pipefail; \
+		if [[ -f "$(ENV_FILE)" ]]; then set -a; source "$(ENV_FILE)"; set +a; fi; \
+		nomad job run "$(NOMAD_RENDER_OUT)"'
+
+remote-build:
+	@bash -lc 'set -euo pipefail; \
+		set -a; source "$(NAS_ENV_FILE)"; set +a; \
+		image="$${HOME_TV_IMAGE:-$(IMAGE)}"; \
+		ssh_key_arg=""; \
+		if [[ -n "$${KEY:-}" && -f "$$KEY" ]]; then ssh_key_arg="-i $$KEY"; fi; \
+		rsync -az --delete \
+			--exclude .git --exclude .venv --exclude .pytest_cache \
+			--exclude __pycache__ --exclude data --exclude sample \
+			-e "ssh $$ssh_key_arg" ./ "$$USER@$$HOST:$(REMOTE_DIR)/"; \
+		ssh $$ssh_key_arg "$$USER@$$HOST" "cd $(REMOTE_DIR) && sudo docker build -t $$image . && case $$image in *:*/?*) sudo docker push $$image ;; esac"'
+
+nas-deploy:
+	@$(MAKE) remote-build
+	@$(MAKE) -C "$(NAS_SERVER_DIR)" run-home-tv
+
+deploy: nas-deploy

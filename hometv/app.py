@@ -1,0 +1,1657 @@
+from __future__ import annotations
+
+import mimetypes
+import sqlite3
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .auth import hash_password, sign_session, verify_password, verify_session
+from .config import settings
+from .database import connect, init_db, row_to_dict, rows_to_dicts
+from .downloads import create_download, run_download
+from .media import (
+    MediaScanner,
+    dedupe_media_items,
+    encode_media_value,
+    import_plex,
+    media_item_to_dict,
+    media_rows_to_dicts,
+    music_disc_number_from_path,
+    music_track_order,
+    probe_media,
+    upsert_subtitle,
+    utcnow,
+)
+from .streaming import stream_file
+from .subtitles import SubtitleProviderManager, subtitle_body
+from .transcode import HlsManager
+
+
+SESSION_COOKIE = "home_tv_session"
+STATIC_DIR = Path(__file__).parent / "static"
+
+app = FastAPI(title="Home TV", version="0.1.0")
+app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
+
+scanner = MediaScanner(settings)
+subtitle_providers = SubtitleProviderManager(settings)
+hls = HlsManager(settings)
+
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    target: str = "downloads"
+    filename: str | None = None
+
+
+class SubtitleDownloadRequest(BaseModel):
+    provider: str = "opensubtitles"
+    file_id: str | int
+    language: str = "en"
+    release: str | None = None
+
+
+class ProgressUpdate(BaseModel):
+    position_seconds: float = Field(ge=0)
+    duration_seconds: float | None = Field(default=None, ge=0)
+    event: str = "progress"
+    completed: bool | None = None
+
+
+class UserListRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    kind: str = Field(default="custom", max_length=32)
+
+
+class UserListItemRequest(BaseModel):
+    item_type: str = "media"
+    media_id: int | None = None
+    show_title: str | None = Field(default=None, max_length=240)
+
+
+class RecommendationRequest(BaseModel):
+    item_type: str = "media"
+    media_id: int | None = None
+    show_title: str | None = Field(default=None, max_length=240)
+    message: str | None = Field(default=None, max_length=500)
+
+
+class RecommendationStatusRequest(BaseModel):
+    status: str = Field(max_length=24)
+
+
+class MediaTagsRequest(BaseModel):
+    genres: list[str] = Field(default_factory=list, max_length=32)
+    tags: list[str] = Field(default_factory=list, max_length=32)
+
+
+def db() -> sqlite3.Connection:
+    conn = connect(settings.db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+Db = Annotated[sqlite3.Connection, Depends(db)]
+
+
+@app.on_event("startup")
+def startup() -> None:
+    init_db(settings)
+
+
+def current_user(request: Request, conn: Db) -> dict[str, Any]:
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    payload = verify_session(token, settings.secret_key)
+    if not payload or not payload.get("uid"):
+        raise HTTPException(status_code=401, detail="Invalid session")
+    row = conn.execute("SELECT id, username, role, created_at FROM users WHERE id = ?", (payload["uid"],)).fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="Invalid session")
+    return row_to_dict(row) or {}
+
+
+User = Annotated[dict[str, Any], Depends(current_user)]
+
+
+DEFAULT_USER_LISTS = (("Watching", "watching"), ("Listening", "listening"))
+USER_LIST_KINDS = {"watching", "listening", "custom"}
+LIST_ITEM_META_FIELDS = {"item_id", "item_type", "media_id", "item_show_title", "item_added_at"}
+LIST_ITEM_SELECT = """
+SELECT i.id AS item_id,
+       i.item_type,
+       i.media_id,
+       i.show_title AS item_show_title,
+       i.created_at AS item_added_at,
+       m.*
+  FROM user_list_items i
+  LEFT JOIN media m ON m.id = i.media_id
+"""
+
+
+def clean_list_name(name: str) -> str:
+    cleaned = " ".join(name.strip().split())
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="List name is required")
+    return cleaned
+
+
+def clean_list_kind(kind: str | None) -> str:
+    cleaned = (kind or "custom").strip().lower()
+    return cleaned if cleaned in USER_LIST_KINDS else "custom"
+
+
+def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int) -> None:
+    now = utcnow()
+    for name, kind in DEFAULT_USER_LISTS:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_lists (user_id, name, kind, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, name, kind, now, now),
+        )
+    conn.commit()
+
+
+def user_list_rows(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
+    ensure_default_user_lists(conn, user_id)
+    return conn.execute(
+        """
+        SELECT l.*,
+               COUNT(i.id) AS item_count
+          FROM user_lists l
+          LEFT JOIN user_list_items i ON i.list_id = l.id
+         WHERE l.user_id = ?
+         GROUP BY l.id
+         ORDER BY CASE l.kind
+                    WHEN 'watching' THEN 0
+                    WHEN 'listening' THEN 1
+                    ELSE 2
+                  END,
+                  lower(l.name)
+        """,
+        (user_id,),
+    ).fetchall()
+
+
+def get_user_list(conn: sqlite3.Connection, user_id: int, list_id: int) -> sqlite3.Row:
+    ensure_default_user_lists(conn, user_id)
+    row = conn.execute(
+        """
+        SELECT l.*,
+               COUNT(i.id) AS item_count
+          FROM user_lists l
+          LEFT JOIN user_list_items i ON i.list_id = l.id
+         WHERE l.user_id = ? AND l.id = ?
+         GROUP BY l.id
+        """,
+        (user_id, list_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="List not found")
+    return row
+
+
+def series_summary(conn: sqlite3.Connection, show_title: str) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT ? AS show_title,
+               COUNT(*) AS episode_count,
+               COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+               MIN(year) AS first_year,
+               MAX(year) AS last_year,
+               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+          FROM media
+         WHERE kind = 'tv' AND show_title = ?
+        """,
+        (show_title, show_title),
+    ).fetchone()
+    return row_to_dict(row) or {
+        "show_title": show_title,
+        "episode_count": 0,
+        "season_count": 0,
+        "first_year": None,
+        "last_year": None,
+        "art_media_id": None,
+    }
+
+
+def serialize_list_item(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    item = {
+        "id": row["item_id"],
+        "item_type": row["item_type"],
+        "created_at": row["item_added_at"],
+    }
+    if row["item_type"] == "series":
+        item["series"] = series_summary(conn, row["item_show_title"])
+        return item
+    media_data = {key: row[key] for key in row.keys() if key not in LIST_ITEM_META_FIELDS}
+    item["media"] = media_item_to_dict(media_data)
+    return item
+
+
+def list_items(conn: sqlite3.Connection, list_id: int, limit: int | None = None) -> list[dict[str, Any]]:
+    sql = f"""
+        {LIST_ITEM_SELECT}
+         WHERE i.list_id = ?
+         ORDER BY i.created_at DESC, i.id DESC
+    """
+    params: list[Any] = [list_id]
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    return [serialize_list_item(conn, row) for row in rows]
+
+
+def serialize_user_list(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    preview_limit: int | None = None,
+) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    data["item_count"] = int(data.get("item_count") or 0)
+    if preview_limit is not None:
+        data["items"] = list_items(conn, int(data["id"]), preview_limit)
+    return data
+
+
+def user_lists_with_items(conn: sqlite3.Connection, user_id: int, preview_limit: int = 6) -> list[dict[str, Any]]:
+    return [serialize_user_list(conn, row, preview_limit) for row in user_list_rows(conn, user_id)]
+
+
+def public_user(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    return {
+        "id": data.get("id"),
+        "username": data.get("username"),
+        "role": data.get("role"),
+        "created_at": data.get("created_at"),
+    }
+
+
+def friendship_pair(user_id: int, other_user_id: int) -> tuple[int, int]:
+    if user_id == other_user_id:
+        raise HTTPException(status_code=400, detail="Cannot use your own user for this")
+    return (user_id, other_user_id) if user_id < other_user_id else (other_user_id, user_id)
+
+
+def get_public_user(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT id, username, role, created_at FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    return row
+
+
+def friendship_row(conn: sqlite3.Connection, user_id: int, other_user_id: int) -> sqlite3.Row | None:
+    low_id, high_id = friendship_pair(user_id, other_user_id)
+    return conn.execute(
+        "SELECT * FROM user_friendships WHERE user_low_id = ? AND user_high_id = ?",
+        (low_id, high_id),
+    ).fetchone()
+
+
+def friendship_status_for_user(row: sqlite3.Row | None, user_id: int) -> str:
+    if not row:
+        return "none"
+    if row["status"] == "accepted":
+        return "friends"
+    if row["status"] == "pending":
+        return "incoming" if row["addressee_id"] == user_id else "outgoing"
+    return "none"
+
+
+def are_friends(conn: sqlite3.Connection, user_id: int, other_user_id: int) -> bool:
+    row = friendship_row(conn, user_id, other_user_id)
+    return bool(row and row["status"] == "accepted")
+
+
+def require_friendship(conn: sqlite3.Connection, user_id: int, other_user_id: int) -> None:
+    if not are_friends(conn, user_id, other_user_id):
+        raise HTTPException(status_code=403, detail="Friendship is required")
+
+
+def serialize_user_for_directory(conn: sqlite3.Connection, row: sqlite3.Row, viewer_id: int) -> dict[str, Any]:
+    friendship = friendship_row(conn, viewer_id, int(row["id"]))
+    data = public_user(row) or {}
+    data["friendship_status"] = friendship_status_for_user(friendship, viewer_id)
+    data["friendship_id"] = friendship["id"] if friendship else None
+    return data
+
+
+def serialize_friendship(conn: sqlite3.Connection, row: sqlite3.Row, viewer_id: int) -> dict[str, Any]:
+    other_id = row["addressee_id"] if row["requester_id"] == viewer_id else row["requester_id"]
+    user_row = get_public_user(conn, int(other_id))
+    return {
+        "id": row["id"],
+        "status": row["status"],
+        "direction": "incoming" if row["addressee_id"] == viewer_id else "outgoing",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "user": public_user(user_row),
+    }
+
+
+def friend_rows(conn: sqlite3.Connection, user_id: int, status: str | None = None) -> list[sqlite3.Row]:
+    clauses = ["(requester_id = ? OR addressee_id = ?)"]
+    params: list[Any] = [user_id, user_id]
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    return conn.execute(
+        f"""
+        SELECT *
+          FROM user_friendships
+         WHERE {' AND '.join(clauses)}
+         ORDER BY updated_at DESC, id DESC
+        """,
+        params,
+    ).fetchall()
+
+
+def accepted_friend_ids(conn: sqlite3.Connection, user_id: int) -> list[int]:
+    ids: list[int] = []
+    for row in friend_rows(conn, user_id, "accepted"):
+        ids.append(int(row["addressee_id"] if row["requester_id"] == user_id else row["requester_id"]))
+    return ids
+
+
+def recommendation_message(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(value.strip().split())
+    return cleaned or None
+
+
+def validate_recommendation_item(
+    conn: sqlite3.Connection,
+    item_type: str,
+    media_id: int | None,
+    show_title: str | None,
+) -> tuple[str, int | None, str | None]:
+    cleaned_type = item_type.strip().lower()
+    if cleaned_type == "media":
+        if media_id is None:
+            raise HTTPException(status_code=400, detail="media_id is required")
+        if not conn.execute("SELECT id FROM media WHERE id = ?", (media_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Media not found")
+        return "media", media_id, None
+    if cleaned_type == "series":
+        cleaned_show = clean_list_name(show_title or "")
+        if not conn.execute(
+            "SELECT 1 FROM media WHERE kind = 'tv' AND show_title = ? LIMIT 1",
+            (cleaned_show,),
+        ).fetchone():
+            raise HTTPException(status_code=404, detail="Series not found")
+        return "series", None, cleaned_show
+    raise HTTPException(status_code=400, detail="Unsupported recommendation type")
+
+
+def clean_label_list(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        label = " ".join(str(value).strip().split())
+        if not label:
+            continue
+        key = label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(label[:80])
+    return cleaned[:32]
+
+
+def merge_labels(*groups: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for label in group or []:
+            key = label.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(label)
+    return merged[:32]
+
+
+def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        """
+        SELECT id, genres, tags
+          FROM media
+         WHERE kind IN ('movie', 'video', 'tv')
+           AND genres IS NOT NULL
+           AND genres != ''
+        """
+    ).fetchall()
+    updated = 0
+    now = utcnow()
+    for row in rows:
+        item = media_item_to_dict(row) or {}
+        genres = clean_label_list(item.get("genres") or [])
+        tags = clean_label_list(item.get("tags") or [])
+        merged = merge_labels(tags, genres)
+        if not genres or merged == tags:
+            continue
+        conn.execute(
+            "UPDATE media SET tags = ?, updated_at = ? WHERE id = ?",
+            (encode_media_value("tags", merged), now, row["id"]),
+        )
+        updated += 1
+    return updated
+
+
+def serialize_recommendation(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    data["from_user"] = public_user(get_public_user(conn, int(row["from_user_id"])))
+    data["to_user"] = public_user(get_public_user(conn, int(row["to_user_id"])))
+    if row["item_type"] == "series":
+        data["series"] = series_summary(conn, row["show_title"])
+        data["media"] = None
+    else:
+        media_row = conn.execute("SELECT * FROM media WHERE id = ?", (row["media_id"],)).fetchone()
+        data["media"] = media_item_to_dict(media_row)
+        data["series"] = None
+    return data
+
+
+def recommendation_items(conn: sqlite3.Connection, user_id: int) -> dict[str, list[dict[str, Any]]]:
+    incoming = conn.execute(
+        """
+        SELECT *
+          FROM user_recommendations
+         WHERE to_user_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 60
+        """,
+        (user_id,),
+    ).fetchall()
+    outgoing = conn.execute(
+        """
+        SELECT *
+          FROM user_recommendations
+         WHERE from_user_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 60
+        """,
+        (user_id,),
+    ).fetchall()
+    return {
+        "incoming": [serialize_recommendation(conn, row) for row in incoming],
+        "outgoing": [serialize_recommendation(conn, row) for row in outgoing],
+    }
+
+
+def friend_activity_items(
+    conn: sqlite3.Connection,
+    viewer_id: int,
+    friend_id: int | None = None,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    if friend_id is not None:
+        require_friendship(conn, viewer_id, friend_id)
+        friend_ids = [friend_id]
+    else:
+        friend_ids = accepted_friend_ids(conn, viewer_id)
+    if not friend_ids:
+        return []
+    placeholders = ", ".join("?" for _ in friend_ids)
+    rows = conn.execute(
+        f"""
+        SELECT u.id AS friend_id,
+               u.username AS friend_username,
+               u.role AS friend_role,
+               u.created_at AS friend_created_at,
+               p.position_seconds AS progress_seconds,
+               p.duration_seconds AS progress_duration_seconds,
+               p.completed AS progress_completed,
+               p.last_watched_at,
+               p.play_count,
+               m.*
+          FROM user_media_progress p
+          JOIN users u ON u.id = p.user_id
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id IN ({placeholders})
+           AND m.kind IN ('movie', 'tv', 'video')
+         ORDER BY p.last_watched_at DESC
+         LIMIT ?
+        """,
+        (*friend_ids, limit),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    meta_fields = {"friend_id", "friend_username", "friend_role", "friend_created_at"}
+    for row in rows:
+        media_data = media_item_to_dict({key: row[key] for key in row.keys() if key not in meta_fields}) or {}
+        items.append(
+            {
+                "friend": {
+                    "id": row["friend_id"],
+                    "username": row["friend_username"],
+                    "role": row["friend_role"],
+                    "created_at": row["friend_created_at"],
+                },
+                "media": media_data,
+                "last_watched_at": row["last_watched_at"],
+                "completed": bool(row["progress_completed"]),
+                "play_count": row["play_count"],
+            }
+        )
+    return items
+
+
+def set_session_cookie(response: Response, user_id: int) -> None:
+    token = sign_session({"uid": user_id}, settings.secret_key)
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=False,
+        max_age=60 * 60 * 24 * 30,
+    )
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/register")
+def register(credentials: Credentials, response: Response, conn: Db) -> dict[str, Any]:
+    count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+    if not settings.open_registration and count > 0:
+        raise HTTPException(status_code=403, detail="Registration is closed")
+    role = "admin" if count == 0 else "user"
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+            (credentials.username.strip(), hash_password(credentials.password), role, utcnow()),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Username already exists") from None
+    ensure_default_user_lists(conn, int(cur.lastrowid))
+    set_session_cookie(response, int(cur.lastrowid))
+    return {"id": cur.lastrowid, "username": credentials.username.strip(), "role": role}
+
+
+@app.post("/api/auth/login")
+def login(credentials: Credentials, response: Response, conn: Db) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM users WHERE username = ?", (credentials.username.strip(),)).fetchone()
+    if not row or not verify_password(credentials.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    ensure_default_user_lists(conn, int(row["id"]))
+    set_session_cookie(response, int(row["id"]))
+    return {"id": row["id"], "username": row["username"], "role": row["role"]}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response) -> dict[str, str]:
+    response.delete_cookie(SESSION_COOKIE)
+    return {"status": "ok"}
+
+
+@app.get("/api/me")
+def me(user: User) -> dict[str, Any]:
+    return user
+
+
+@app.get("/api/users")
+def list_users(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    rows = conn.execute(
+        """
+        SELECT id, username, role, created_at
+          FROM users
+         WHERE id != ?
+         ORDER BY lower(username)
+        """,
+        (user_id,),
+    ).fetchall()
+    return {"items": [serialize_user_for_directory(conn, row, user_id) for row in rows]}
+
+
+@app.get("/api/friends")
+def list_friends(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    rows = friend_rows(conn, user_id)
+    accepted = [serialize_friendship(conn, row, user_id) for row in rows if row["status"] == "accepted"]
+    incoming = [
+        serialize_friendship(conn, row, user_id)
+        for row in rows
+        if row["status"] == "pending" and row["addressee_id"] == user_id
+    ]
+    outgoing = [
+        serialize_friendship(conn, row, user_id)
+        for row in rows
+        if row["status"] == "pending" and row["requester_id"] == user_id
+    ]
+    return {"accepted": accepted, "incoming": incoming, "outgoing": outgoing}
+
+
+@app.post("/api/users/{target_user_id}/friend-request")
+def request_friend(target_user_id: int, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    get_public_user(conn, target_user_id)
+    low_id, high_id = friendship_pair(user_id, target_user_id)
+    now = utcnow()
+    row = friendship_row(conn, user_id, target_user_id)
+    if row:
+        if row["status"] == "accepted":
+            return {"status": "ok", "friendship": serialize_friendship(conn, row, user_id)}
+        if row["status"] == "pending" and row["addressee_id"] == user_id:
+            conn.execute(
+                "UPDATE user_friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+        elif row["status"] == "declined":
+            conn.execute(
+                """
+                UPDATE user_friendships
+                   SET requester_id = ?, addressee_id = ?, status = 'pending', updated_at = ?
+                 WHERE id = ?
+                """,
+                (user_id, target_user_id, now, row["id"]),
+            )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (row["id"],)).fetchone()
+        return {"status": "ok", "friendship": serialize_friendship(conn, updated, user_id)}
+    cur = conn.execute(
+        """
+        INSERT INTO user_friendships (
+          user_low_id, user_high_id, requester_id, addressee_id, status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+        """,
+        (low_id, high_id, user_id, target_user_id, now, now),
+    )
+    conn.commit()
+    created = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return {"status": "ok", "friendship": serialize_friendship(conn, created, user_id)}
+
+
+@app.post("/api/friends/{friendship_id}/accept")
+def accept_friend(friendship_id: int, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    row = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (friendship_id,)).fetchone()
+    if not row or row["addressee_id"] != user_id or row["status"] != "pending":
+        raise HTTPException(status_code=404, detail="Friend request not found")
+    conn.execute(
+        "UPDATE user_friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
+        (utcnow(), friendship_id),
+    )
+    conn.commit()
+    updated = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (friendship_id,)).fetchone()
+    return {"status": "ok", "friendship": serialize_friendship(conn, updated, user_id)}
+
+
+@app.post("/api/friends/{friendship_id}/decline")
+def decline_friend(friendship_id: int, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    row = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (friendship_id,)).fetchone()
+    if not row or row["addressee_id"] != user_id or row["status"] != "pending":
+        raise HTTPException(status_code=404, detail="Friend request not found")
+    conn.execute(
+        "UPDATE user_friendships SET status = 'declined', updated_at = ? WHERE id = ?",
+        (utcnow(), friendship_id),
+    )
+    conn.commit()
+    updated = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (friendship_id,)).fetchone()
+    return {"status": "ok", "friendship": serialize_friendship(conn, updated, user_id)}
+
+
+@app.delete("/api/friends/{friendship_id}")
+def remove_friend(friendship_id: int, user: User, conn: Db) -> dict[str, str]:
+    user_id = int(user["id"])
+    cur = conn.execute(
+        """
+        DELETE FROM user_friendships
+         WHERE id = ?
+           AND (requester_id = ? OR addressee_id = ?)
+        """,
+        (friendship_id, user_id, user_id),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Friendship not found")
+    conn.commit()
+    return {"status": "ok"}
+
+
+@app.get("/api/recommendations")
+def list_recommendations(user: User, conn: Db) -> dict[str, Any]:
+    return recommendation_items(conn, int(user["id"]))
+
+
+@app.post("/api/users/{target_user_id}/recommendations")
+def create_recommendation(
+    target_user_id: int,
+    payload: RecommendationRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    user_id = int(user["id"])
+    get_public_user(conn, target_user_id)
+    require_friendship(conn, user_id, target_user_id)
+    item_type, media_id, show_title = validate_recommendation_item(
+        conn,
+        payload.item_type,
+        payload.media_id,
+        payload.show_title,
+    )
+    now = utcnow()
+    cur = conn.execute(
+        """
+        INSERT INTO user_recommendations (
+          from_user_id, to_user_id, item_type, media_id, show_title, message, status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 'unread', ?, ?)
+        """,
+        (user_id, target_user_id, item_type, media_id, show_title, recommendation_message(payload.message), now, now),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM user_recommendations WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return {"status": "ok", "recommendation": serialize_recommendation(conn, row)}
+
+
+@app.put("/api/recommendations/{recommendation_id}")
+def update_recommendation_status(
+    recommendation_id: int,
+    payload: RecommendationStatusRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    status = payload.status.strip().lower()
+    if status not in {"unread", "seen", "dismissed"}:
+        raise HTTPException(status_code=400, detail="Unsupported recommendation status")
+    cur = conn.execute(
+        """
+        UPDATE user_recommendations
+           SET status = ?, updated_at = ?
+         WHERE id = ? AND to_user_id = ?
+        """,
+        (status, utcnow(), recommendation_id, int(user["id"])),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Recommendation not found")
+    conn.commit()
+    row = conn.execute("SELECT * FROM user_recommendations WHERE id = ?", (recommendation_id,)).fetchone()
+    return {"status": "ok", "recommendation": serialize_recommendation(conn, row)}
+
+
+@app.get("/api/friends/activity")
+def list_friend_activity(user: User, conn: Db, limit: int = Query(60, ge=1, le=200)) -> dict[str, Any]:
+    return {"items": friend_activity_items(conn, int(user["id"]), limit=limit)}
+
+
+@app.get("/api/friends/{friend_user_id}/activity")
+def list_single_friend_activity(
+    friend_user_id: int,
+    user: User,
+    conn: Db,
+    limit: int = Query(60, ge=1, le=200),
+) -> dict[str, Any]:
+    get_public_user(conn, friend_user_id)
+    return {"items": friend_activity_items(conn, int(user["id"]), friend_id=friend_user_id, limit=limit)}
+
+
+@app.get("/api/status")
+def status(user: User) -> dict[str, Any]:
+    return {
+        "user": user,
+        "libraries": [
+            {"name": name, "kind": kind, "path": str(path), "exists": path.exists()}
+            for name, kind, path in settings.libraries
+        ],
+        "plex_config_dir": str(settings.plex_config_dir),
+        "subtitle_providers": subtitle_providers.status(),
+        "opensubtitles_configured": any(
+            provider["name"] == "opensubtitles" and provider["configured"]
+            for provider in subtitle_providers.status()
+        ),
+        "direct_downloads_enabled": settings.enable_direct_downloads,
+    }
+
+
+@app.post("/api/libraries/scan")
+def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
+    result = scanner.scan(conn)
+    return {"status": "ok", **result}
+
+
+@app.post("/api/libraries/plex-import")
+def plex_import(user: User, conn: Db) -> dict[str, Any]:
+    result = import_plex(conn, settings)
+    return {"status": "ok", **result}
+
+
+@app.get("/api/media")
+def list_media(
+    user: User,
+    conn: Db,
+    kind: str | None = None,
+    q: str | None = None,
+    library: str | None = None,
+    genre: str | None = None,
+    tag: str | None = None,
+    collection: str | None = None,
+    year: int | None = None,
+    show: str | None = None,
+    season: int | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    added_within_days: int | None = Query(None, ge=1, le=3650),
+    limit: int = Query(80, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    clauses = ["duplicate_of_id IS NULL"]
+    params: list[Any] = []
+    if kind and kind != "all":
+        if kind == "video":
+            clauses.append("kind IN ('movie', 'video')")
+        else:
+            clauses.append("kind = ?")
+            params.append(kind)
+    if q:
+        clauses.append(
+            "(title LIKE ? OR artist LIKE ? OR album LIKE ? OR show_title LIKE ? OR summary LIKE ? OR genres LIKE ? OR tags LIKE ? OR collections LIKE ?)"
+        )
+        like = f"%{q}%"
+        params.extend([like, like, like, like, like, like, like, like])
+    if library:
+        clauses.append("library = ?")
+        params.append(library)
+    if genre:
+        clauses.append("genres LIKE ?")
+        params.append(f"%{genre}%")
+    if tag:
+        clauses.append("tags LIKE ?")
+        params.append(f"%{tag}%")
+    if collection:
+        clauses.append("collections LIKE ?")
+        params.append(f"%{collection}%")
+    if year:
+        clauses.append("year = ?")
+        params.append(year)
+    if show:
+        clauses.append("show_title = ?")
+        params.append(show)
+    if season is not None:
+        clauses.append("season_number = ?")
+        params.append(season)
+    if artist:
+        clauses.append("artist = ?")
+        params.append(artist)
+    if album:
+        clauses.append("album = ?")
+        params.append(album)
+    if added_within_days:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=added_within_days)).isoformat()
+        clauses.append("added_at >= ?")
+        params.append(cutoff)
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+          {where}
+         ORDER BY sort_title, COALESCE(year, 0), title
+        """,
+        params,
+    ).fetchall()
+    items = dedupe_media_items(media_rows_to_dicts(rows))
+    return {"items": items[offset : offset + limit], "total": len(items)}
+
+
+def media_with_progress_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return dedupe_media_items([media_item_to_dict(row) or {} for row in rows])
+
+
+def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT m.*,
+               s.position_seconds AS progress_seconds,
+               s.duration_seconds AS progress_duration_seconds,
+               s.status AS playback_status,
+               s.started_at AS playback_started_at,
+               s.updated_at AS playback_updated_at
+          FROM user_playback_state s
+          JOIN media m ON m.id = s.media_id
+         WHERE s.user_id = ?
+           AND NOT EXISTS (
+             SELECT 1
+               FROM user_media_progress p
+              WHERE p.user_id = s.user_id
+                AND p.media_id = s.media_id
+                AND p.completed = 1
+           )
+         ORDER BY s.updated_at DESC
+         LIMIT 1
+        """,
+        (user_id,),
+    ).fetchone()
+    if not row:
+        return None
+    return media_item_to_dict(row)
+
+
+@app.get("/api/dashboard")
+def dashboard(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    continue_rows = conn.execute(
+        """
+        SELECT m.*,
+               p.position_seconds AS progress_seconds,
+               p.duration_seconds AS progress_duration_seconds,
+               p.completed AS progress_completed,
+               p.last_watched_at,
+               p.play_count
+          FROM user_media_progress p
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id = ?
+           AND p.completed = 0
+           AND p.position_seconds >= 20
+           AND (p.duration_seconds IS NULL OR p.position_seconds < p.duration_seconds * 0.92)
+         ORDER BY p.last_watched_at DESC
+         LIMIT 16
+        """,
+        (user_id,),
+    ).fetchall()
+    recent_rows = conn.execute(
+        """
+        SELECT m.*,
+               p.position_seconds AS progress_seconds,
+               p.duration_seconds AS progress_duration_seconds,
+               p.completed AS progress_completed,
+               p.last_watched_at,
+               p.play_count
+          FROM user_media_progress p
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id = ?
+         ORDER BY p.last_watched_at DESC
+         LIMIT 16
+        """,
+        (user_id,),
+    ).fetchall()
+    new_movie_rows = conn.execute(
+        """
+        SELECT *
+         FROM media
+         WHERE kind = 'movie' AND added_at >= ?
+           AND duplicate_of_id IS NULL
+         ORDER BY added_at DESC, sort_title
+        """,
+        (cutoff,),
+    ).fetchall()
+    stat_rows = conn.execute("SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind").fetchall()
+    completed = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
+        (user_id,),
+    ).fetchone()["count"]
+    return {
+        "stats": {
+            "media": {row["kind"]: row["count"] for row in stat_rows},
+            "completed": completed,
+        },
+        "continue_watching": media_with_progress_rows(continue_rows),
+        "recently_watched": media_with_progress_rows(recent_rows),
+        "new_movies": dedupe_media_items(media_rows_to_dicts(new_movie_rows))[:24],
+        "lists": user_lists_with_items(conn, user_id),
+        "current_playback": current_playback(conn, user_id),
+    }
+
+
+@app.get("/api/playback/current")
+def get_current_playback(user: User, conn: Db) -> dict[str, Any]:
+    return {"item": current_playback(conn, int(user["id"]))}
+
+
+@app.get("/api/lists")
+def get_lists(user: User, conn: Db) -> dict[str, Any]:
+    return {"items": user_lists_with_items(conn, int(user["id"]))}
+
+
+@app.post("/api/lists")
+def create_list(payload: UserListRequest, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    ensure_default_user_lists(conn, user_id)
+    name = clean_list_name(payload.name)
+    kind = clean_list_kind(payload.kind)
+    now = utcnow()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO user_lists (user_id, name, kind, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, name, kind, now, now),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="List already exists") from None
+    row = get_user_list(conn, user_id, int(cur.lastrowid))
+    return serialize_user_list(conn, row, preview_limit=6)
+
+
+@app.get("/api/lists/{list_id}")
+def get_list(list_id: int, user: User, conn: Db, limit: int = Query(200, ge=1, le=500)) -> dict[str, Any]:
+    row = get_user_list(conn, int(user["id"]), list_id)
+    return serialize_user_list(conn, row, preview_limit=limit)
+
+
+@app.post("/api/lists/{list_id}/items")
+def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    get_user_list(conn, user_id, list_id)
+    item_type = payload.item_type.strip().lower()
+    now = utcnow()
+    if item_type == "media":
+        if payload.media_id is None:
+            raise HTTPException(status_code=400, detail="media_id is required")
+        if not conn.execute("SELECT id FROM media WHERE id = ?", (payload.media_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Media not found")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_list_items (list_id, item_type, media_id, created_at)
+            VALUES (?, 'media', ?, ?)
+            """,
+            (list_id, payload.media_id, now),
+        )
+        params: tuple[Any, ...] = (list_id, payload.media_id)
+        condition = "i.list_id = ? AND i.item_type = 'media' AND i.media_id = ?"
+    elif item_type == "series":
+        show_title = clean_list_name(payload.show_title or "")
+        if not conn.execute(
+            "SELECT 1 FROM media WHERE kind = 'tv' AND show_title = ? LIMIT 1",
+            (show_title,),
+        ).fetchone():
+            raise HTTPException(status_code=404, detail="Series not found")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_list_items (list_id, item_type, show_title, created_at)
+            VALUES (?, 'series', ?, ?)
+            """,
+            (list_id, show_title, now),
+        )
+        params = (list_id, show_title)
+        condition = "i.list_id = ? AND i.item_type = 'series' AND i.show_title = ?"
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported list item type")
+    conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (now, list_id))
+    conn.commit()
+    row = conn.execute(f"{LIST_ITEM_SELECT} WHERE {condition}", params).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="List item not found")
+    list_row = get_user_list(conn, user_id, list_id)
+    return {
+        "status": "ok",
+        "item": serialize_list_item(conn, row),
+        "list": serialize_user_list(conn, list_row, preview_limit=6),
+    }
+
+
+@app.delete("/api/lists/{list_id}/items/{item_id}")
+def remove_list_item(list_id: int, item_id: int, user: User, conn: Db) -> dict[str, str]:
+    get_user_list(conn, int(user["id"]), list_id)
+    cur = conn.execute("DELETE FROM user_list_items WHERE list_id = ? AND id = ?", (list_id, item_id))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="List item not found")
+    conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (utcnow(), list_id))
+    conn.commit()
+    return {"status": "ok"}
+
+
+def counter_rows(counter: Counter[str], limit: int = 100) -> list[dict[str, Any]]:
+    return [
+        {"name": name, "count": count}
+        for name, count in sorted(counter.items(), key=lambda item: (-item[1], item[0].lower()))[:limit]
+    ]
+
+
+@app.get("/api/catalog")
+def catalog(user: User, conn: Db) -> dict[str, Any]:
+    rows = conn.execute("SELECT * FROM media WHERE duplicate_of_id IS NULL").fetchall()
+    items = dedupe_media_items(media_rows_to_dicts(rows))
+    kinds: Counter[str] = Counter()
+    libraries: Counter[str] = Counter()
+    years: Counter[str] = Counter()
+    content_ratings: Counter[str] = Counter()
+    sources: Counter[str] = Counter()
+    genres: Counter[str] = Counter()
+    tags: Counter[str] = Counter()
+    collections: Counter[str] = Counter()
+    shows: Counter[str] = Counter()
+    artists: Counter[str] = Counter()
+    albums: Counter[str] = Counter()
+    for item in items:
+        kinds.update([item["kind"]])
+        libraries.update([item["library"]])
+        if item.get("year"):
+            years.update([str(item["year"])])
+        if item.get("content_rating"):
+            content_ratings.update([item["content_rating"]])
+        if item.get("source"):
+            sources.update([item["source"]])
+        genres.update(item.get("genres") or [])
+        tags.update(item.get("tags") or [])
+        collections.update(item.get("collections") or [])
+        if item.get("show_title"):
+            shows.update([item["show_title"]])
+        if item.get("artist"):
+            artists.update([item["artist"]])
+        if item.get("album"):
+            albums.update([item["album"]])
+    return {
+        "total": len(items),
+        "kinds": counter_rows(kinds),
+        "libraries": counter_rows(libraries),
+        "years": counter_rows(years),
+        "content_ratings": counter_rows(content_ratings),
+        "sources": counter_rows(sources),
+        "genres": counter_rows(genres),
+        "tags": counter_rows(tags),
+        "collections": counter_rows(collections),
+        "shows": counter_rows(shows),
+        "artists": counter_rows(artists),
+        "albums": counter_rows(albums),
+    }
+
+
+@app.get("/api/albums")
+def list_albums(
+    user: User,
+    conn: Db,
+    q: str | None = None,
+    limit: int = Query(120, ge=1, le=500),
+) -> dict[str, Any]:
+    clauses = ["kind = 'music'", "album IS NOT NULL", "album != ''"]
+    params: list[Any] = []
+    if q:
+        clauses.append("(album LIKE ? OR artist LIKE ?)")
+        like = f"%{q}%"
+        params.extend([like, like])
+    where = " AND ".join(clauses)
+    rows = conn.execute(
+        f"""
+        SELECT artist,
+               album,
+               COALESCE(parent_title, '') AS folder_key,
+               COUNT(*) AS track_count,
+               MIN(year) AS year,
+               MIN(CASE WHEN parent_title IS NOT NULL AND parent_title != album THEN parent_title END) AS folder_title,
+               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id,
+               MIN(sort_title) AS first_sort_title
+          FROM media
+         WHERE {where}
+         GROUP BY artist, album, COALESCE(parent_title, '')
+         ORDER BY COALESCE(artist, ''), album, COALESCE(parent_title, '')
+         LIMIT ?
+        """,
+        (*params, limit),
+    ).fetchall()
+    return {"items": rows_to_dicts(rows)}
+
+
+@app.get("/api/albums/detail")
+def get_album(
+    artist: str,
+    album: str,
+    user: User,
+    conn: Db,
+    folder_key: str | None = None,
+) -> dict[str, Any]:
+    clauses = [
+        "kind = 'music'",
+        "album = ?",
+        "(artist = ? OR (artist IS NULL AND ? = ''))",
+    ]
+    params: list[Any] = [album, artist, artist]
+    if folder_key is not None:
+        clauses.append("COALESCE(parent_title, '') = ?")
+        params.append(folder_key)
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+         WHERE {' AND '.join(clauses)}
+         ORDER BY sort_title, title
+        """,
+        params,
+    ).fetchall()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Album not found")
+    tracks = sorted(media_rows_to_dicts(rows), key=music_track_order)
+    for track in tracks:
+        track["disc_number"] = music_disc_number_from_path(track.get("path"))
+    art_media_id = next((track["id"] for track in tracks if track.get("art_path")), tracks[0]["id"])
+    year = next((track.get("year") for track in tracks if track.get("year")), None)
+    disc_numbers = {track.get("disc_number") for track in tracks if track.get("disc_number")}
+    return {
+        "artist": tracks[0].get("artist") or artist,
+        "album": album,
+        "year": year,
+        "folder_key": folder_key if folder_key is not None else "",
+        "folder_title": next((track.get("parent_title") for track in tracks if track.get("parent_title") and track.get("parent_title") != album), None),
+        "disc_count": len(disc_numbers) or 1,
+        "track_count": len(tracks),
+        "art_media_id": art_media_id,
+        "tracks": tracks,
+    }
+
+
+@app.get("/api/series")
+def list_series(user: User, conn: Db, q: str | None = None) -> dict[str, Any]:
+    clauses = ["kind = 'tv'", "show_title IS NOT NULL", "show_title != ''"]
+    params: list[Any] = []
+    if q:
+        clauses.append("show_title LIKE ?")
+        params.append(f"%{q}%")
+    where = " AND ".join(clauses)
+    rows = conn.execute(
+        f"""
+        SELECT show_title,
+               COUNT(*) AS episode_count,
+               COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+               MIN(year) AS first_year,
+               MAX(year) AS last_year,
+               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+          FROM media
+         WHERE {where}
+         GROUP BY show_title
+         ORDER BY show_title
+        """,
+        params,
+    ).fetchall()
+    return {"items": rows_to_dicts(rows)}
+
+
+@app.get("/api/series/{show_title:path}")
+def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind = 'tv' AND show_title = ?
+         ORDER BY COALESCE(season_number, 0), COALESCE(episode_number, 0), sort_title
+        """,
+        (show_title,),
+    ).fetchall()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Series not found")
+    items = media_rows_to_dicts(rows)
+    seasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for item in items:
+        seasons[int(item.get("season_number") or 0)].append(item)
+    art_media_id = next((item["id"] for item in items if item.get("art_path")), items[0]["id"])
+    return {
+        "show_title": show_title,
+        "season_count": len(seasons),
+        "episode_count": len(items),
+        "art_media_id": art_media_id,
+        "seasons": [
+            {"season_number": season_number, "episodes": episodes}
+            for season_number, episodes in sorted(seasons.items())
+        ],
+    }
+
+
+@app.post("/api/media/tags/backfill")
+def backfill_media_tags(user: User, conn: Db) -> dict[str, Any]:
+    updated = backfill_existing_movie_tags(conn)
+    conn.commit()
+    return {"status": "ok", "updated": updated}
+
+
+@app.get("/api/media/{media_id}")
+def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    item = media_item_to_dict(row) or {}
+    if item.get("duration_seconds") is None:
+        updates = probe_media(Path(item["path"]))
+        if updates:
+            conn.execute(
+                """
+                UPDATE media
+                   SET duration_seconds = COALESCE(?, duration_seconds),
+                       width = COALESCE(?, width),
+                       height = COALESCE(?, height),
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (
+                    updates.get("duration_seconds"),
+                    updates.get("width"),
+                    updates.get("height"),
+                    utcnow(),
+                    media_id,
+                ),
+            )
+            conn.commit()
+            item.update(updates)
+    return item
+
+
+@app.patch("/api/media/{media_id}/tags")
+def update_media_tags(media_id: int, payload: MediaTagsRequest, user: User, conn: Db) -> dict[str, Any]:
+    if not conn.execute("SELECT id FROM media WHERE id = ?", (media_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Media not found")
+    genres = clean_label_list(payload.genres)
+    tags = clean_label_list(payload.tags)
+    conn.execute(
+        """
+        UPDATE media
+           SET genres = ?,
+               tags = ?,
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (
+            encode_media_value("genres", genres),
+            encode_media_value("tags", tags),
+            utcnow(),
+            media_id,
+        ),
+    )
+    conn.commit()
+    return get_media(media_id, user, conn)
+
+
+@app.get("/api/media/{media_id}/progress")
+def get_progress(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM user_media_progress WHERE user_id = ? AND media_id = ?",
+        (int(user["id"]), media_id),
+    ).fetchone()
+    return row_to_dict(row) or {
+        "user_id": int(user["id"]),
+        "media_id": media_id,
+        "position_seconds": 0,
+        "duration_seconds": None,
+        "completed": 0,
+    }
+
+
+@app.post("/api/media/{media_id}/progress")
+def save_progress_beacon(media_id: int, payload: ProgressUpdate, user: User, conn: Db) -> dict[str, Any]:
+    return save_progress(media_id, payload, user, conn)
+
+
+@app.put("/api/media/{media_id}/progress")
+def save_progress(media_id: int, payload: ProgressUpdate, user: User, conn: Db) -> dict[str, Any]:
+    if not conn.execute("SELECT id FROM media WHERE id = ?", (media_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Media not found")
+    user_id = int(user["id"])
+    now = utcnow()
+    duration = payload.duration_seconds
+    completed = bool(payload.completed)
+    explicit_stop = payload.event in {"stop", "closed", "close"}
+    if payload.event == "ended":
+        completed = True
+    elif duration and duration > 0 and payload.position_seconds >= duration * 0.92:
+        completed = True
+    increments_play = payload.event in {"start", "resume"}
+    conn.execute(
+        """
+        INSERT INTO user_media_progress (
+          user_id, media_id, position_seconds, duration_seconds, completed,
+          play_count, first_started_at, last_watched_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, media_id) DO UPDATE SET
+          position_seconds = excluded.position_seconds,
+          duration_seconds = COALESCE(excluded.duration_seconds, user_media_progress.duration_seconds),
+          completed = excluded.completed,
+          play_count = user_media_progress.play_count + ?,
+          last_watched_at = excluded.last_watched_at,
+          updated_at = excluded.updated_at
+        """,
+        (
+            user_id,
+            media_id,
+            payload.position_seconds,
+            duration,
+            int(completed),
+            1 if increments_play else 0,
+            now,
+            now,
+            now,
+            1 if increments_play else 0,
+        ),
+    )
+    if completed or explicit_stop:
+        conn.execute(
+            "DELETE FROM user_playback_state WHERE user_id = ? AND media_id = ?",
+            (user_id, media_id),
+        )
+    else:
+        playback_status = "paused" if payload.event == "pause" else "active"
+        conn.execute(
+            """
+            INSERT INTO user_playback_state (
+              user_id, media_id, position_seconds, duration_seconds, status, started_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              media_id = excluded.media_id,
+              position_seconds = excluded.position_seconds,
+              duration_seconds = COALESCE(excluded.duration_seconds, user_playback_state.duration_seconds),
+              status = excluded.status,
+              updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                media_id,
+                payload.position_seconds,
+                duration,
+                playback_status,
+                now,
+                now,
+            ),
+        )
+    conn.execute(
+        """
+        INSERT INTO user_watch_events (user_id, media_id, event, position_seconds, duration_seconds, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, media_id, payload.event, payload.position_seconds, duration, now),
+    )
+    conn.commit()
+    return get_progress(media_id, user, conn)
+
+
+@app.get("/api/media/{media_id}/stream")
+def stream_media(media_id: int, request: Request, user: User, conn: Db) -> Response:
+    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    return stream_file(Path(row["path"]), request)
+
+
+@app.get("/api/media/{media_id}/art")
+def media_art(media_id: int, user: User, conn: Db) -> Response:
+    row = conn.execute("SELECT path, kind, art_path FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if row["art_path"]:
+        imported_art = Path(row["art_path"])
+        if imported_art.exists():
+            return FileResponse(imported_art, media_type=mimetypes.guess_type(imported_art.name)[0] or "image/jpeg")
+    art_path = settings.art_dir / f"{media_id}.jpg"
+    if not art_path.exists() and settings.generate_art and row["kind"] != "music":
+        _generate_art(Path(row["path"]), art_path)
+    if art_path.exists():
+        return FileResponse(art_path, media_type="image/jpeg")
+    return PlainTextResponse("", status_code=204)
+
+
+def _generate_art(source: Path, destination: Path) -> None:
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        "10",
+        "-i",
+        str(source),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=480:-1",
+        "-y",
+        str(destination),
+    ]
+    try:
+        subprocess.run(cmd, timeout=25, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        destination.unlink(missing_ok=True)
+
+
+@app.get("/api/media/{media_id}/subtitles")
+def list_subtitles(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    rows = conn.execute(
+        "SELECT * FROM subtitles WHERE media_id = ? ORDER BY language, label", (media_id,)
+    ).fetchall()
+    return {"items": rows_to_dicts(rows)}
+
+
+@app.get("/api/media/{media_id}/subtitles/{subtitle_id}/content")
+def get_subtitle(media_id: int, subtitle_id: int, user: User, conn: Db) -> Response:
+    row = conn.execute(
+        "SELECT * FROM subtitles WHERE id = ? AND media_id = ?", (subtitle_id, media_id)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Subtitle not found")
+    body, media_type = subtitle_body(Path(row["path"]))
+    return PlainTextResponse(body, media_type=media_type)
+
+
+@app.get("/api/media/{media_id}/subtitles/search")
+async def search_subtitles(
+    media_id: int,
+    user: User,
+    conn: Db,
+    languages: str | None = None,
+) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    item = media_item_to_dict(row) or {}
+    if item.get("kind") == "music":
+        return {"items": [], "providers": subtitle_providers.status(), "errors": []}
+    langs = [part.strip() for part in (languages or ",".join(settings.subtitle_language_list)).split(",") if part.strip()]
+    return await subtitle_providers.search(item, langs)
+
+
+@app.post("/api/media/{media_id}/subtitles/download")
+async def download_subtitle(
+    media_id: int,
+    payload: SubtitleDownloadRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    row = conn.execute("SELECT title FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    try:
+        subtitle = await subtitle_providers.download(payload.provider, str(payload.file_id))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    target_dir = settings.managed_subtitles_dir / str(media_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_lang = "".join(ch for ch in payload.language.lower() if ch.isalnum() or ch in {"-", "_"})
+    safe_id = "".join(ch for ch in str(payload.file_id) if ch.isalnum() or ch in {"-", "_"})[-48:] or "download"
+    subtitle_path = target_dir / f"{media_id}.{safe_lang or 'und'}.{payload.provider}.{safe_id}.{subtitle.extension}"
+    subtitle_path.write_bytes(subtitle.body)
+    upsert_subtitle(conn, media_id, subtitle_path, source=payload.provider, language=safe_lang or "und")
+    conn.commit()
+    return {"status": "ok", "path": str(subtitle_path)}
+
+
+@app.post("/api/media/{media_id}/hls/start")
+def start_hls(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    return hls.start(media_id, Path(row["path"]))
+
+
+@app.get("/api/media/{media_id}/hls/{filename:path}")
+def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
+    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    root = hls.job_dir(media_id).resolve()
+    target = (root / filename).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid HLS path")
+    if filename == "index.m3u8" and not target.exists():
+        hls.start(media_id, Path(row["path"]))
+        hls.wait_for_manifest(media_id)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="HLS asset not ready")
+    media_type = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"
+    return FileResponse(target, media_type=media_type)
+
+
+@app.post("/api/downloads")
+def post_download(
+    payload: DownloadRequest,
+    background: BackgroundTasks,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    if not settings.enable_direct_downloads:
+        raise HTTPException(status_code=403, detail="Direct imports are disabled")
+    try:
+        download_id = create_download(conn, int(user["id"]), payload.url, payload.target, payload.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    background.add_task(run_download, settings.db_path, settings, download_id)
+    return {"id": download_id, "status": "queued"}
+
+
+@app.get("/api/downloads")
+def list_downloads(user: User, conn: Db) -> dict[str, Any]:
+    rows = conn.execute("SELECT * FROM downloads ORDER BY created_at DESC LIMIT 100").fetchall()
+    return {"items": rows_to_dicts(rows)}
+
+
+@app.exception_handler(HTTPException)
+def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)

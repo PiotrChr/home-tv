@@ -1,0 +1,14 @@
+.git
+.github
+.gitea
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+data
+artifacts
+dist
+build
+.render
+sample
+tests

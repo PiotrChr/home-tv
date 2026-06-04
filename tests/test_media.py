@@ -1,0 +1,425 @@
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from hometv import app as app_module
+from hometv.config import Settings
+from hometv.database import SCHEMA, init_db
+from hometv.media import MediaScanner, clean_title, mark_duplicate_media, parse_media_file, upsert_media
+from hometv.subtitles import subtitle_body, srt_to_vtt
+
+
+def make_sparse_file(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        handle.truncate(size)
+
+
+def test_clean_title_extracts_year_and_noise() -> None:
+    assert clean_title("The.Matrix.1999.1080p.bluray")[0] == "The Matrix"
+    assert clean_title("The.Matrix.1999.1080p.bluray")[1] == 1999
+
+
+def test_parse_media_file_catalogs_episode_names() -> None:
+    item = parse_media_file(Path("/downloads/Devs.S01E03.Recruit.1080p.mkv"), "Downloads", "download")
+    assert item["kind"] == "tv"
+    assert item["show_title"] == "Devs"
+    assert item["season_number"] == 1
+    assert item["episode_number"] == 3
+    assert item["episode_title"] == "Recruit"
+
+
+def test_parse_media_file_sanitizes_music_release_folders() -> None:
+    item = parse_media_file(
+        Path(
+            "/downloads/Guns N' Roses - Discography 1987-2008 [FLAC] "
+            "[LOGS SCANS COMICS WALLPAPERS] vtwin88cube/1991 - Use Your Illusion I/12 - Bad Apples.flac"
+        ),
+        "Downloads",
+        "download",
+    )
+    assert item["kind"] == "music"
+    assert item["title"] == "Bad Apples"
+    assert item["artist"] == "Guns N' Roses"
+    assert item["album"] == "Use Your Illusion I"
+    assert item["year"] == 1991
+    assert item["track"] == 12
+
+
+def test_upsert_media_sanitizes_music_metadata() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    upsert_media(
+        conn,
+        {
+            "path": "/music/song.flac",
+            "title": "01 - Breakdown",
+            "sort_title": "01 breakdown",
+            "kind": "music",
+            "library": "Downloads",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 100,
+            "artist": "Guns N' Roses - Discography 1987-2008 [FLAC] vtwin88cube",
+            "album": "1991 - Use Your Illusion II",
+            "source": "scan",
+        },
+    )
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["title"] == "Breakdown"
+    assert media["artist"] == "Guns N' Roses"
+    assert media["album"] == "Use Your Illusion II"
+    assert media["year"] == 1991
+
+
+def test_parse_media_file_sanitizes_music_album_edition_noise() -> None:
+    item = parse_media_file(
+        Path("/downloads/Guns N' Roses/1987 - Appetite For Destruction (1997 MFSL Gold UltraDisc)/01 - Welcome.flac"),
+        "Downloads",
+        "download",
+    )
+    assert item["artist"] == "Guns N' Roses"
+    assert item["album"] == "Appetite For Destruction"
+    assert item["year"] == 1987
+
+
+def test_parse_media_file_uses_album_folder_above_disc_folder() -> None:
+    item = parse_media_file(
+        Path("/downloads/Guns N' Roses - Discography 1987-2008 [FLAC]/1999 - Live Era '87-'93 (Japan)/CD1/01 - Nightrain.flac"),
+        "Downloads",
+        "download",
+    )
+    assert item["artist"] == "Guns N' Roses"
+    assert item["album"] == "Live Era '87-'93 (Japan)"
+    assert item["year"] == 1999
+    assert item["track"] == 1
+
+
+def test_parse_media_file_uses_artist_above_album_category_folder() -> None:
+    item = parse_media_file(
+        Path("/data/music/System of a Down - Dyscography/Albums/2001.09.04 - Toxicity (Limited Edition)/CD2 [Bonus Disc]/01 - Prison Song.mp3"),
+        "Music",
+        "music",
+    )
+    assert item["artist"] == "System of a Down"
+    assert item["album"] == "Toxicity"
+    assert item["year"] == 2001
+    assert item["parent_title"] == "2001 09 04 - Toxicity (Limited Edition)"
+
+
+def test_parse_media_file_keeps_music_initialisms_readable() -> None:
+    item = parse_media_file(
+        Path("/data/music/System of a Down - Dyscography/Singles/2005.08.23 - B.Y.O.B./01 - B.Y.O.B..mp3"),
+        "Music",
+        "music",
+    )
+    assert item["album"] == "B.Y.O.B."
+    assert item["artist"] == "System of a Down"
+
+
+def test_parse_media_file_uses_soundtrack_folder_above_disc_folder() -> None:
+    item = parse_media_file(
+        Path("/data/movies/Peaky Blinders (2013) Season 1-6 S01-S06 + Extras/Soundtrack/CD1/18 - I Love You.flac"),
+        "Movies",
+        "movie",
+    )
+    assert item["artist"] == "Peaky Blinders"
+    assert item["album"] == "Soundtrack"
+    assert item["year"] == 2013
+
+
+def test_parse_media_file_canonicalizes_show_title_with_year_marker() -> None:
+    item = parse_media_file(
+        Path("/downloads/The Boys (2019) Season 4 S04/The Boys (2019) - S04E01 - Department of Dirty Tricks.mkv"),
+        "Downloads",
+        "download",
+    )
+    assert item["kind"] == "tv"
+    assert item["show_title"] == "The Boys"
+    assert item["season_number"] == 4
+    assert item["episode_number"] == 1
+
+
+def test_parse_media_file_canonicalizes_small_words_in_show_title() -> None:
+    item = parse_media_file(Path("/downloads/Game.Of.Thrones.S04E06.The.Laws.of.Gods.and.Men.mkv"), "Downloads", "download")
+    assert item["show_title"] == "Game of Thrones"
+
+
+def test_srt_to_vtt_converts_timestamps() -> None:
+    assert "00:00:01.000 --> 00:00:02.000" in srt_to_vtt(
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+    )
+
+
+def test_subtitle_body_decodes_polish_cp1250(tmp_path: Path) -> None:
+    subtitle = tmp_path / "movie.pl.srt"
+    subtitle.write_bytes(
+        "1\n00:00:01,000 --> 00:00:02,000\nZawsze będę twoją matką.\n".encode("cp1250")
+    )
+    body, media_type = subtitle_body(subtitle)
+    assert media_type == "text/vtt; charset=utf-8"
+    assert "Zawsze będę twoją matką." in body
+    assert "�" not in body
+
+
+def test_scanner_catalogs_media_and_sidecar_subtitle(tmp_path: Path) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for path in [movies, tv, music, downloads, subtitles]:
+        path.mkdir()
+    make_sparse_file(movies / "Example.Movie.2020.mp4", 30 * 1024 * 1024)
+    (movies / "._Example.Movie.2020.mp4").write_bytes(b"fake")
+    (movies / "Example.Movie.2020.en.srt").write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8"
+    )
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=False,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    result = MediaScanner(settings).scan(conn)
+    assert result["media"] == 1
+    assert result["subtitles"] == 1
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["title"] == "Example Movie"
+    assert media["year"] == 2020
+
+
+def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for path in [movies, tv, music, downloads, subtitles]:
+        path.mkdir()
+    make_sparse_file(movies / "The.Tribe.2014.mkv", 30 * 1024 * 1024)
+    make_sparse_file(movies / "The.Tribe.2014.TRAILER-Theatrical.Trailer.mov", 30 * 1024 * 1024)
+    make_sparse_file(movies / "sample.mkv", 30 * 1024 * 1024)
+    (movies / "tiny-release-logo.mp4").write_bytes(b"tiny")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=False,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    result = MediaScanner(settings).scan(conn)
+    assert result["media"] == 1
+    media = conn.execute("SELECT title FROM media").fetchall()
+    assert [row["title"] for row in media] == ["The Tribe"]
+
+
+def test_mark_duplicate_media_flags_movie_card_duplicates() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    keep_id = upsert_media(
+        conn,
+        {
+            "path": "/data/movies/Fitzcarraldo/Fitzcarraldo (1982) CD1.avi",
+            "title": "Fitzcarraldo",
+            "sort_title": "fitzcarraldo",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "avi",
+            "mime_type": "video/x-msvideo",
+            "size_bytes": 736942080,
+            "year": 1982,
+            "plex_rating_key": 94,
+            "source": "plex",
+        },
+    )
+    for path, size in [
+        ("/data/movies/Fitzcarraldo/Fitzcarraldo (1982) CD2.avi", 733112320),
+        ("/data/movies/Werner Herzog/Fitzcarraldo/Fitzcarraldo (1982) CD1.avi", 736942080),
+        ("/data/movies/Werner Herzog/Fitzcarraldo/Fitzcarraldo (1982) CD2.avi", 733112320),
+    ]:
+        upsert_media(
+            conn,
+            {
+                "path": path,
+                "title": "Fitzcarraldo",
+                "sort_title": "fitzcarraldo",
+                "kind": "movie",
+                "library": "Movies",
+                "container": "avi",
+                "mime_type": "video/x-msvideo",
+                "size_bytes": size,
+                "year": 1982,
+                "plex_rating_key": 94,
+                "source": "plex",
+            },
+        )
+    marked = mark_duplicate_media(conn)
+    assert marked == 3
+    visible = conn.execute("SELECT id FROM media WHERE duplicate_of_id IS NULL").fetchall()
+    hidden = conn.execute("SELECT duplicate_of_id FROM media WHERE duplicate_of_id IS NOT NULL").fetchall()
+    assert [row["id"] for row in visible] == [keep_id]
+    assert {row["duplicate_of_id"] for row in hidden} == {keep_id}
+
+
+def test_scan_upsert_preserves_plex_identity() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = "/data/movies/raw.filename.2020.mkv"
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Plex Title",
+            "sort_title": "plex title",
+            "kind": "movie",
+            "library": "Plex Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "metadata_source": "plex",
+            "source": "plex",
+        },
+    )
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Raw Filename",
+            "sort_title": "raw filename",
+            "kind": "video",
+            "library": "Downloads",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 120,
+            "source": "scan",
+        },
+    )
+    media = conn.execute("SELECT * FROM media WHERE path = ?", (path,)).fetchone()
+    assert media["title"] == "Plex Title"
+    assert media["kind"] == "movie"
+    assert media["library"] == "Plex Movies"
+    assert media["size_bytes"] == 120
+    assert media["source"] == "plex"
+
+
+def test_album_api_keeps_release_folders_as_album_identity() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for folder, path, title in [
+        ("2001 09 04 - Toxicity", "/music/System of a Down/2001 09 04 - Toxicity/01.mp3", "Prison Song"),
+        ("2002 01 23 - Toxicity (CD1)", "/music/System of a Down/2002 01 23 - Toxicity (CD1)/01.mp3", "Toxicity"),
+    ]:
+        upsert_media(
+            conn,
+            {
+                "path": path,
+                "title": title,
+                "sort_title": title.lower(),
+                "kind": "music",
+                "library": "Music",
+                "container": "mp3",
+                "mime_type": "audio/mpeg",
+                "size_bytes": 100,
+                "artist": "System of a Down",
+                "album": "Toxicity",
+                "track": 1,
+                "parent_title": folder,
+                "source": "scan",
+            },
+        )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "album-user", "password": "correct horse battery"})
+        albums = client.get("/api/albums?limit=20").json()["items"]
+        toxicity = [album for album in albums if album["artist"] == "System of a Down" and album["album"] == "Toxicity"]
+        assert {album["folder_key"] for album in toxicity} == {
+            "2001 09 04 - Toxicity",
+            "2002 01 23 - Toxicity (CD1)",
+        }
+        detail = client.get(
+            "/api/albums/detail",
+            params={
+                "artist": "System of a Down",
+                "album": "Toxicity",
+                "folder_key": "2002 01 23 - Toxicity (CD1)",
+            },
+        ).json()
+        assert detail["track_count"] == 1
+        assert detail["tracks"][0]["title"] == "Toxicity"
+    finally:
+        app_module.app.dependency_overrides.clear()
+
+
+def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    db_path = data / "home-tv.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE media (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          path TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          sort_title TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          library TEXT NOT NULL,
+          container TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          year INTEGER,
+          duration_seconds REAL,
+          width INTEGER,
+          height INTEGER,
+          artist TEXT,
+          album TEXT,
+          track INTEGER,
+          summary TEXT,
+          source TEXT NOT NULL DEFAULT 'scan',
+          added_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.close()
+    settings = Settings(data_dir=data)
+    init_db(settings)
+    migrated = sqlite3.connect(db_path)
+    columns = {row[1] for row in migrated.execute("PRAGMA table_info(media)").fetchall()}
+    assert "genres" in columns
+    assert "show_title" in columns
+    assert "art_path" in columns
+    assert "tags" in columns
+    assert "duplicate_of_id" in columns
+    assert "external_ratings" in columns
+    tables = {row[0] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+    assert "user_media_progress" in tables
+    assert "user_watch_events" in tables
+    assert "user_playback_state" in tables
+    assert "user_lists" in tables
+    assert "user_list_items" in tables
+    assert "user_friendships" in tables
+    assert "user_recommendations" in tables
