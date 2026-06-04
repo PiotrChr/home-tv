@@ -88,6 +88,8 @@ def test_user_lists_default_and_dashboard_previews() -> None:
             json={"item_type": "media", "media_id": movie_id},
         )
         assert second_add.status_code == 200
+        memberships = client.get(f"/api/lists/memberships?item_type=media&media_id={movie_id}").json()["items"]
+        assert memberships[0]["list_id"] == watching_id
 
         track_add = client.post(
             f"/api/lists/{listening_id}/items",
@@ -112,6 +114,21 @@ def test_user_lists_default_and_dashboard_previews() -> None:
         assert listening["items"][0]["media"]["title"] == "Example Track"
         assert weekend["items"][0]["series"]["show_title"] == "Example Show"
         assert weekend["items"][0]["series"]["episode_count"] == 1
+
+        remove = client.delete(f"/api/lists/{watching_id}/items/{memberships[0]['item_id']}")
+        assert remove.status_code == 200
+        memberships = client.get(f"/api/lists/memberships?item_type=media&media_id={movie_id}").json()["items"]
+        assert memberships == []
+
+        notifications = client.get("/api/notifications").json()
+        titles = [item["title"] for item in notifications["items"]]
+        assert any(title.startswith("Added to Watching") for title in titles)
+        assert any(title.startswith("Removed from Watching") for title in titles)
+        assert notifications["unread_count"] >= 2
+
+        sidebar = client.get("/api/sidebar").json()["counts"]
+        assert sidebar["lists"] == 3
+        assert sidebar["notifications"] == notifications["unread_count"]
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

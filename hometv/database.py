@@ -136,6 +136,20 @@ CREATE TABLE IF NOT EXISTS user_watch_events (
 CREATE INDEX IF NOT EXISTS idx_user_watch_events_user_recent
   ON user_watch_events(user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS user_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT,
+  metadata TEXT,
+  read_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_notifications_user_recent
+  ON user_notifications(user_id, read_at, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS user_playback_state (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,

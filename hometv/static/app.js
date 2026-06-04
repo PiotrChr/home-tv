@@ -7,7 +7,13 @@ const state = {
   filters: {},
   media: [],
   lists: [],
+  listMemberships: new Map(),
+  activeListId: null,
   friends: [],
+  notifications: [],
+  unreadNotifications: 0,
+  notificationPoll: null,
+  sidebarCounts: {},
   settings: null,
   currentPlayback: null,
   selected: null,
@@ -127,7 +133,8 @@ async function boot() {
     state.user = await api("/api/me");
     showApp();
     restoreSidebarState();
-    await Promise.all([loadStatus(), loadCurrentView()]);
+    await Promise.all([loadStatus(), loadCurrentView(), loadSidebarCounts(), loadNotifications({ silent: true })]);
+    startNotificationPolling();
   } catch (_) {
     showAuth();
   }
@@ -145,6 +152,14 @@ function bindEvents() {
   el("logout").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
     showAuth();
+  });
+  el("notification-bell").addEventListener("click", toggleNotificationPanel);
+  el("mark-notifications-read").addEventListener("click", markNotificationsRead);
+  document.addEventListener("click", (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (!event.target.closest("#notification-panel") && !event.target.closest("#notification-bell")) {
+      closeNotificationPanel();
+    }
   });
   document.addEventListener("click", (event) => {
     if (event.target.closest("#sidebar-toggle")) toggleSidebar();
@@ -172,9 +187,9 @@ function bindEvents() {
     await loadCurrentView();
   }, 200));
   el("scan").addEventListener("click", () => runLibraryJob("/api/libraries/scan", "Scan complete"));
-  el("plex-import").addEventListener("click", () => runLibraryJob("/api/libraries/plex-import", "Plex import complete"));
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
+  el("lists-page-form").addEventListener("submit", createListFromListsPage);
   el("sidebar-resume").addEventListener("click", resumeCurrentPlayback);
   el("close-player").addEventListener("click", closePlayer);
   el("media-detail-dialog").addEventListener("click", (event) => {
@@ -272,6 +287,7 @@ async function authenticate(mode) {
 }
 
 function showAuth() {
+  stopNotificationPolling();
   setAuthMode("login");
   el("auth").classList.remove("hidden");
   el("app").classList.add("hidden");
@@ -332,6 +348,147 @@ async function loadStatus() {
   el("status-line").textContent = `${existing.length ? existing.join(" / ") : "No mounted libraries found"} · ${subtitleText}`;
 }
 
+async function loadSidebarCounts() {
+  const data = await api("/api/sidebar");
+  state.sidebarCounts = data.counts || {};
+  renderSidebarCounts();
+}
+
+function renderSidebarCounts() {
+  document.querySelectorAll("[data-count-key]").forEach((button) => {
+    const count = Number(state.sidebarCounts[button.dataset.countKey] || 0);
+    const badge = button.querySelector(".nav-count");
+    if (!badge) return;
+    badge.textContent = formatCompactCount(count);
+    badge.classList.toggle("hidden", count <= 0);
+    const label = button.dataset.tooltip || button.querySelector("span")?.textContent || "";
+    button.title = count > 0 ? `${label} (${formatNumber(count)})` : label;
+  });
+  const notificationCount = el("notification-count");
+  const unread = Number(state.sidebarCounts.notifications ?? state.unreadNotifications ?? 0);
+  notificationCount.textContent = formatCompactCount(unread);
+  notificationCount.classList.toggle("hidden", unread <= 0);
+}
+
+async function loadNotifications(options = {}) {
+  const previousUnread = state.unreadNotifications;
+  const data = await api("/api/notifications");
+  state.notifications = data.items || [];
+  state.unreadNotifications = Number(data.unread_count || 0);
+  state.sidebarCounts.notifications = state.unreadNotifications;
+  renderNotifications();
+  renderSidebarCounts();
+  if (!options.silent && state.unreadNotifications > previousUnread) {
+    const newest = state.notifications.find((item) => !item.read);
+    if (newest) showToast(newest.title, newest.body || notificationTypeLabel(newest.event_type));
+  }
+}
+
+function startNotificationPolling() {
+  stopNotificationPolling();
+  state.notificationPoll = window.setInterval(() => {
+    if (state.user) loadNotifications().catch(() => {});
+  }, 30000);
+}
+
+function stopNotificationPolling() {
+  if (!state.notificationPoll) return;
+  window.clearInterval(state.notificationPoll);
+  state.notificationPoll = null;
+}
+
+function toggleNotificationPanel(event) {
+  event.stopPropagation();
+  const panel = el("notification-panel");
+  const open = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !open);
+  el("notification-bell").setAttribute("aria-expanded", String(open));
+  if (open) loadNotifications({ silent: true }).catch(() => {});
+}
+
+function closeNotificationPanel() {
+  el("notification-panel").classList.add("hidden");
+  el("notification-bell").setAttribute("aria-expanded", "false");
+}
+
+function renderNotifications() {
+  const list = el("notification-list");
+  list.innerHTML = "";
+  const notifications = state.notifications || [];
+  el("notification-empty").classList.toggle("hidden", notifications.length > 0);
+  el("notification-summary").textContent = state.unreadNotifications
+    ? `${pluralize(state.unreadNotifications, "unread event")}`
+    : "Everything is read";
+  el("mark-notifications-read").disabled = state.unreadNotifications <= 0;
+  for (const notification of notifications) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `notification-row ${notification.read ? "" : "unread"}`;
+    row.innerHTML = `
+      <span class="notification-icon"><i data-lucide="${notificationIcon(notification.event_type)}"></i></span>
+      <span>
+        <strong>${escapeHtml(notification.title)}</strong>
+        <small>${escapeHtml([notification.body, formatDate(notification.created_at)].filter(Boolean).join(" · "))}</small>
+      </span>
+    `;
+    row.addEventListener("click", () => openNotification(notification));
+    list.appendChild(row);
+  }
+  icons();
+}
+
+async function openNotification(notification) {
+  if (!notification.read) {
+    await api(`/api/notifications/${notification.id}/read`, {
+      method: "PUT",
+      body: JSON.stringify({ read: true }),
+    });
+    await loadNotifications({ silent: true });
+    await loadSidebarCounts();
+  }
+  closeNotificationPanel();
+  const metadata = notification.metadata || {};
+  if (metadata.list_id && String(notification.event_type || "").startsWith("list_")) {
+    await showListsPage(metadata.list_id);
+  } else if (metadata.media_id) {
+    await openMediaById(metadata.media_id);
+  } else if (metadata.show_title) {
+    await showSeriesDetail(metadata.show_title);
+  } else if (["recommendation", "friend_request", "friend_request_accepted"].includes(notification.event_type)) {
+    const peopleNav = document.querySelector('.nav[data-view="people"]');
+    if (peopleNav) activateNav(peopleNav);
+    state.view = "people";
+    state.kind = "all";
+    el("view-title").textContent = "People";
+    await loadCurrentView();
+  } else if (metadata.list_id) {
+    await showListsPage(metadata.list_id);
+  }
+}
+
+async function markNotificationsRead() {
+  await api("/api/notifications/read", { method: "PUT" });
+  await loadNotifications({ silent: true });
+  await loadSidebarCounts();
+}
+
+function notificationIcon(type) {
+  return {
+    library_scan: "scan-line",
+    list_created: "list-plus",
+    list_item_added: "list-checks",
+    list_item_removed: "list-x",
+    recommendation: "send",
+    friend_request: "user-plus",
+    friend_request_accepted: "user-check",
+    download_queued: "download",
+  }[type] || "bell";
+}
+
+function notificationTypeLabel(type) {
+  return String(type || "event").replace(/_/g, " ");
+}
+
 async function loadCurrentView() {
   hideViews();
   if (state.view === "downloads") {
@@ -342,6 +499,11 @@ async function loadCurrentView() {
   if (state.view === "catalog") {
     el("catalog-view").classList.remove("hidden");
     await loadCatalog();
+    return;
+  }
+  if (state.view === "lists") {
+    el("lists-view").classList.remove("hidden");
+    await loadListsPage();
     return;
   }
   if (state.view === "series") {
@@ -369,7 +531,7 @@ async function loadCurrentView() {
 }
 
 function hideViews() {
-  ["dashboard-view", "library-view", "downloads-view", "catalog-view", "series-view", "people-view", "settings-view"].forEach((id) => {
+  ["dashboard-view", "library-view", "downloads-view", "catalog-view", "lists-view", "series-view", "people-view", "settings-view"].forEach((id) => {
     el(id).classList.add("hidden");
   });
 }
@@ -391,6 +553,7 @@ async function loadDashboard() {
     renderDashboardLists(state.lists);
     state.currentPlayback = dashboard.current_playback || null;
     renderResumeSurfaces(state.currentPlayback);
+    loadSidebarCounts().catch(() => {});
   });
 }
 
@@ -504,6 +667,8 @@ function renderDashboardLists(lists) {
   for (const list of lists) {
     const section = document.createElement("section");
     section.className = "list-summary";
+    section.tabIndex = 0;
+    section.setAttribute("role", "button");
     section.innerHTML = `
       <div class="list-summary-heading">
         <div>
@@ -521,6 +686,15 @@ function renderDashboardLists(lists) {
     if (!(list.items || []).length) {
       preview.innerHTML = '<span class="muted">No items yet</span>';
     }
+    section.addEventListener("click", (event) => {
+      if (event.target instanceof Element && event.target.closest(".list-preview-item")) return;
+      showListsPage(list.id);
+    });
+    section.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      showListsPage(list.id);
+    });
     grid.appendChild(section);
   }
   icons();
@@ -562,15 +736,174 @@ async function createDashboardList(event) {
   const name = input.value.trim();
   if (!name) return;
   try {
-    await api("/api/lists", {
-      method: "POST",
-      body: JSON.stringify({ name, kind: "custom" }),
-    });
+    await createList(name, "custom");
     input.value = "";
     await loadDashboard();
+    await loadNotifications({ silent: true });
   } catch (error) {
     el("status-line").textContent = error.message;
   }
+}
+
+async function createList(name, kind = "custom") {
+  const list = await api("/api/lists", {
+    method: "POST",
+    body: JSON.stringify({ name, kind }),
+  });
+  showToast("List created", `${list.name} · ${listKindLabel(list.kind)}`);
+  await loadSidebarCounts();
+  return list;
+}
+
+async function createListFromListsPage(event) {
+  event.preventDefault();
+  const nameInput = el("lists-page-name");
+  const kindInput = el("lists-page-kind");
+  const name = nameInput.value.trim();
+  if (!name) return;
+  try {
+    const list = await createList(name, kindInput.value);
+    nameInput.value = "";
+    state.activeListId = list.id;
+    await loadListsPage();
+    await loadNotifications({ silent: true });
+  } catch (error) {
+    showToast("List creation failed", error.message, 8000);
+  }
+}
+
+async function showListsPage(listId = null) {
+  const listsNav = document.querySelector('.nav[data-view="lists"]');
+  if (listsNav) activateNav(listsNav);
+  state.view = "lists";
+  state.kind = "all";
+  state.filters = {};
+  state.query = "";
+  state.activeListId = listId;
+  el("search").value = "";
+  el("view-title").textContent = "Lists";
+  await loadCurrentView();
+}
+
+async function loadListsPage() {
+  return withLoading("Loading lists", async () => {
+    await loadLists();
+    if (!state.activeListId && state.lists.length) state.activeListId = state.lists[0].id;
+    const selectedDetail = state.activeListId ? await loadPlaylistDetail(state.activeListId) : null;
+    renderListsPage(selectedDetail);
+  });
+}
+
+function renderListsPage(selectedDetail = null) {
+  const grid = el("lists-page-grid");
+  grid.innerHTML = "";
+  el("lists-page-empty").classList.toggle("hidden", state.lists.length > 0);
+  if (!state.activeListId && state.lists.length) state.activeListId = state.lists[0].id;
+  for (const list of state.lists) {
+    grid.appendChild(listPageCard(list));
+  }
+  const selected = selectedDetail || state.lists.find((list) => Number(list.id) === Number(state.activeListId));
+  renderListPageDetail(selected || null);
+  icons();
+}
+
+function listPageCard(list) {
+  const card = document.createElement("article");
+  card.className = `list-summary list-page-card ${Number(list.id) === Number(state.activeListId) ? "active" : ""}`;
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.innerHTML = `
+    <div class="list-summary-heading">
+      <div>
+        <h4>${escapeHtml(list.name)}</h4>
+        <small>${escapeHtml(listKindLabel(list.kind))} · ${escapeHtml(pluralize(list.item_count || 0, "item"))}</small>
+      </div>
+      <i data-lucide="${listIcon(list)}"></i>
+    </div>
+    <div class="list-preview"></div>
+  `;
+  const preview = card.querySelector(".list-preview");
+  for (const item of (list.items || []).slice(0, 4)) {
+    preview.appendChild(listPreviewItem(item));
+  }
+  if (!(list.items || []).length) preview.innerHTML = '<span class="muted">No items yet</span>';
+  const select = () => {
+    state.activeListId = list.id;
+    loadListsPage().catch((error) => {
+      showToast("List failed to load", error.message, 8000);
+    });
+  };
+  card.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest(".list-preview-item")) return;
+    select();
+  });
+  card.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    select();
+  });
+  return card;
+}
+
+function renderListPageDetail(list) {
+  const detail = el("lists-page-detail");
+  detail.classList.toggle("hidden", !list);
+  detail.innerHTML = "";
+  if (!list) return;
+  detail.innerHTML = `
+    <div class="collection-detail-hero">
+      <div class="collection-art"><i data-lucide="${listIcon(list)}"></i></div>
+      <div class="collection-copy">
+        <span>${escapeHtml(listKindLabel(list.kind))}</span>
+        <h3>${escapeHtml(list.name)}</h3>
+        <p>${escapeHtml(pluralize(list.item_count || 0, "item"))}</p>
+      </div>
+    </div>
+    <div class="member-list list-member-list"></div>
+  `;
+  const memberList = detail.querySelector(".member-list");
+  if (!(list.items || []).length) {
+    memberList.innerHTML = '<div class="muted-row">No items in this list yet.</div>';
+    return;
+  }
+  for (const item of list.items || []) {
+    memberList.appendChild(listDetailRow(list, item));
+  }
+}
+
+function listDetailRow(list, item) {
+  const row = document.createElement("div");
+  row.className = "member-row list-detail-row";
+  const isSeries = item.item_type === "series";
+  const series = item.series || {};
+  const media = item.media || {};
+  const title = isSeries ? series.show_title || "Series" : displayTitle(media);
+  const subtitle = isSeries ? seriesMetaLine(series) : metaLine(media);
+  row.innerHTML = `
+    <span class="list-preview-art">${isSeries ? '<i data-lucide="tv"></i>' : media.id ? `<img src="/api/media/${media.id}/art" alt="" loading="lazy" onerror="this.remove();" />` : '<i data-lucide="file-video"></i>'}</span>
+    <span class="member-copy">
+      <strong>${escapeHtml(title)}</strong>
+      <small>${escapeHtml(subtitle)}</small>
+    </span>
+    <span class="member-actions">
+      <button type="button" class="icon-button" data-action="open" title="Open" aria-label="Open ${escapeHtml(title)}"><i data-lucide="external-link"></i></button>
+      <button type="button" class="icon-button danger-button" data-action="remove" title="Remove from list" aria-label="Remove ${escapeHtml(title)} from ${escapeHtml(list.name)}"><i data-lucide="list-x"></i></button>
+    </span>
+  `;
+  row.querySelector('[data-action="open"]').addEventListener("click", () => {
+    if (isSeries) showSeriesDetail(series.show_title);
+    else if (media.id) openMediaItem(media);
+  });
+  row.querySelector('[data-action="remove"]').addEventListener("click", () => removeListItem(list.id, item.id));
+  return row;
+}
+
+async function removeListItem(listId, itemId) {
+  await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
+  showToast("Removed from list");
+  await refreshListsAfterMutation();
+  await loadSidebarCounts();
+  await loadNotifications({ silent: true });
 }
 
 async function loadLists() {
@@ -585,13 +918,22 @@ function listIcon(list) {
   return "list";
 }
 
+function listKindLabel(kind) {
+  return {
+    watching: "Watching list",
+    listening: "Listening list",
+    custom: "Custom list",
+  }[kind] || "List";
+}
+
 async function openListDialog(payload) {
   state.pendingListItem = payload;
-  el("list-dialog-title").textContent = "Add to list";
+  el("list-dialog-title").textContent = "Manage lists";
   el("list-dialog-subtitle").textContent = `${payload.title}${payload.subtitle ? ` · ${payload.subtitle}` : ""}`;
   el("list-dialog-status").textContent = "";
   el("list-name").value = "";
-  await loadLists();
+  el("list-kind").value = suggestedListKind(payload);
+  await Promise.all([loadLists(), loadListMemberships(payload)]);
   renderListOptions();
   const dialog = el("list-dialog");
   if (!dialog.open) {
@@ -604,29 +946,64 @@ async function openListDialog(payload) {
   icons();
 }
 
+async function loadListMemberships(payload) {
+  const params = new URLSearchParams({ item_type: payload.item_type });
+  if (payload.item_type === "series") params.set("show_title", payload.show_title);
+  else params.set("media_id", String(payload.media_id));
+  const data = await api(`/api/lists/memberships?${params}`);
+  state.listMemberships = new Map((data.items || []).map((item) => [Number(item.list_id), item]));
+  return state.listMemberships;
+}
+
 function renderListOptions() {
   const container = el("list-options");
   container.innerHTML = "";
   if (!state.lists.length) {
-    container.innerHTML = '<div class="muted-row">No lists yet.</div>';
+    container.innerHTML = '<div class="muted-row">No lists yet. Create one below.</div>';
     return;
   }
-  for (const list of state.lists) {
+  const payload = state.pendingListItem;
+  const sortedLists = [...state.lists].sort((a, b) => {
+    const aCurrent = state.listMemberships.has(Number(a.id)) ? 0 : 1;
+    const bCurrent = state.listMemberships.has(Number(b.id)) ? 0 : 1;
+    const aRecommended = isRecommendedList(a, payload) ? 0 : 1;
+    const bRecommended = isRecommendedList(b, payload) ? 0 : 1;
+    return aCurrent - bCurrent || aRecommended - bRecommended || a.name.localeCompare(b.name);
+  });
+  for (const list of sortedLists) {
+    const membership = state.listMemberships.get(Number(list.id));
+    const current = Boolean(membership);
+    const recommended = isRecommendedList(list, payload);
     const button = document.createElement("button");
     button.type = "button";
     button.className = "list-option";
-    if (isRecommendedList(list, state.pendingListItem)) button.classList.add("recommended");
+    if (recommended) button.classList.add("recommended");
+    if (current) button.classList.add("current");
     button.innerHTML = `
       <i data-lucide="${listIcon(list)}"></i>
       <span>
         <strong>${escapeHtml(list.name)}</strong>
-        <small>${list.item_count || 0} ${Number(list.item_count) === 1 ? "item" : "items"}${isRecommendedList(list, state.pendingListItem) ? " · recommended" : ""}</small>
+        <small>${escapeHtml(listOptionMeta(list, current, recommended))}</small>
+      </span>
+      <span class="list-option-action">
+        <i data-lucide="${current ? "list-x" : "list-plus"}"></i>
+        <small>${current ? "Remove" : "Add"}</small>
       </span>
     `;
-    button.addEventListener("click", () => addPendingItemToList(list.id, button));
+    button.addEventListener("click", () => {
+      if (current) removePendingItemFromList(list.id, membership.item_id, button);
+      else addPendingItemToList(list.id, button);
+    });
     container.appendChild(button);
   }
   icons();
+}
+
+function listOptionMeta(list, current, recommended) {
+  const parts = [listKindLabel(list.kind), pluralize(list.item_count || 0, "item")];
+  if (current) parts.push("already added");
+  if (recommended) parts.push("recommended");
+  return parts.join(" · ");
 }
 
 function isRecommendedList(list, payload) {
@@ -634,6 +1011,10 @@ function isRecommendedList(list, payload) {
   if (payload.kind === "music") return list.kind === "listening";
   if (["movie", "tv", "video", "series"].includes(payload.kind)) return list.kind === "watching";
   return false;
+}
+
+function suggestedListKind(payload) {
+  return payload?.kind === "music" ? "listening" : ["movie", "tv", "video", "series"].includes(payload?.kind) ? "watching" : "custom";
 }
 
 async function addPendingItemToList(listId, button = null) {
@@ -650,11 +1031,40 @@ async function addPendingItemToList(listId, button = null) {
       body: JSON.stringify(body),
     });
     el("list-dialog-status").textContent = "Added";
+    showToast("Added to list");
     await refreshListsAfterMutation();
-    el("list-dialog").close();
+    await loadListMemberships(payload);
+    renderListOptions();
+    await loadSidebarCounts();
+    await loadNotifications({ silent: true });
   } catch (error) {
     if (button) button.disabled = false;
     el("list-dialog-status").textContent = error.message;
+    return;
+  } finally {
+    if (button) button.disabled = false;
+  }
+  icons();
+}
+
+async function removePendingItemFromList(listId, itemId, button = null) {
+  const payload = state.pendingListItem;
+  if (!payload || !itemId) return;
+  if (button) button.disabled = true;
+  el("list-dialog-status").textContent = "Removing...";
+  try {
+    await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
+    el("list-dialog-status").textContent = "Removed";
+    showToast("Removed from list");
+    await refreshListsAfterMutation();
+    await loadListMemberships(payload);
+    renderListOptions();
+    await loadSidebarCounts();
+    await loadNotifications({ silent: true });
+  } catch (error) {
+    el("list-dialog-status").textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
   }
   icons();
 }
@@ -666,14 +1076,12 @@ async function createListFromDialog(event) {
   if (!name) return;
   el("list-dialog-status").textContent = "Creating...";
   try {
-    const list = await api("/api/lists", {
-      method: "POST",
-      body: JSON.stringify({ name, kind: state.pendingListItem?.kind === "music" ? "listening" : "custom" }),
-    });
+    const list = await createList(name, el("list-kind").value);
     input.value = "";
     await loadLists();
     renderListOptions();
     await addPendingItemToList(list.id);
+    await loadNotifications({ silent: true });
   } catch (error) {
     el("list-dialog-status").textContent = error.message;
   }
@@ -749,6 +1157,8 @@ async function sendRecommendation(userId, button) {
       body: JSON.stringify(body),
     });
     el("recommend-dialog-status").textContent = "Sent";
+    showToast("Recommendation sent");
+    await loadNotifications({ silent: true });
     if (state.view === "people") await loadPeople();
     el("recommend-dialog").close();
   } catch (error) {
@@ -761,6 +1171,11 @@ async function sendRecommendation(userId, button) {
 async function refreshListsAfterMutation() {
   if (state.view === "dashboard") {
     await loadDashboard();
+  } else if (state.view === "lists") {
+    await loadListsPage();
+  } else if (state.view === "library" && state.kind === "music") {
+    await loadLists();
+    renderMusicPlaylists(state.lists.filter((list) => list.kind === "listening"));
   } else {
     await loadLists();
   }
@@ -837,6 +1252,8 @@ async function requestFriend(userId, button) {
   if (button) button.disabled = true;
   try {
     await api(`/api/users/${userId}/friend-request`, { method: "POST" });
+    showToast("Friend request sent");
+    await loadNotifications({ silent: true });
     await loadPeople();
   } catch (error) {
     el("status-line").textContent = error.message;
@@ -849,6 +1266,8 @@ async function updateFriendship(friendshipId, action, button = null) {
   if (button) button.disabled = true;
   try {
     await api(`/api/friends/${friendshipId}/${action}`, { method: "POST" });
+    showToast(action === "accept" ? "Friend request accepted" : "Friend request declined");
+    await loadNotifications({ silent: true });
     await loadPeople();
   } catch (error) {
     el("status-line").textContent = error.message;
@@ -1163,11 +1582,9 @@ async function createMusicPlaylist(event) {
   const name = input.value.trim();
   if (!name) return;
   try {
-    await api("/api/lists", {
-      method: "POST",
-      body: JSON.stringify({ name, kind: "listening" }),
-    });
+    await createList(name, "listening");
     input.value = "";
+    await loadNotifications({ silent: true });
     await loadMusicAlbums();
   } catch (error) {
     el("status-line").textContent = error.message;
@@ -1210,6 +1627,11 @@ function openMediaItem(item) {
     return;
   }
   openPlayer(item.id);
+}
+
+async function openMediaById(id) {
+  const item = await api(`/api/media/${id}`);
+  openMediaItem(item);
 }
 
 async function openMediaDetail(id) {
@@ -1621,36 +2043,56 @@ function renderCatalog(catalog) {
   const summary = el("catalog-summary");
   const kinds = new Map(catalog.kinds.map((item) => [item.name, item.count]));
   summary.innerHTML = `
-    <div class="metric"><strong>${catalog.total}</strong><span>Total</span></div>
-    <div class="metric"><strong>${kinds.get("movie") || 0}</strong><span>Movies</span></div>
-    <div class="metric"><strong>${kinds.get("tv") || 0}</strong><span>Episodes</span></div>
-    <div class="metric"><strong>${kinds.get("music") || 0}</strong><span>Tracks</span></div>
+    ${catalogMetric("box", catalog.total, "Total items")}
+    ${catalogMetric("film", kinds.get("movie") || 0, "Movies")}
+    ${catalogMetric("tv", kinds.get("tv") || 0, "Episodes")}
+    ${catalogMetric("music", kinds.get("music") || 0, "Tracks")}
   `;
   const sections = el("catalog-sections");
   sections.innerHTML = "";
   [
-    ["Genres", "genre", catalog.genres],
-    ["Tags", "tag", catalog.tags],
-    ["Collections", "collection", catalog.collections],
-    ["Series", "show", catalog.shows],
-    ["Years", "year", catalog.years],
-    ["Libraries", "library", catalog.libraries],
-    ["Artists", "artist", catalog.artists],
-    ["Albums", "album", catalog.albums],
-  ].forEach(([title, field, items]) => sections.appendChild(catalogSection(title, field, items)));
+    ["Genres", "Drama, action, comedy, and other movie tags.", "shapes", "genre", catalog.genres],
+    ["Tags", "Your custom and imported tags.", "tag", "tag", catalog.tags],
+    ["Collections", "Grouped movies and library collections.", "layers-3", "collection", catalog.collections],
+    ["Series", "Shows detected from TV folders.", "tv", "show", catalog.shows],
+    ["Years", "Release years across the whole library.", "calendar", "year", catalog.years],
+    ["Libraries", "Physical or mounted library roots.", "folder", "library", catalog.libraries],
+    ["Artists", "Music artists found in audio metadata.", "mic-2", "artist", catalog.artists],
+    ["Albums", "Albums grouped from tracks.", "disc-3", "album", catalog.albums],
+  ].forEach(([title, description, icon, field, items]) => sections.appendChild(catalogSection(title, description, icon, field, items)));
   icons();
 }
 
-function catalogSection(title, field, items) {
+function catalogMetric(icon, count, label) {
+  return `
+    <div class="metric catalog-metric">
+      <span class="metric-icon"><i data-lucide="${icon}"></i></span>
+      <span>
+        <strong>${escapeHtml(formatNumber(count))}</strong>
+        <small>${escapeHtml(label)}</small>
+      </span>
+    </div>
+  `;
+}
+
+function catalogSection(title, description, icon, field, items) {
   const section = document.createElement("section");
   section.className = "catalog-section";
-  section.innerHTML = `<h3>${escapeHtml(title)}</h3>`;
+  section.innerHTML = `
+    <div class="catalog-section-heading">
+      <span><i data-lucide="${icon}"></i></span>
+      <div>
+        <h3>${escapeHtml(title)}</h3>
+        <p>${escapeHtml(description)}</p>
+      </div>
+    </div>
+  `;
   const chips = document.createElement("div");
   chips.className = "catalog-chips";
   for (const item of items.slice(0, 48)) {
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.innerHTML = `<span>${escapeHtml(item.name)}</span><small>${item.count}</small>`;
+    chip.innerHTML = `<span>${escapeHtml(item.name)}</span><small>${escapeHtml(formatCompactCount(item.count))}</small>`;
     chip.addEventListener("click", () => applyCatalogFilter(field, item.name));
     chips.appendChild(chip);
   }
@@ -2519,14 +2961,14 @@ async function searchSubtitles(event) {
 }
 
 async function runLibraryJob(path, label) {
-  const loadingLabel = path.includes("plex-import") ? "Importing from Plex" : "Scanning libraries";
-  return withLoading(loadingLabel, async () => {
+  return withLoading("Scanning libraries", async () => {
     el("status-line").textContent = "Working...";
     try {
       const result = await api(path, { method: "POST" });
       const summary = libraryJobSummary(result);
       el("status-line").textContent = `${label}: ${summary}`;
       showToast(label, summary);
+      await Promise.all([loadSidebarCounts(), loadNotifications({ silent: true })]);
       await loadCurrentView();
     } catch (error) {
       el("status-line").textContent = error.message;
@@ -2561,6 +3003,8 @@ async function createDownload(event) {
     });
     el("download-url").value = "";
     el("download-filename").value = "";
+    showToast("Import queued");
+    await Promise.all([loadSidebarCounts(), loadNotifications({ silent: true })]);
     await loadDownloads();
   });
 }
@@ -2644,6 +3088,18 @@ function labelForFilter(key) {
 function pluralize(count, singular, plural = `${singular}s`) {
   const value = Number(count || 0);
   return `${value} ${value === 1 ? singular : plural}`;
+}
+
+function formatNumber(value) {
+  return new Intl.NumberFormat().format(Number(value || 0));
+}
+
+function formatCompactCount(value) {
+  const count = Number(value || 0);
+  return new Intl.NumberFormat(undefined, {
+    notation: count >= 1000 ? "compact" : "standard",
+    maximumFractionDigits: count >= 1000 ? 1 : 0,
+  }).format(count);
 }
 
 function formatSubtitleDownloads(value) {

@@ -569,3 +569,4 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "user_list_items" in tables
     assert "user_friendships" in tables
     assert "user_recommendations" in tables
+    assert "user_notifications" in tables

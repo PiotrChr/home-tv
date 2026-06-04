@@ -63,6 +63,9 @@ def test_friendship_recommendations_and_activity() -> None:
         request = alice.post(f"/api/users/{bob_user['id']}/friend-request")
         assert request.status_code == 200
         assert request.json()["friendship"]["status"] == "pending"
+        bob_notifications = bob.get("/api/notifications").json()
+        assert bob_notifications["unread_count"] == 1
+        assert bob_notifications["items"][0]["event_type"] == "friend_request"
 
         bob_users = bob.get("/api/users").json()["items"]
         alice_directory = next(item for item in bob_users if item["id"] == alice_user["id"])
@@ -71,6 +74,8 @@ def test_friendship_recommendations_and_activity() -> None:
         accepted = bob.post(f"/api/friends/{alice_directory['friendship_id']}/accept")
         assert accepted.status_code == 200
         assert accepted.json()["friendship"]["status"] == "accepted"
+        alice_notifications = alice.get("/api/notifications").json()
+        assert alice_notifications["items"][0]["event_type"] == "friend_request_accepted"
 
         recommendation = alice.post(
             f"/api/users/{bob_user['id']}/recommendations",
@@ -83,6 +88,12 @@ def test_friendship_recommendations_and_activity() -> None:
         assert incoming[0]["from_user"]["username"] == "alice"
         assert incoming[0]["media"]["id"] == movie_id
         assert incoming[0]["message"] == "Watch this"
+        bob_notifications = bob.get("/api/notifications").json()
+        assert bob_notifications["items"][0]["event_type"] == "recommendation"
+        assert bob_notifications["items"][0]["metadata"]["media_id"] == movie_id
+        mark_read = bob.put("/api/notifications/read")
+        assert mark_read.status_code == 200
+        assert mark_read.json()["unread_count"] == 0
 
         activity = alice.get("/api/friends/activity").json()["items"]
         assert activity == []

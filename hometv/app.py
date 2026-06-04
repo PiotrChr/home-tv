@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import mimetypes
 import sqlite3
 from collections import Counter, defaultdict
@@ -103,6 +104,10 @@ class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
 
 
+class NotificationStatusRequest(BaseModel):
+    read: bool = True
+
+
 def db() -> sqlite3.Connection:
     conn = connect(settings.db_path)
     try:
@@ -201,6 +206,62 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def serialize_notification(row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    metadata = data.get("metadata")
+    try:
+        data["metadata"] = json.loads(metadata) if metadata else {}
+    except (TypeError, json.JSONDecodeError):
+        data["metadata"] = {}
+    data["read"] = bool(data.get("read_at"))
+    return data
+
+
+def create_notification(
+    conn: sqlite3.Connection,
+    user_id: int,
+    event_type: str,
+    title: str,
+    body: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> sqlite3.Row:
+    now = utcnow()
+    cur = conn.execute(
+        """
+        INSERT INTO user_notifications (user_id, event_type, title, body, metadata, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, event_type, title, body, json.dumps(metadata or {}, separators=(",", ":")), now),
+    )
+    row = conn.execute("SELECT * FROM user_notifications WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return row
+
+
+def notification_unread_count(conn: sqlite3.Connection, user_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_notifications WHERE user_id = ? AND read_at IS NULL",
+        (user_id,),
+    ).fetchone()
+    return int(row["count"] if row else 0)
+
+
+def summarize_library_job(result: dict[str, Any]) -> str:
+    parts = [f"{int(result.get('media') or result.get('imported') or 0)} media"]
+    if result.get("subtitles"):
+        parts.append(f"{int(result['subtitles'])} subtitles")
+    if result.get("episode_titles"):
+        parts.append(f"{int(result['episode_titles'])} episode titles")
+    if result.get("artwork"):
+        parts.append(f"{int(result['artwork'])} art items")
+    if result.get("repairs"):
+        parts.append(f"{int(result['repairs'])} catalog fixes")
+    if result.get("pruned"):
+        parts.append(f"{int(result['pruned'])} ignored files pruned")
+    if result.get("duplicates"):
+        parts.append(f"{int(result['duplicates'])} duplicates hidden")
+    return ", ".join(parts)
+
+
 def user_list_rows(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
     ensure_default_user_lists(conn, user_id)
     return conn.execute(
@@ -290,6 +351,42 @@ def list_items(conn: sqlite3.Connection, list_id: int, limit: int | None = None)
         params.append(limit)
     rows = conn.execute(sql, params).fetchall()
     return [serialize_list_item(conn, row) for row in rows]
+
+
+def list_membership_rows(
+    conn: sqlite3.Connection,
+    user_id: int,
+    item_type: str,
+    media_id: int | None = None,
+    show_title: str | None = None,
+) -> list[sqlite3.Row]:
+    cleaned_type = item_type.strip().lower()
+    if cleaned_type == "media":
+        if media_id is None:
+            raise HTTPException(status_code=400, detail="media_id is required")
+        condition = "i.item_type = 'media' AND i.media_id = ?"
+        params: tuple[Any, ...] = (user_id, media_id)
+    elif cleaned_type == "series":
+        cleaned_show = clean_list_name(show_title or "")
+        condition = "i.item_type = 'series' AND i.show_title = ?"
+        params = (user_id, cleaned_show)
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported list item type")
+    return conn.execute(
+        f"""
+        SELECT i.id AS item_id,
+               l.id AS list_id,
+               l.name AS list_name,
+               l.kind AS list_kind,
+               i.created_at AS item_added_at
+          FROM user_list_items i
+          JOIN user_lists l ON l.id = i.list_id
+         WHERE l.user_id = ?
+           AND {condition}
+         ORDER BY l.kind, lower(l.name)
+        """,
+        params,
+    ).fetchall()
 
 
 def serialize_user_list(
@@ -679,6 +776,59 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     return serialize_user_settings(row)
 
 
+@app.get("/api/notifications")
+def list_notifications(user: User, conn: Db, limit: int = Query(60, ge=1, le=200)) -> dict[str, Any]:
+    user_id = int(user["id"])
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM user_notifications
+         WHERE user_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?
+        """,
+        (user_id, limit),
+    ).fetchall()
+    return {
+        "items": [serialize_notification(row) for row in rows],
+        "unread_count": notification_unread_count(conn, user_id),
+    }
+
+
+@app.put("/api/notifications/read")
+def mark_all_notifications_read(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    conn.execute(
+        "UPDATE user_notifications SET read_at = COALESCE(read_at, ?) WHERE user_id = ?",
+        (utcnow(), user_id),
+    )
+    conn.commit()
+    return {"status": "ok", "unread_count": notification_unread_count(conn, user_id)}
+
+
+@app.put("/api/notifications/{notification_id}/read")
+def update_notification_read(
+    notification_id: int,
+    payload: NotificationStatusRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    read_at = utcnow() if payload.read else None
+    cur = conn.execute(
+        "UPDATE user_notifications SET read_at = ? WHERE id = ? AND user_id = ?",
+        (read_at, notification_id, int(user["id"])),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    conn.commit()
+    row = conn.execute("SELECT * FROM user_notifications WHERE id = ?", (notification_id,)).fetchone()
+    return {
+        "status": "ok",
+        "notification": serialize_notification(row),
+        "unread_count": notification_unread_count(conn, int(user["id"])),
+    }
+
+
 @app.get("/api/users")
 def list_users(user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
@@ -727,6 +877,14 @@ def request_friend(target_user_id: int, user: User, conn: Db) -> dict[str, Any]:
                 "UPDATE user_friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
                 (now, row["id"]),
             )
+            create_notification(
+                conn,
+                int(row["requester_id"]),
+                "friend_request_accepted",
+                f"{user['username']} accepted your friend request",
+                None,
+                {"friendship_id": row["id"], "user_id": user_id},
+            )
         elif row["status"] == "declined":
             conn.execute(
                 """
@@ -748,6 +906,14 @@ def request_friend(target_user_id: int, user: User, conn: Db) -> dict[str, Any]:
         """,
         (low_id, high_id, user_id, target_user_id, now, now),
     )
+    create_notification(
+        conn,
+        target_user_id,
+        "friend_request",
+        f"{user['username']} sent you a friend request",
+        None,
+        {"friendship_id": cur.lastrowid, "user_id": user_id},
+    )
     conn.commit()
     created = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (cur.lastrowid,)).fetchone()
     return {"status": "ok", "friendship": serialize_friendship(conn, created, user_id)}
@@ -762,6 +928,14 @@ def accept_friend(friendship_id: int, user: User, conn: Db) -> dict[str, Any]:
     conn.execute(
         "UPDATE user_friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
         (utcnow(), friendship_id),
+    )
+    create_notification(
+        conn,
+        int(row["requester_id"]),
+        "friend_request_accepted",
+        f"{user['username']} accepted your friend request",
+        None,
+        {"friendship_id": friendship_id, "user_id": user_id},
     )
     conn.commit()
     updated = conn.execute("SELECT * FROM user_friendships WHERE id = ?", (friendship_id,)).fetchone()
@@ -831,6 +1005,24 @@ def create_recommendation(
         """,
         (user_id, target_user_id, item_type, media_id, show_title, recommendation_message(payload.message), now, now),
     )
+    if item_type == "series":
+        item_title = show_title or "Series"
+    else:
+        media_row = conn.execute("SELECT title FROM media WHERE id = ?", (media_id,)).fetchone()
+        item_title = media_row["title"] if media_row else "Media"
+    create_notification(
+        conn,
+        target_user_id,
+        "recommendation",
+        f"{user['username']} recommended {item_title}",
+        recommendation_message(payload.message),
+        {
+            "recommendation_id": cur.lastrowid,
+            "item_type": item_type,
+            "media_id": media_id,
+            "show_title": show_title,
+        },
+    )
     conn.commit()
     row = conn.execute("SELECT * FROM user_recommendations WHERE id = ?", (cur.lastrowid,)).fetchone()
     return {"status": "ok", "recommendation": serialize_recommendation(conn, row)}
@@ -895,9 +1087,54 @@ def status(user: User) -> dict[str, Any]:
     }
 
 
+@app.get("/api/sidebar")
+def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    kind_rows = conn.execute(
+        "SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+    ).fetchall()
+    series_count = conn.execute(
+        """
+        SELECT COUNT(DISTINCT show_title) AS count
+          FROM media
+         WHERE kind = 'tv'
+           AND show_title IS NOT NULL
+           AND show_title != ''
+           AND duplicate_of_id IS NULL
+        """
+    ).fetchone()["count"]
+    list_count = conn.execute("SELECT COUNT(*) AS count FROM user_lists WHERE user_id = ?", (user_id,)).fetchone()["count"]
+    people_count = conn.execute("SELECT COUNT(*) AS count FROM users WHERE id != ?", (user_id,)).fetchone()["count"]
+    import_count = conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"]
+    media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
+    catalog_total = sum(media_counts.values())
+    return {
+        "counts": {
+            "dashboard": catalog_total,
+            "movies": media_counts.get("movie", 0),
+            "series": int(series_count or 0),
+            "music": media_counts.get("music", 0),
+            "catalog": catalog_total,
+            "lists": int(list_count or 0),
+            "people": int(people_count or 0),
+            "downloads": int(import_count or 0),
+            "notifications": notification_unread_count(conn, user_id),
+        }
+    }
+
+
 @app.post("/api/libraries/scan")
 def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
     result = scanner.scan(conn)
+    create_notification(
+        conn,
+        int(user["id"]),
+        "library_scan",
+        "Scan complete",
+        summarize_library_job(result),
+        {"result": result},
+    )
+    conn.commit()
     return {"status": "ok", **result}
 
 
@@ -1095,6 +1332,18 @@ def get_lists(user: User, conn: Db) -> dict[str, Any]:
     return {"items": user_lists_with_items(conn, int(user["id"]))}
 
 
+@app.get("/api/lists/memberships")
+def get_list_memberships(
+    user: User,
+    conn: Db,
+    item_type: str = "media",
+    media_id: int | None = None,
+    show_title: str | None = None,
+) -> dict[str, Any]:
+    rows = list_membership_rows(conn, int(user["id"]), item_type, media_id=media_id, show_title=show_title)
+    return {"items": rows_to_dicts(rows)}
+
+
 @app.post("/api/lists")
 def create_list(payload: UserListRequest, user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
@@ -1113,6 +1362,15 @@ def create_list(payload: UserListRequest, user: User, conn: Db) -> dict[str, Any
         conn.commit()
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="List already exists") from None
+    create_notification(
+        conn,
+        user_id,
+        "list_created",
+        f"Created {name}",
+        f"{kind.title()} list",
+        {"list_id": cur.lastrowid, "list_kind": kind},
+    )
+    conn.commit()
     row = get_user_list(conn, user_id, int(cur.lastrowid))
     return serialize_user_list(conn, row, preview_limit=6)
 
@@ -1132,9 +1390,10 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
     if item_type == "media":
         if payload.media_id is None:
             raise HTTPException(status_code=400, detail="media_id is required")
-        if not conn.execute("SELECT id FROM media WHERE id = ?", (payload.media_id,)).fetchone():
+        media_row = conn.execute("SELECT title FROM media WHERE id = ?", (payload.media_id,)).fetchone()
+        if not media_row:
             raise HTTPException(status_code=404, detail="Media not found")
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO user_list_items (list_id, item_type, media_id, created_at)
             VALUES (?, 'media', ?, ?)
@@ -1143,6 +1402,7 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
         )
         params: tuple[Any, ...] = (list_id, payload.media_id)
         condition = "i.list_id = ? AND i.item_type = 'media' AND i.media_id = ?"
+        item_title = media_row["title"]
     elif item_type == "series":
         show_title = clean_list_name(payload.show_title or "")
         if not conn.execute(
@@ -1150,7 +1410,7 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
             (show_title,),
         ).fetchone():
             raise HTTPException(status_code=404, detail="Series not found")
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO user_list_items (list_id, item_type, show_title, created_at)
             VALUES (?, 'series', ?, ?)
@@ -1159,8 +1419,19 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
         )
         params = (list_id, show_title)
         condition = "i.list_id = ? AND i.item_type = 'series' AND i.show_title = ?"
+        item_title = show_title
     else:
         raise HTTPException(status_code=400, detail="Unsupported list item type")
+    list_row = get_user_list(conn, user_id, list_id)
+    if cur.rowcount:
+        create_notification(
+            conn,
+            user_id,
+            "list_item_added",
+            f"Added to {list_row['name']}",
+            item_title,
+            {"list_id": list_id, "item_type": item_type, "media_id": payload.media_id, "show_title": payload.show_title},
+        )
     conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (now, list_id))
     conn.commit()
     row = conn.execute(f"{LIST_ITEM_SELECT} WHERE {condition}", params).fetchone()
@@ -1176,10 +1447,23 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
 
 @app.delete("/api/lists/{list_id}/items/{item_id}")
 def remove_list_item(list_id: int, item_id: int, user: User, conn: Db) -> dict[str, str]:
-    get_user_list(conn, int(user["id"]), list_id)
+    list_row = get_user_list(conn, int(user["id"]), list_id)
+    item_row = conn.execute(f"{LIST_ITEM_SELECT} WHERE i.list_id = ? AND i.id = ?", (list_id, item_id)).fetchone()
+    if not item_row:
+        raise HTTPException(status_code=404, detail="List item not found")
+    item = serialize_list_item(conn, item_row)
+    item_title = item.get("series", {}).get("show_title") if item.get("item_type") == "series" else (item.get("media") or {}).get("title")
     cur = conn.execute("DELETE FROM user_list_items WHERE list_id = ? AND id = ?", (list_id, item_id))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="List item not found")
+    create_notification(
+        conn,
+        int(user["id"]),
+        "list_item_removed",
+        f"Removed from {list_row['name']}",
+        item_title,
+        {"list_id": list_id, "item_id": item_id},
+    )
     conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (utcnow(), list_id))
     conn.commit()
     return {"status": "ok"}
@@ -1701,6 +1985,15 @@ def post_download(
         download_id = create_download(conn, int(user["id"]), payload.url, payload.target, payload.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    create_notification(
+        conn,
+        int(user["id"]),
+        "download_queued",
+        "Import queued",
+        payload.filename or payload.url,
+        {"download_id": download_id, "target": payload.target},
+    )
+    conn.commit()
     background.add_task(run_download, settings.db_path, settings, download_id)
     return {"id": download_id, "status": "queued"}
 
