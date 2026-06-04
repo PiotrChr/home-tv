@@ -13,6 +13,9 @@ const state = {
   notifications: [],
   unreadNotifications: 0,
   notificationPoll: null,
+  searchResults: { local: [], remote: [] },
+  searchToken: 0,
+  searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
   currentPlayback: null,
@@ -160,6 +163,9 @@ function bindEvents() {
     if (!event.target.closest("#notification-panel") && !event.target.closest("#notification-bell")) {
       closeNotificationPanel();
     }
+    if (!event.target.closest(".global-search")) {
+      closeGlobalSearchPanel();
+    }
   });
   document.addEventListener("click", (event) => {
     if (event.target.closest("#sidebar-toggle")) toggleSidebar();
@@ -171,21 +177,28 @@ function bindEvents() {
       state.kind = button.dataset.kind || "all";
       state.filters = {};
       state.query = "";
-      el("search").value = "";
+      clearHeaderSearch();
       el("view-title").textContent = button.querySelector("span").textContent;
       await loadCurrentView();
     });
   });
-  el("search").addEventListener("input", debounce(async (event) => {
-    state.query = event.target.value;
-    if (state.view === "dashboard") {
-      state.view = "library";
-      state.kind = "all";
-      state.filters = {};
-      el("view-title").textContent = "Search";
+  const debouncedGlobalSearch = debounce(runGlobalSearch, 260);
+  el("search").addEventListener("input", (event) => {
+    const query = event.target.value.trim();
+    state.query = "";
+    if (query.length < 2) {
+      state.searchToken += 1;
+      state.searchResults = { local: [], remote: [] };
+      closeGlobalSearchPanel();
+      return;
     }
-    await loadCurrentView();
-  }, 200));
+    renderGlobalSearchLoading(query);
+    debouncedGlobalSearch(query);
+  });
+  el("search").addEventListener("focus", () => {
+    if (el("search").value.trim().length >= 2) renderGlobalSearchResults();
+  });
+  el("search").addEventListener("keydown", handleGlobalSearchKeydown);
   el("scan").addEventListener("click", () => runLibraryJob("/api/libraries/scan", "Scan complete"));
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
@@ -235,6 +248,8 @@ function bindEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") sendPlaybackBeacon("progress");
   });
+  document.addEventListener("fullscreenchange", updateFullscreenButton);
+  document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
 }
 
 function setAuthMode(mode) {
@@ -346,6 +361,172 @@ async function loadStatus() {
   const providers = status.subtitle_providers?.filter((provider) => provider.configured).map((provider) => provider.label) || [];
   const subtitleText = providers.length ? `Subtitles: ${providers.join(", ")}` : "Subtitles: no provider keys";
   el("status-line").textContent = `${existing.length ? existing.join(" / ") : "No mounted libraries found"} · ${subtitleText}`;
+}
+
+async function runGlobalSearch(query) {
+  const token = ++state.searchToken;
+  try {
+    const data = await api(`/api/search?${new URLSearchParams({ q: query, limit: "7" })}`);
+    if (token !== state.searchToken || el("search").value.trim() !== query) return;
+    state.searchResults = {
+      local: data.local || [],
+      remote: data.remote || [],
+    };
+    state.searchActiveIndex = -1;
+    renderGlobalSearchResults();
+  } catch (error) {
+    if (token !== state.searchToken) return;
+    renderGlobalSearchError(error.message);
+  }
+}
+
+function renderGlobalSearchLoading(query) {
+  const panel = el("global-search-panel");
+  panel.classList.remove("hidden");
+  el("search").setAttribute("aria-expanded", "true");
+  panel.innerHTML = `
+    <div class="search-state">
+      <i data-lucide="loader-circle"></i>
+      <span>Searching ${escapeHtml(query)}</span>
+    </div>
+  `;
+  icons();
+}
+
+function renderGlobalSearchError(message) {
+  const panel = el("global-search-panel");
+  panel.classList.remove("hidden");
+  el("search").setAttribute("aria-expanded", "true");
+  panel.innerHTML = `<div class="search-state error-state">${escapeHtml(message)}</div>`;
+}
+
+function renderGlobalSearchResults() {
+  const panel = el("global-search-panel");
+  const local = state.searchResults.local || [];
+  const remote = state.searchResults.remote || [];
+  if (!local.length && !remote.length) {
+    panel.classList.remove("hidden");
+    el("search").setAttribute("aria-expanded", "true");
+    panel.innerHTML = '<div class="search-state">No matches found.</div>';
+    return;
+  }
+  panel.classList.remove("hidden");
+  el("search").setAttribute("aria-expanded", "true");
+  const groups = [];
+  if (local.length) groups.push(searchGroupMarkup("In your library", local, 0));
+  if (remote.length) {
+    const offset = local.length;
+    groups.push(`<div class="search-divider"><span></span><small>Discover</small><span></span></div>`);
+    groups.push(searchGroupMarkup("Public results", remote, offset));
+  }
+  panel.innerHTML = groups.join("");
+  panel.querySelectorAll("[data-search-index]").forEach((button) => {
+    button.addEventListener("click", () => openGlobalSearchItem(Number(button.dataset.searchIndex)));
+  });
+  icons();
+}
+
+function searchGroupMarkup(label, items, offset) {
+  return `
+    <div class="search-group">
+      <p>${escapeHtml(label)}</p>
+      ${items.map((item, index) => searchResultMarkup(item, offset + index)).join("")}
+    </div>
+  `;
+}
+
+function searchResultMarkup(item, index) {
+  const active = index === state.searchActiveIndex ? " active" : "";
+  return `
+    <button type="button" class="search-result${active}" data-search-index="${index}">
+      <span class="search-result-art">${searchResultArt(item)}</span>
+      <span class="search-result-copy">
+        <strong>${escapeHtml(item.title || "Untitled")}</strong>
+        <small>${escapeHtml(item.subtitle || searchResultKindLabel(item))}</small>
+      </span>
+      <span class="search-result-source">${escapeHtml(item.scope === "remote" ? item.provider || "Public" : searchResultKindLabel(item))}</span>
+    </button>
+  `;
+}
+
+function searchResultArt(item) {
+  const fallback = searchResultIcon(item);
+  if (item.image_media_id) return posterImageMarkup(item.image_media_id, fallback);
+  if (item.image_url) return `<img src="${escapeHtml(item.image_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.querySelector('img')?.remove(); this.parentElement.insertAdjacentHTML('afterbegin', '<i data-lucide=&quot;${fallback}&quot;></i>'); window.lucide && window.lucide.createIcons();" />`;
+  return `<i data-lucide="${fallback}"></i>`;
+}
+
+function searchResultIcon(item) {
+  if (item.type === "series" || item.kind === "tv") return "tv";
+  if (item.type === "album" || item.kind === "music") return "disc-3";
+  return "film";
+}
+
+function searchResultKindLabel(item) {
+  if (item.type === "series") return "Series";
+  if (item.type === "album") return "Album";
+  if (item.kind === "music") return "Music";
+  if (item.kind === "tv") return "Episode";
+  return "Movie";
+}
+
+function globalSearchItems() {
+  return [...(state.searchResults.local || []), ...(state.searchResults.remote || [])];
+}
+
+function handleGlobalSearchKeydown(event) {
+  const items = globalSearchItems();
+  if (event.key === "Escape") {
+    closeGlobalSearchPanel();
+    el("search").blur();
+    return;
+  }
+  if (!items.length) return;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const direction = event.key === "ArrowDown" ? 1 : -1;
+    state.searchActiveIndex = (state.searchActiveIndex + direction + items.length) % items.length;
+    renderGlobalSearchResults();
+    return;
+  }
+  if (event.key === "Enter") {
+    event.preventDefault();
+    openGlobalSearchItem(state.searchActiveIndex >= 0 ? state.searchActiveIndex : 0);
+  }
+}
+
+function closeGlobalSearchPanel() {
+  const panel = el("global-search-panel");
+  if (panel) panel.classList.add("hidden");
+  if (el("search")) el("search").setAttribute("aria-expanded", "false");
+  state.searchActiveIndex = -1;
+}
+
+function clearHeaderSearch() {
+  const input = el("search");
+  if (input) input.value = "";
+  state.searchResults = { local: [], remote: [] };
+  state.searchToken += 1;
+  closeGlobalSearchPanel();
+}
+
+async function openGlobalSearchItem(index) {
+  const item = globalSearchItems()[index];
+  if (!item) return;
+  clearHeaderSearch();
+  if (item.scope === "remote") {
+    if (item.external_url) window.open(item.external_url, "_blank", "noopener");
+    return;
+  }
+  if (item.type === "series" && item.series?.show_title) {
+    await showSeriesDetail(item.series.show_title);
+    return;
+  }
+  if (item.type === "album" && item.album) {
+    await showAlbumDetail(item.album);
+    return;
+  }
+  if (item.media?.id) openMediaItem(item.media);
 }
 
 async function loadSidebarCounts() {
@@ -780,7 +961,7 @@ async function showListsPage(listId = null) {
   state.filters = {};
   state.query = "";
   state.activeListId = listId;
-  el("search").value = "";
+  clearHeaderSearch();
   el("view-title").textContent = "Lists";
   await loadCurrentView();
 }
@@ -1933,6 +2114,20 @@ async function openAlbum(album) {
   });
 }
 
+async function showAlbumDetail(album) {
+  if (!album?.album) return;
+  const musicNav = document.querySelector('.nav[data-kind="music"]');
+  if (musicNav) activateNav(musicNav);
+  state.view = "library";
+  state.kind = "music";
+  state.filters = {};
+  state.query = "";
+  clearHeaderSearch();
+  el("view-title").textContent = "Music";
+  await loadCurrentView();
+  await openAlbum(album);
+}
+
 async function loadPlaylistDetail(listId) {
   return api(`/api/lists/${listId}?limit=500`);
 }
@@ -2143,6 +2338,8 @@ async function applyCatalogFilter(field, value) {
   state.view = "library";
   state.kind = "all";
   state.filters = { [field]: value };
+  state.query = "";
+  clearHeaderSearch();
   el("view-title").textContent = "Filtered";
   await loadCurrentView();
 }
@@ -2153,6 +2350,8 @@ async function showNewMovies() {
   state.view = "library";
   state.kind = "movie";
   state.filters = { added_within_days: 7 };
+  state.query = "";
+  clearHeaderSearch();
   el("view-title").textContent = "New Movies";
   await loadCurrentView();
 }
@@ -2264,7 +2463,7 @@ async function showSeriesDetail(showTitle) {
   state.kind = "all";
   state.filters = {};
   state.query = "";
-  el("search").value = "";
+  clearHeaderSearch();
   el("view-title").textContent = "Series";
   await loadCurrentView();
   await openSeries(showTitle);
@@ -2736,6 +2935,7 @@ function updateCustomPlayerBar() {
   }
   volume.value = String(player.volume);
   play.innerHTML = `<i data-lucide="${player.paused ? "play" : "pause"}"></i>`;
+  updateFullscreenButton();
   updateMiniPlayer();
   icons();
 }
@@ -2778,14 +2978,41 @@ function setPlayerVolume(value) {
   updateCustomPlayerBar();
 }
 
-function togglePlayerFullscreen() {
+async function togglePlayerFullscreen() {
   if (state.selected?.kind === "music") return;
-  const target = el("player-dialog");
-  if (document.fullscreenElement) {
-    document.exitFullscreen?.();
-  } else {
-    target.requestFullscreen?.();
+  if (state.playerMinimized) restorePlayerFromMini();
+  const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement;
+  try {
+    if (fullscreenElement) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) await exit.call(document);
+      updateFullscreenButton();
+      return;
+    }
+    const target = document.querySelector("#player-dialog .player-main") || el("player-stage") || el("video-player");
+    const request = target?.requestFullscreen || target?.webkitRequestFullscreen;
+    if (request) {
+      await request.call(target);
+    } else if (el("video-player").webkitEnterFullscreen) {
+      el("video-player").webkitEnterFullscreen();
+    } else {
+      throw new Error("Fullscreen is not available in this browser.");
+    }
+  } catch (error) {
+    showToast("Fullscreen failed", error.message, 8000);
+  } finally {
+    updateFullscreenButton();
   }
+}
+
+function updateFullscreenButton() {
+  const button = el("bar-fullscreen");
+  if (!button) return;
+  const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  button.innerHTML = `<i data-lucide="${active ? "minimize" : "maximize"}"></i>`;
+  button.title = active ? "Exit fullscreen" : "Fullscreen";
+  button.setAttribute("aria-label", button.title);
+  icons();
 }
 
 function toggleSubtitleTools(visible) {

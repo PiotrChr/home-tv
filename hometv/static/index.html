@@ -86,10 +86,13 @@
             <p id="status-line"></p>
           </div>
           <div class="topbar-actions">
-            <label class="search">
-              <i data-lucide="search"></i>
-              <input id="search" placeholder="Search" />
-            </label>
+            <div class="global-search" role="search">
+              <label class="search">
+                <i data-lucide="search"></i>
+                <input id="search" placeholder="Search" autocomplete="off" aria-controls="global-search-panel" aria-expanded="false" />
+              </label>
+              <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
+            </div>
             <button id="scan" class="icon-button topbar-icon-action" type="button" title="Scan media folders" aria-label="Scan media folders">
               <i data-lucide="scan-line"></i>
             </button>

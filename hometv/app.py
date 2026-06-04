@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import sqlite3
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -39,6 +41,7 @@ from .transcode import HlsManager
 
 SESSION_COOKIE = "home_tv_session"
 STATIC_DIR = Path(__file__).parent / "static"
+ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 
 app = FastAPI(title="Home TV", version="0.1.0")
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
@@ -326,6 +329,310 @@ def series_summary(conn: sqlite3.Connection, show_title: str) -> dict[str, Any]:
         "first_year": None,
         "last_year": None,
         "art_media_id": None,
+    }
+
+
+def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
+    like = f"%{query}%"
+    media_rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE duplicate_of_id IS NULL
+           AND (
+             (
+               kind = 'tv'
+               AND (title LIKE ? OR episode_title LIKE ? OR genres LIKE ? OR tags LIKE ?)
+             )
+             OR (
+               kind != 'tv'
+               AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR genres LIKE ? OR tags LIKE ? OR collections LIKE ?)
+             )
+           )
+         ORDER BY CASE kind
+                    WHEN 'movie' THEN 0
+                    WHEN 'video' THEN 1
+                    WHEN 'tv' THEN 2
+                    WHEN 'music' THEN 3
+                    ELSE 4
+                  END,
+                  sort_title,
+                  title
+         LIMIT ?
+        """,
+        (like, like, like, like, like, like, like, like, like, like, limit),
+    ).fetchall()
+    media_results = [
+        {
+            "scope": "local",
+            "type": "media",
+            "kind": item.get("kind"),
+            "media": item,
+            "title": search_media_title(item),
+            "subtitle": search_media_subtitle(item),
+            "image_media_id": item.get("id"),
+        }
+        for item in media_rows_to_dicts(media_rows)
+    ]
+    series_results = local_series_search_results(conn, query, max(3, limit // 3))
+    album_results = local_album_search_results(conn, query, max(3, limit // 3))
+    return (media_results + series_results + album_results)[:limit]
+
+
+def search_media_title(item: dict[str, Any]) -> str:
+    if item.get("kind") == "tv" and item.get("show_title"):
+        season = item.get("season_number")
+        episode = item.get("episode_number")
+        code = f"S{int(season):02d}E{int(episode):02d}" if season is not None and episode is not None else ""
+        return " ".join(part for part in [code, item.get("episode_title") or item.get("title")] if part).strip()
+    return str(item.get("title") or "Untitled")
+
+
+def search_media_subtitle(item: dict[str, Any]) -> str:
+    parts: list[str] = []
+    kind = item.get("kind")
+    if kind == "tv":
+        if item.get("show_title"):
+            parts.append(str(item["show_title"]))
+        if item.get("year"):
+            parts.append(str(item["year"]))
+    elif kind == "music":
+        if item.get("artist"):
+            parts.append(str(item["artist"]))
+        if item.get("album"):
+            parts.append(str(item["album"]))
+        if item.get("year"):
+            parts.append(str(item["year"]))
+    else:
+        if item.get("year"):
+            parts.append(str(item["year"]))
+        for genre in (item.get("genres") or [])[:2]:
+            parts.append(str(genre))
+    if item.get("library"):
+        parts.append(str(item["library"]))
+    return " · ".join(parts)
+
+
+def local_series_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT show_title,
+               COUNT(*) AS episode_count,
+               COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+               MIN(year) AS first_year,
+               MAX(year) AS last_year,
+               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+          FROM media
+         WHERE kind = 'tv'
+           AND show_title IS NOT NULL
+           AND show_title != ''
+           AND show_title LIKE ?
+         GROUP BY show_title
+         ORDER BY show_title
+         LIMIT ?
+        """,
+        (f"%{query}%", limit),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for row in rows_to_dicts(rows):
+        parts = ["Series"]
+        if row.get("season_count"):
+            parts.append(f"{row['season_count']} seasons")
+        if row.get("episode_count"):
+            parts.append(f"{row['episode_count']} episodes")
+        year = row.get("first_year")
+        if year:
+            parts.append(str(year))
+        results.append(
+            {
+                "scope": "local",
+                "type": "series",
+                "kind": "series",
+                "series": row,
+                "title": row.get("show_title") or "Series",
+                "subtitle": " · ".join(parts),
+                "image_media_id": row.get("art_media_id"),
+            }
+        )
+    return results
+
+
+def local_album_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT artist,
+               album,
+               COALESCE(parent_title, '') AS folder_key,
+               COUNT(*) AS track_count,
+               MIN(year) AS year,
+               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+          FROM media
+         WHERE kind = 'music'
+           AND album IS NOT NULL
+           AND album != ''
+           AND (album LIKE ? OR artist LIKE ?)
+         GROUP BY artist, album, COALESCE(parent_title, '')
+         ORDER BY COALESCE(artist, ''), album
+         LIMIT ?
+        """,
+        (f"%{query}%", f"%{query}%", limit),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for row in rows_to_dicts(rows):
+        parts = ["Album"]
+        if row.get("artist"):
+            parts.append(str(row["artist"]))
+        if row.get("year"):
+            parts.append(str(row["year"]))
+        if row.get("track_count"):
+            parts.append(f"{row['track_count']} tracks")
+        results.append(
+            {
+                "scope": "local",
+                "type": "album",
+                "kind": "music",
+                "album": row,
+                "title": row.get("album") or "Album",
+                "subtitle": " · ".join(parts),
+                "image_media_id": row.get("art_media_id"),
+            }
+        )
+    return results
+
+
+async def remote_search_results(app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
+    if len(query) < 3:
+        return []
+    per_provider_limit = max(3, min(5, limit))
+    async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+        movie_task = (
+            search_omdb_movies(client, app_settings, query, per_provider_limit)
+            if app_settings.omdb_api_key
+            else search_itunes_movies(client, query, per_provider_limit)
+        )
+        tasks = [
+            movie_task,
+            search_tvmaze_series(client, app_settings, query, per_provider_limit),
+            search_itunes_music(client, query, per_provider_limit),
+        ]
+        responses = await asyncio.gather(*tasks, return_exceptions=True)
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for response in responses:
+        if isinstance(response, Exception):
+            continue
+        for item in response:
+            key = (str(item.get("type") or ""), str(item.get("title") or "").lower(), item.get("year"))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(item)
+            if len(results) >= limit:
+                return results
+    return results
+
+
+async def search_omdb_movies(client: httpx.AsyncClient, app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
+    response = await client.get(
+        str(app_settings.omdb_base_url),
+        params={"apikey": app_settings.omdb_api_key, "s": query, "type": "movie", "page": 1},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    items = payload.get("Search") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in items[:limit]:
+        title = str(item.get("Title") or "").strip()
+        if not title:
+            continue
+        year = str(item.get("Year") or "").strip() or None
+        imdb_id = str(item.get("imdbID") or "").strip()
+        poster = str(item.get("Poster") or "").strip()
+        results.append(
+            {
+                "scope": "remote",
+                "provider": "OMDb",
+                "type": "movie",
+                "kind": "movie",
+                "title": title,
+                "subtitle": " · ".join(part for part in ["Movie", year] if part),
+                "year": year,
+                "image_url": poster if poster and poster != "N/A" else None,
+                "external_url": f"https://www.imdb.com/title/{imdb_id}/" if imdb_id else None,
+            }
+        )
+    return results
+
+
+async def search_tvmaze_series(client: httpx.AsyncClient, app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
+    if not app_settings.tvmaze_enabled:
+        return []
+    response = await client.get(f"{str(app_settings.tvmaze_base_url).rstrip('/')}/search/shows", params={"q": query})
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in payload[:limit]:
+        show = item.get("show") if isinstance(item, dict) else None
+        if not isinstance(show, dict):
+            continue
+        title = str(show.get("name") or "").strip()
+        if not title:
+            continue
+        year = str(show.get("premiered") or "")[:4] or None
+        genres = show.get("genres") if isinstance(show.get("genres"), list) else []
+        image = show.get("image") if isinstance(show.get("image"), dict) else {}
+        summary_parts = ["Series", year, ", ".join(str(genre) for genre in genres[:2])]
+        results.append(
+            {
+                "scope": "remote",
+                "provider": "TVMaze",
+                "type": "series",
+                "kind": "series",
+                "title": title,
+                "subtitle": " · ".join(part for part in summary_parts if part),
+                "year": year,
+                "image_url": image.get("medium") or image.get("original"),
+                "external_url": show.get("url"),
+            }
+        )
+    return results
+
+
+async def search_itunes_movies(client: httpx.AsyncClient, query: str, limit: int) -> list[dict[str, Any]]:
+    response = await client.get(ITUNES_SEARCH_URL, params={"term": query, "media": "movie", "entity": "movie", "limit": limit})
+    response.raise_for_status()
+    payload = response.json()
+    return [itunes_result(item, "movie", "Movie", "trackName") for item in payload.get("results", []) if isinstance(item, dict)]
+
+
+async def search_itunes_music(client: httpx.AsyncClient, query: str, limit: int) -> list[dict[str, Any]]:
+    response = await client.get(ITUNES_SEARCH_URL, params={"term": query, "media": "music", "entity": "album", "limit": limit})
+    response.raise_for_status()
+    payload = response.json()
+    return [itunes_result(item, "music", "Album", "collectionName") for item in payload.get("results", []) if isinstance(item, dict)]
+
+
+def itunes_result(item: dict[str, Any], kind: str, label: str, title_key: str) -> dict[str, Any]:
+    title = str(item.get(title_key) or item.get("trackName") or item.get("collectionName") or "").strip()
+    artist = str(item.get("artistName") or "").strip()
+    year = str(item.get("releaseDate") or "")[:4] or None
+    genre = str(item.get("primaryGenreName") or "").strip()
+    art = str(item.get("artworkUrl100") or "").replace("100x100bb", "200x200bb")
+    subtitle = " · ".join(part for part in [label, artist if kind == "music" else year, genre] if part)
+    return {
+        "scope": "remote",
+        "provider": "iTunes",
+        "type": "album" if kind == "music" else "movie",
+        "kind": kind,
+        "title": title or "Untitled",
+        "subtitle": subtitle,
+        "year": year,
+        "image_url": art or None,
+        "external_url": item.get("trackViewUrl") or item.get("collectionViewUrl"),
     }
 
 
@@ -1147,6 +1454,21 @@ def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
 def plex_import(user: User, conn: Db) -> dict[str, Any]:
     result = import_plex(conn, settings)
     return {"status": "ok", **result}
+
+
+@app.get("/api/search")
+async def global_search(
+    user: User,
+    conn: Db,
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(8, ge=1, le=20),
+) -> dict[str, Any]:
+    query = " ".join(q.strip().split())
+    if len(query) < 2:
+        return {"query": query, "local": [], "remote": []}
+    local = local_search_results(conn, query, limit)
+    remote = await remote_search_results(settings, query, limit)
+    return {"query": query, "local": local, "remote": remote}
 
 
 @app.get("/api/media")
