@@ -21,11 +21,13 @@ from .media import (
     dedupe_media_items,
     encode_media_value,
     import_plex,
+    mark_duplicate_media,
     media_item_to_dict,
     media_rows_to_dicts,
     music_disc_number_from_path,
     music_track_order,
     probe_media,
+    repair_catalog_metadata,
     upsert_subtitle,
     utcnow,
 )
@@ -111,6 +113,10 @@ Db = Annotated[sqlite3.Connection, Depends(db)]
 @app.on_event("startup")
 def startup() -> None:
     init_db(settings)
+    with connect(settings.db_path) as conn:
+        repair_catalog_metadata(conn, settings)
+        mark_duplicate_media(conn)
+        conn.commit()
 
 
 def current_user(request: Request, conn: Db) -> dict[str, Any]:

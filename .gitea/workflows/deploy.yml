@@ -1,4 +1,4 @@
-name: Deploy
+name: build-and-deploy
 
 on:
   push:
@@ -6,100 +6,122 @@ on:
       - main
   workflow_dispatch:
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    env:
-      REGISTRY_HOST: ${{ vars.REGISTRY_HOST }}
-      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-      HOME_TV_IMAGE_REPOSITORY: ${{ vars.HOME_TV_IMAGE_REPOSITORY }}
-      HOME_TV_IMAGE_TAG: ${{ github.sha }}
-      HOME_TV_PLATFORM: ${{ vars.HOME_TV_PLATFORM }}
-      NOMAD_ADDR: ${{ vars.NOMAD_ADDR }}
-      NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
-      NOMAD_VERSION: ${{ vars.NOMAD_VERSION }}
-      HOME_TV_NOMAD_JOB_NAME: ${{ vars.HOME_TV_NOMAD_JOB_NAME }}
-      HOME_TV_NOMAD_DATACENTER: ${{ vars.HOME_TV_NOMAD_DATACENTER }}
-      HOME_TV_NOMAD_NODE_CLASS_REGEX: ${{ vars.HOME_TV_NOMAD_NODE_CLASS_REGEX }}
-      HOME_TV_PORT: ${{ vars.HOME_TV_PORT }}
-      HOME_TV_SECRET_KEY: ${{ secrets.HOME_TV_SECRET_KEY }}
-      HOME_TV_OPEN_REGISTRATION: ${{ vars.HOME_TV_OPEN_REGISTRATION }}
-      HOME_TV_PROBE_ON_SCAN: ${{ vars.HOME_TV_PROBE_ON_SCAN }}
-      HOME_TV_GENERATE_ART: ${{ vars.HOME_TV_GENERATE_ART }}
-      HOME_TV_ENABLE_DIRECT_DOWNLOADS: ${{ vars.HOME_TV_ENABLE_DIRECT_DOWNLOADS }}
-      HOME_TV_CPU: ${{ vars.HOME_TV_CPU }}
-      HOME_TV_MEMORY: ${{ vars.HOME_TV_MEMORY }}
-      HOME_TV_VOLUME_DATA: ${{ vars.HOME_TV_VOLUME_DATA }}
-      HOME_TV_VOLUME_MOVIES: ${{ vars.HOME_TV_VOLUME_MOVIES }}
-      HOME_TV_VOLUME_TV: ${{ vars.HOME_TV_VOLUME_TV }}
-      HOME_TV_VOLUME_MUSIC: ${{ vars.HOME_TV_VOLUME_MUSIC }}
-      HOME_TV_VOLUME_DOWNLOADS: ${{ vars.HOME_TV_VOLUME_DOWNLOADS }}
-      HOME_TV_VOLUME_SUBTITLES: ${{ vars.HOME_TV_VOLUME_SUBTITLES }}
-      HOME_TV_VOLUME_PLEX_CONFIG: ${{ vars.HOME_TV_VOLUME_PLEX_CONFIG }}
-      OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
-      OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
-      OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
-      SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
-      OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+env:
+  GITEA_SERVER_URL: http://192.168.1.119:3001
+  REGISTRY: 192.168.1.119:3001
+  IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+  REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME }}
+  NOMAD_ADDR: ${{ vars.NOMAD_ADDR }}
+  HOME_TV_NOMAD_JOB_NAME: ${{ vars.HOME_TV_NOMAD_JOB_NAME }}
+  HOME_TV_NOMAD_DATACENTER: ${{ vars.HOME_TV_NOMAD_DATACENTER }}
+  HOME_TV_NOMAD_NODE_CLASS_REGEX: ${{ vars.HOME_TV_NOMAD_NODE_CLASS_REGEX }}
+  HOME_TV_PORT: ${{ vars.HOME_TV_PORT }}
+  HOME_TV_OPEN_REGISTRATION: ${{ vars.HOME_TV_OPEN_REGISTRATION }}
+  HOME_TV_PROBE_ON_SCAN: ${{ vars.HOME_TV_PROBE_ON_SCAN }}
+  HOME_TV_GENERATE_ART: ${{ vars.HOME_TV_GENERATE_ART }}
+  HOME_TV_ENABLE_DIRECT_DOWNLOADS: ${{ vars.HOME_TV_ENABLE_DIRECT_DOWNLOADS }}
+  HOME_TV_CPU: ${{ vars.HOME_TV_CPU }}
+  HOME_TV_MEMORY: ${{ vars.HOME_TV_MEMORY }}
+  HOME_TV_VOLUME_DATA: ${{ vars.HOME_TV_VOLUME_DATA }}
+  HOME_TV_VOLUME_MOVIES: ${{ vars.HOME_TV_VOLUME_MOVIES }}
+  HOME_TV_VOLUME_TV: ${{ vars.HOME_TV_VOLUME_TV }}
+  HOME_TV_VOLUME_MUSIC: ${{ vars.HOME_TV_VOLUME_MUSIC }}
+  HOME_TV_VOLUME_DOWNLOADS: ${{ vars.HOME_TV_VOLUME_DOWNLOADS }}
+  HOME_TV_VOLUME_SUBTITLES: ${{ vars.HOME_TV_VOLUME_SUBTITLES }}
+  HOME_TV_VOLUME_PLEX_CONFIG: ${{ vars.HOME_TV_VOLUME_PLEX_CONFIG }}
 
+jobs:
+  build-and-deploy:
+    runs-on:
+      - self-hosted
+      - NAS
+    container:
+      image: git.home:3001/pchrusciel/deploy-toolkit:latest
+      options: --privileged --dns=192.168.1.119 --add-host=git.home:192.168.1.119
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install test tooling
+        shell: bash
         run: |
-          set -eu
-          SUDO=""
-          if command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
-          $SUDO apt-get update
-          $SUDO apt-get install -y python3 python3-venv python3-pip
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e ".[test]"
+          set -euo pipefail
+          ref="${GITHUB_REF:-}"
+          repo="${GITHUB_REPOSITORY:?}"
+          sha="${GITHUB_SHA:?}"
 
-      - name: Test
-        run: .venv/bin/python -m pytest -q
+          git init .
+          git remote add origin "${GITEA_SERVER_URL}/${repo}.git"
 
-      - name: Docker login
-        run: |
-          set -eu
-          if [ -n "${REGISTRY_USERNAME:-}" ] && [ -n "${REGISTRY_PASSWORD:-}" ]; then
-            printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USERNAME" --password-stdin
+          case "$ref" in
+            refs/heads/*)
+              branch="${ref#refs/heads/}"
+              git fetch --depth=1 origin "+${ref}:refs/remotes/origin/${branch}"
+              ;;
+            refs/tags/*)
+              git fetch --depth=1 origin "+${ref}:${ref}"
+              ;;
+            *)
+              git fetch --depth=1 origin "${sha}"
+              ;;
+          esac
+
+          if git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            git checkout --force "${sha}"
+          else
+            git checkout --force FETCH_HEAD
           fi
 
-      - name: Build and push image
+      - name: Test
+        shell: bash
         run: |
-          set -eu
-          : "${HOME_TV_IMAGE_REPOSITORY:?Set vars.HOME_TV_IMAGE_REPOSITORY.}"
-          : "${HOME_TV_PLATFORM:=linux/amd64}"
-          IMAGE="${HOME_TV_IMAGE_REPOSITORY}:${HOME_TV_IMAGE_TAG:-latest}"
-          LATEST="${HOME_TV_IMAGE_REPOSITORY}:latest"
-          docker buildx create --use --name home-tv-builder >/dev/null 2>&1 || docker buildx use home-tv-builder >/dev/null 2>&1 || true
-          docker buildx build --platform "$HOME_TV_PLATFORM" -t "$IMAGE" -t "$LATEST" --push .
-          echo "HOME_TV_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          set -euo pipefail
+          docker build --network host -f - . <<'DOCKERFILE'
+          FROM python:3.12-slim
+          WORKDIR /app
+          COPY pyproject.toml requirements.txt ./
+          COPY hometv ./hometv
+          COPY tests ./tests
+          RUN python -m pip install --upgrade pip \
+            && python -m pip install -e ".[test]" \
+            && python -m pytest -q
+          DOCKERFILE
 
-      - name: Install Nomad CLI
+      - name: Build and push
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN || secrets.REGISTRY_PASSWORD }}
         run: |
-          set -eu
-          SUDO=""
-          if command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
-          $SUDO apt-get update
-          $SUDO apt-get install -y ca-certificates curl gettext-base unzip
-          : "${NOMAD_VERSION:=1.10.5}"
-          case "$(uname -m)" in
-            x86_64|amd64) NOMAD_ARCH=amd64 ;;
-            aarch64|arm64) NOMAD_ARCH=arm64 ;;
-            *) echo "Unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
-          esac
-          curl -fsSLo /tmp/nomad.zip "https://releases.hashicorp.com/nomad/${NOMAD_VERSION}/nomad_${NOMAD_VERSION}_linux_${NOMAD_ARCH}.zip"
-          $SUDO unzip -o /tmp/nomad.zip -d /usr/local/bin
-          nomad version
+          set -euo pipefail
+          user="${REGISTRY_USERNAME:-pchrusciel}"
+          image_name="${IMAGE_NAME:-pchrusciel/home-tv}"
+          registry="${REGISTRY:-192.168.1.119:3001}"
+          image="${registry}/${image_name}:${GITHUB_SHA}"
+          latest="${registry}/${image_name}:latest"
 
-      - name: Render and deploy Nomad job
+          if [ -n "${REGISTRY_TOKEN:-}" ]; then
+            printf '%s' "$REGISTRY_TOKEN" | docker login "$registry" --username "$user" --password-stdin
+          fi
+          docker build --network host -t "$image" -t "$latest" .
+          docker push "$image"
+          docker push "$latest"
+
+      - name: Deploy to Nomad
+        shell: bash
+        env:
+          HOME_TV_SECRET_KEY: ${{ secrets.HOME_TV_SECRET_KEY }}
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
+          OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
+          SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
+          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
-          set -eu
-          : "${NOMAD_ADDR:?Set vars.NOMAD_ADDR.}"
-          : "${HOME_TV_IMAGE:?HOME_TV_IMAGE was not exported by the build step.}"
+          set -euo pipefail
+          : "${NOMAD_ADDR:=http://127.0.0.1:4646}"
+          : "${HOME_TV_NOMAD_NODE_CLASS_REGEX:=nas}"
+          : "${IMAGE_NAME:=pchrusciel/home-tv}"
+          : "${REGISTRY:=192.168.1.119:3001}"
+          export NOMAD_ADDR
+          export HOME_TV_NOMAD_NODE_CLASS_REGEX
+          export HOME_TV_IMAGE="${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}"
+
           scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl
           nomad job run /tmp/home-tv.nomad.hcl

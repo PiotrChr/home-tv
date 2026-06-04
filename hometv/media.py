@@ -32,6 +32,14 @@ COVER_FILENAMES = {
 }
 MEDIA_LIST_FIELDS = {"genres", "tags", "collections", "countries", "directors", "writers", "actors"}
 MEDIA_JSON_FIELDS = {"external_ratings"}
+TV_IDENTITY_FIELDS = {
+    "show_title",
+    "season_number",
+    "episode_number",
+    "episode_title",
+    "parent_title",
+    "grandparent_title",
+}
 MEDIA_REQUIRED_COLUMNS = ["title", "sort_title", "kind", "library", "container", "mime_type", "size_bytes"]
 MEDIA_OPTIONAL_COLUMNS = [
     "year",
@@ -484,11 +492,11 @@ def parse_episode_filename(raw: str) -> dict[str, Any] | None:
     name = re.sub(r"[._]+", " ", raw)
     name = re.sub(r"\s+", " ", name).strip()
     patterns = [
-        r"(?P<show>.+?)\s+S(?P<season>\d{1,2})E(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
-        r"(?P<show>.+?)\s+(?P<season>\d{1,2})x(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
+        r"^(?P<show>.+?)\s+S(?P<season>\d{1,2})E(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
+        r"^(?P<show>.+?)\s+(?P<season>\d{1,2})x(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
     ]
     for pattern in patterns:
-        match = re.search(pattern, name, flags=re.I)
+        match = re.match(pattern, name, flags=re.I)
         if not match:
             continue
         show_title = canonical_show_title(match.group("show"))
@@ -583,6 +591,85 @@ def media_part_number(path: str | None) -> int | None:
     stem = Path(path).stem
     match = re.search(r"(?:^|[\s._-])(?:cd|disc|disk|part|pt)\s*0*([1-9]\d?)(?:$|[\s._-])", stem, flags=re.I)
     return int(match.group(1)) if match else None
+
+
+def safe_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def path_is_relative_to(path: Path, root: Path | None) -> bool:
+    if root is None:
+        return False
+    try:
+        path.expanduser().resolve(strict=False).relative_to(root.expanduser().resolve(strict=False))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def library_name_is_movie_like(value: str | None) -> bool:
+    normalized = normalized_folder_key(value)
+    return any(token in normalized.split() for token in {"movie", "movies", "film", "films", "cinema"})
+
+
+def row_path_is_in_movie_root(path: Path, settings: Settings | None) -> bool:
+    return bool(settings and path_is_relative_to(path, settings.movies_dir))
+
+
+def year_like(value: int | None) -> bool:
+    return value is not None and 1900 <= value <= 2100
+
+
+def plex_episode_should_be_movie(row: sqlite3.Row, path: Path, settings: Settings) -> bool:
+    if parse_episode_filename(path.stem):
+        return False
+    in_movie_root = row_path_is_in_movie_root(path, settings)
+    movie_library = library_name_is_movie_like(row["library_name"])
+    season = safe_int(row["parent_index"])
+    episode = safe_int(row["item_index"])
+    metadata_year = safe_int(row["year"])
+    path_year = clean_title(path.stem)[1]
+    year_index = (
+        year_like(season)
+        and season == episode
+        and (metadata_year in {None, season} or path_year == season)
+    )
+    return (in_movie_root or movie_library) and (year_index or path_year is not None)
+
+
+def tv_item_should_be_movie(item: dict[str, Any], settings: Settings | None) -> bool:
+    if item.get("kind") != "tv":
+        return False
+    path = Path(str(item.get("path") or ""))
+    if parse_episode_filename(path.stem):
+        return False
+    in_movie_root = row_path_is_in_movie_root(path, settings)
+    movie_library = library_name_is_movie_like(item.get("library"))
+    season = safe_int(item.get("season_number"))
+    episode = safe_int(item.get("episode_number"))
+    item_year = safe_int(item.get("year"))
+    path_year = clean_title(path.stem)[1]
+    year_index = (
+        year_like(season)
+        and season == episode
+        and (item_year in {None, season} or path_year == season)
+    )
+    plex_sourced = item.get("source") == "plex" or item.get("metadata_source") == "plex"
+    return plex_sourced and (in_movie_root or movie_library) and (year_index or path_year is not None)
+
+
+def clear_tv_identity(item: dict[str, Any]) -> dict[str, Any]:
+    clear_fields = set(item.get("_clear_fields") or [])
+    clear_fields.update(TV_IDENTITY_FIELDS)
+    item["_clear_fields"] = sorted(clear_fields)
+    for field in TV_IDENTITY_FIELDS:
+        item[field] = None
+    return item
 
 
 def media_duplicate_key(item: dict[str, Any]) -> tuple[Any, ...]:
@@ -780,6 +867,7 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
     existing = conn.execute("SELECT id, added_at, source, metadata_source FROM media WHERE path = ?", (item["path"],)).fetchone()
     payload = sanitize_media_item(dict(item))
+    clear_fields = set(payload.get("_clear_fields") or [])
     payload.setdefault("summary", None)
     for column in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS:
         if column in payload:
@@ -798,7 +886,10 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
             assignments.append(f"{column} = ?")
             values.append(payload[column])
         for column in MEDIA_OPTIONAL_COLUMNS:
-            assignments.append(f"{column} = COALESCE(?, {column})")
+            if column in clear_fields:
+                assignments.append(f"{column} = ?")
+            else:
+                assignments.append(f"{column} = COALESCE(?, {column})")
             values.append(payload.get(column))
         assignments.append("source = CASE WHEN source = 'plex' AND ? = 'scan' THEN source ELSE ? END")
         values.extend([source, source])
@@ -824,18 +915,22 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     return int(cur.lastrowid)
 
 
-def repair_catalog_metadata(conn: sqlite3.Connection) -> int:
+def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None = None) -> int:
     rows = conn.execute("SELECT * FROM media WHERE kind IN ('music', 'tv')").fetchall()
     repaired = 0
     columns = [
         "title",
         "sort_title",
+        "kind",
+        "library",
         "year",
         "artist",
         "album",
         "parent_title",
         "grandparent_title",
         "show_title",
+        "season_number",
+        "episode_number",
         "episode_title",
     ]
     now = utcnow()
@@ -845,14 +940,29 @@ def repair_catalog_metadata(conn: sqlite3.Connection) -> int:
         if next_item.get("kind") == "music":
             next_item = sanitize_media_item(next_item)
         elif next_item.get("kind") == "tv":
-            show_title = canonical_show_title(next_item.get("show_title"))
-            if show_title:
-                next_item["show_title"] = show_title
-                title = next_item.get("episode_title") or next_item.get("title") or ""
-                season = next_item.get("season_number")
-                episode = next_item.get("episode_number")
-                if season is not None and episode is not None:
-                    next_item["sort_title"] = normalize_sort_title(f"{show_title} {int(season):02d} {int(episode):03d} {title}")
+            if tv_item_should_be_movie(next_item, settings):
+                movie_title = next_item.get("episode_title") or next_item.get("title") or Path(str(next_item.get("path") or "")).stem
+                movie_year = (
+                    safe_int(next_item.get("year"))
+                    or clean_title(Path(str(next_item.get("path") or "")).stem)[1]
+                    or safe_int(next_item.get("season_number"))
+                )
+                next_item["kind"] = "movie"
+                next_item["title"] = movie_title
+                next_item["sort_title"] = normalize_sort_title(str(movie_title))
+                next_item["year"] = movie_year
+                if row_path_is_in_movie_root(Path(str(next_item.get("path") or "")), settings):
+                    next_item["library"] = "Movies"
+                next_item = clear_tv_identity(next_item)
+            else:
+                show_title = canonical_show_title(next_item.get("show_title"))
+                if show_title:
+                    next_item["show_title"] = show_title
+                    title = next_item.get("episode_title") or next_item.get("title") or ""
+                    season = next_item.get("season_number")
+                    episode = next_item.get("episode_number")
+                    if season is not None and episode is not None:
+                        next_item["sort_title"] = normalize_sort_title(f"{show_title} {int(season):02d} {int(episode):03d} {title}")
         updates: list[str] = []
         values: list[Any] = []
         for column in columns:
@@ -946,7 +1056,7 @@ class MediaScanner:
                             )
                     subtitles += discover_subtitles(conn, media_id, path, self.settings)
                     scanned += 1
-        repairs = repair_catalog_metadata(conn)
+        repairs = repair_catalog_metadata(conn, self.settings)
         propagate_music_album_art(conn)
         duplicates = mark_duplicate_media(conn)
         conn.commit()
@@ -1397,7 +1507,7 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
             item["title"] = title
             item["sort_title"] = normalize_sort_title(title)
         kind = item["kind"]
-        if metadata_type == 4:
+        if metadata_type == 4 and not plex_episode_should_be_movie(row, path, settings):
             kind = "tv"
             show_title = canonical_show_title(row["grandparent_title"] or item.get("show_title"))
             season_number = row["parent_index"] or item.get("season_number")
@@ -1424,7 +1534,12 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
                 f"{item.get('artist') or ''} {item.get('album') or ''} {int(item.get('track') or 0):03d} {title}"
             )
         else:
-            item["kind"] = "movie" if metadata_type == 1 else item["kind"]
+            if metadata_type in {1, 4}:
+                item["kind"] = "movie"
+                item = clear_tv_identity(item)
+            else:
+                item["kind"] = item["kind"]
+        kind = item["kind"]
         item["year"] = item.get("year") or row["year"] or row["parent_year"] or row["grandparent_year"]
         item["summary"] = row["summary"]
         item["plex_guid"] = row["guid"]
@@ -1466,7 +1581,7 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
             artwork += 1
         subtitles += discover_subtitles(conn, media_id, path, settings)
         imported += 1
-    repairs = repair_catalog_metadata(conn)
+    repairs = repair_catalog_metadata(conn, settings)
     artwork += propagate_music_album_art(conn)
     duplicates = mark_duplicate_media(conn)
     conn.commit()

@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from hometv import app as app_module
 from hometv.config import Settings
 from hometv.database import SCHEMA, init_db
-from hometv.media import MediaScanner, clean_title, mark_duplicate_media, parse_media_file, upsert_media
+from hometv.media import MediaScanner, clean_title, mark_duplicate_media, parse_media_file, repair_catalog_metadata, upsert_media
 from hometv.subtitles import subtitle_body, srt_to_vtt
 
 
@@ -140,6 +140,19 @@ def test_parse_media_file_canonicalizes_show_title_with_year_marker() -> None:
     assert item["show_title"] == "The Boys"
     assert item["season_number"] == 4
     assert item["episode_number"] == 1
+
+
+def test_parse_media_file_keeps_director_movie_folder_as_movie() -> None:
+    item = parse_media_file(
+        Path("/data/movies/Werner Herzog/Aguirre The Wrath Of God 1972.mkv"),
+        "Movies",
+        "movie",
+    )
+    assert item["kind"] == "movie"
+    assert item.get("show_title") is None
+    assert item.get("season_number") is None
+    assert item["title"] == "Aguirre The Wrath Of God"
+    assert item["year"] == 1972
 
 
 def test_parse_media_file_canonicalizes_small_words_in_show_title() -> None:
@@ -316,6 +329,76 @@ def test_scan_upsert_preserves_plex_identity() -> None:
     assert media["library"] == "Plex Movies"
     assert media["size_bytes"] == 120
     assert media["source"] == "plex"
+
+
+def test_repair_catalog_metadata_reclassifies_plex_movie_root_episode_group() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = "/data/movies/Werner Herzog/Aguirre The Wrath Of God 1972.mkv"
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Aguirre The Wrath Of God",
+            "sort_title": "aguirre the wrath of god",
+            "kind": "tv",
+            "library": "TV Shows",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "year": 1972,
+            "show_title": "Werner Herzog",
+            "season_number": 1972,
+            "episode_number": 1972,
+            "episode_title": "Aguirre The Wrath Of God",
+            "metadata_source": "plex",
+            "source": "plex",
+        },
+    )
+    settings = Settings(data_dir=Path("/tmp/home-tv-data"), movies_dir=Path("/data/movies"))
+    repaired = repair_catalog_metadata(conn, settings)
+    media = conn.execute("SELECT * FROM media WHERE path = ?", (path,)).fetchone()
+    assert repaired == 1
+    assert media["kind"] == "movie"
+    assert media["library"] == "Movies"
+    assert media["show_title"] is None
+    assert media["season_number"] is None
+    assert media["episode_number"] is None
+    assert media["episode_title"] is None
+
+
+def test_repair_catalog_metadata_keeps_real_episode_marker_in_movie_root() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = "/data/movies/The Boys/The Boys S04E01 Department of Dirty Tricks.mkv"
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Department of Dirty Tricks",
+            "sort_title": "boys 04 001 department of dirty tricks",
+            "kind": "tv",
+            "library": "TV Shows",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "year": 2024,
+            "show_title": "The Boys",
+            "season_number": 4,
+            "episode_number": 1,
+            "episode_title": "Department of Dirty Tricks",
+            "metadata_source": "plex",
+            "source": "plex",
+        },
+    )
+    settings = Settings(data_dir=Path("/tmp/home-tv-data"), movies_dir=Path("/data/movies"))
+    repaired = repair_catalog_metadata(conn, settings)
+    media = conn.execute("SELECT * FROM media WHERE path = ?", (path,)).fetchone()
+    assert repaired == 0
+    assert media["kind"] == "tv"
+    assert media["show_title"] == "The Boys"
 
 
 def test_album_api_keeps_release_folders_as_album_identity() -> None:

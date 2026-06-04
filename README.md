@@ -64,22 +64,40 @@ The Nomad client must already define the host volumes named in `.env`:
 registry, renders the Nomad job, and runs `nomad job run`. The default trigger is
 a push to `main`, plus manual `workflow_dispatch`.
 
-Runner prerequisites:
+The workflow is tuned for the current home runner:
 
-- Docker with buildx enabled.
-- Network access to the Docker registry and Nomad API.
-- If using an HTTP local registry, Docker on the runner must trust it as an
-  insecure registry.
+- runner labels: `self-hosted`, `NAS`
+- container: `git.home:3001/pchrusciel/deploy-toolkit:latest`
+- registry: `192.168.1.119:3001`
+- default image: `192.168.1.119:3001/pchrusciel/home-tv`
+- default Nomad API from the runner: `http://127.0.0.1:4646`
 
-Set these Gitea repository variables for the current NAS:
+For the current NAS, only this Gitea secret is required:
 
-| Variable | Value |
+| Secret | Value |
 | --- | --- |
-| `REGISTRY_HOST` | `192.168.1.119:5000` |
-| `HOME_TV_IMAGE_REPOSITORY` | `192.168.1.119:5000/home-tv` |
-| `HOME_TV_PLATFORM` | `linux/amd64` |
-| `NOMAD_ADDR` | `http://192.168.1.119:4646` |
-| `NOMAD_VERSION` | `1.10.5` |
+| `HOME_TV_SECRET_KEY` | A long random value; copy the current value from `nas-server/.env` if keeping existing sessions. |
+
+These secrets are optional, but enable provider integrations:
+
+| Secret | Value |
+| --- | --- |
+| `OPENSUBTITLES_API_KEY` | Your OpenSubtitles API key. |
+| `OPENSUBTITLES_USERNAME` | Optional but needed for the authenticated OpenSubtitles download flow. |
+| `OPENSUBTITLES_PASSWORD` | Optional but needed with `OPENSUBTITLES_USERNAME`. |
+| `SUBDL_API_KEY` | Your SubDL API key. |
+| `OMDB_API_KEY` | Optional OMDb key for external ratings and metadata enrichment. |
+| `NOMAD_TOKEN` | Nomad ACL token, only if ACLs are enabled. |
+| `REGISTRY_TOKEN` | Optional Docker registry token/password if the runner is not already logged in. |
+
+Repository variables are optional because the workflow and render script default
+to the deployed NAS values:
+
+| Variable | Default |
+| --- | --- |
+| `REGISTRY_USERNAME` | `pchrusciel` |
+| `IMAGE_NAME` | `pchrusciel/home-tv` |
+| `NOMAD_ADDR` | `http://127.0.0.1:4646` |
 | `HOME_TV_NOMAD_JOB_NAME` | `home-tv` |
 | `HOME_TV_NOMAD_DATACENTER` | `home` |
 | `HOME_TV_NOMAD_NODE_CLASS_REGEX` | `nas` |
@@ -97,20 +115,6 @@ Set these Gitea repository variables for the current NAS:
 | `HOME_TV_VOLUME_DOWNLOADS` | `torrent_downloads` |
 | `HOME_TV_VOLUME_SUBTITLES` | `subtitles_library` |
 | `HOME_TV_VOLUME_PLEX_CONFIG` | `plex_config` |
-
-Set these Gitea repository secrets:
-
-| Secret | Value |
-| --- | --- |
-| `HOME_TV_SECRET_KEY` | A long random value; copy the current value from `nas-server/.env` if keeping existing sessions. |
-| `OPENSUBTITLES_API_KEY` | Your OpenSubtitles API key. |
-| `OPENSUBTITLES_USERNAME` | Optional but needed for the authenticated OpenSubtitles download flow. |
-| `OPENSUBTITLES_PASSWORD` | Optional but needed with `OPENSUBTITLES_USERNAME`. |
-| `SUBDL_API_KEY` | Your SubDL API key. |
-| `OMDB_API_KEY` | Optional OMDb key for external ratings and metadata enrichment. |
-| `NOMAD_TOKEN` | Nomad ACL token, only if ACLs are enabled. |
-| `REGISTRY_USERNAME` | Registry username, only if the registry requires login. |
-| `REGISTRY_PASSWORD` | Registry password, only if the registry requires login. |
 
 ## Existing NAS helper
 
