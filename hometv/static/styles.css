@@ -1484,6 +1484,13 @@ nav {
   color: var(--muted);
 }
 
+.metric small {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .catalog-header,
 .lists-header {
   display: grid;

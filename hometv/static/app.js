@@ -1038,12 +1038,9 @@ async function loadDashboard() {
     const mediaStats = dashboard.stats.media || {};
     const storageStats = dashboard.stats.storage || {};
     el("dashboard-summary").innerHTML = `
-      <div class="metric"><strong>${mediaStats.movie || 0}</strong><span>Movies</span></div>
-      <div class="metric"><strong>${mediaStats.tv || 0}</strong><span>Episodes</span></div>
-      <div class="metric"><strong>${mediaStats.music || 0}</strong><span>Tracks</span></div>
-      <div class="metric"><strong>${formatBytes(storageStats.movie || 0)}</strong><span>Movie storage</span></div>
-      <div class="metric"><strong>${formatBytes(storageStats.tv || 0)}</strong><span>Series storage</span></div>
-      <div class="metric"><strong>${formatBytes(storageStats.music || 0)}</strong><span>Music storage</span></div>
+      <div class="metric"><strong>${mediaStats.movie || 0}</strong><span>Movies</span><small>${formatBytes(storageStats.movie || 0)} stored</small></div>
+      <div class="metric"><strong>${mediaStats.tv || 0}</strong><span>Episodes</span><small>${formatBytes(storageStats.tv || 0)} stored</small></div>
+      <div class="metric"><strong>${mediaStats.music || 0}</strong><span>Tracks</span><small>${formatBytes(storageStats.music || 0)} stored</small></div>
       <div class="metric"><strong>${dashboard.stats.completed || 0}</strong><span>Completed</span></div>
     `;
     renderMediaList("continue-grid", "continue-empty", dashboard.resume_items || dashboard.continue_watching || []);
