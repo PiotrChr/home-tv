@@ -9,9 +9,12 @@ const state = {
   lists: [],
   listMemberships: new Map(),
   activeListId: null,
+  activeSeriesTitle: null,
   friends: [],
   peopleQuery: "",
   profileUserId: null,
+  recommendFriendQuery: "",
+  recommendSelections: new Set(),
   notifications: [],
   unreadNotifications: 0,
   notificationPoll: null,
@@ -34,6 +37,7 @@ const state = {
   closingPlayer: false,
   startFreshPlayback: false,
   seekingPlayback: false,
+  fullscreenControlsTimer: null,
   musicQueue: {
     items: [],
     originalItems: [],
@@ -89,6 +93,97 @@ function formatValidationIssue(issue) {
 
 function icons() {
   if (window.lucide) window.lucide.createIcons();
+}
+
+function parseAppRoute(pathname = window.location.pathname) {
+  const segments = pathname.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
+  const route = {
+    view: "dashboard",
+    kind: "all",
+    filters: {},
+    title: "Dashboard",
+    activeListId: null,
+    activeSeriesTitle: null,
+    profileUserId: null,
+  };
+  const [section, detail] = segments;
+  if (!section || section === "dashboard") return route;
+  if (section === "movies") {
+    return {
+      ...route,
+      view: "library",
+      kind: "movie",
+      filters: detail === "new" ? { added_within_days: 7 } : {},
+      title: detail === "new" ? "New Movies" : "Movies",
+    };
+  }
+  if (section === "music") return { ...route, view: "library", kind: "music", title: "Music" };
+  if (section === "library") return { ...route, view: "library", kind: "all", title: "Library" };
+  if (section === "series") {
+    return { ...route, view: "series", title: "Series", activeSeriesTitle: detail || null };
+  }
+  if (section === "catalog") return { ...route, view: "catalog", title: "Catalog" };
+  if (section === "lists") {
+    return { ...route, view: "lists", title: "Lists", activeListId: detail ? Number(detail) || null : null };
+  }
+  if (section === "people") {
+    return detail
+      ? { ...route, view: "user-profile", title: "Profile", profileUserId: Number(detail) || null }
+      : { ...route, view: "people", title: "People" };
+  }
+  if (section === "settings") return { ...route, view: "settings", title: "Settings" };
+  if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
+  return route;
+}
+
+function applyRouteFromLocation() {
+  const route = parseAppRoute();
+  state.view = route.view;
+  state.kind = route.kind;
+  state.filters = route.filters || {};
+  state.query = "";
+  state.activeListId = route.activeListId;
+  state.activeSeriesTitle = route.activeSeriesTitle;
+  state.profileUserId = route.profileUserId;
+  clearHeaderSearch();
+  syncActiveNav();
+  el("view-title").textContent = route.title;
+  return route;
+}
+
+function routeForState() {
+  if (state.view === "dashboard") return "/";
+  if (state.view === "library") {
+    if (state.kind === "movie") return state.filters?.added_within_days ? "/movies/new" : "/movies";
+    if (state.kind === "music") return "/music";
+    return "/library";
+  }
+  if (state.view === "series") {
+    return state.activeSeriesTitle ? `/series/${encodeURIComponent(state.activeSeriesTitle)}` : "/series";
+  }
+  if (state.view === "catalog") return "/catalog";
+  if (state.view === "lists") return state.activeListId ? `/lists/${state.activeListId}` : "/lists";
+  if (state.view === "people") return "/people";
+  if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
+  if (state.view === "settings") return "/settings";
+  if (state.view === "downloads") return "/imports";
+  return "/";
+}
+
+function updateRoute(options = {}) {
+  const next = routeForState();
+  if (window.location.pathname === next) return;
+  const method = options.replace ? "replaceState" : "pushState";
+  window.history[method]({}, "", next);
+}
+
+function syncActiveNav() {
+  document.querySelectorAll(".nav").forEach((nav) => nav.classList.remove("active"));
+  let selector = `.nav[data-view="${state.view}"]`;
+  if (state.view === "library") selector = `.nav[data-kind="${state.kind}"]`;
+  if (state.view === "user-profile") selector = '.nav[data-view="people"]';
+  const button = document.querySelector(selector);
+  if (button) button.classList.add("active");
 }
 
 function setupTooltips() {
@@ -216,6 +311,7 @@ async function boot() {
     state.user = await api("/api/me");
     showApp();
     restoreSidebarState();
+    applyRouteFromLocation();
     await Promise.all([loadStatus(), loadCurrentView(), loadSidebarCounts(), loadNotifications({ silent: true })]);
     startNotificationPolling();
   } catch (_) {
@@ -259,8 +355,11 @@ function bindEvents() {
       state.filters = {};
       state.query = "";
       state.profileUserId = null;
+      state.activeSeriesTitle = null;
+      if (state.view !== "lists") state.activeListId = null;
       clearHeaderSearch();
       el("view-title").textContent = button.querySelector("span").textContent;
+      updateRoute();
       await loadCurrentView();
     });
   });
@@ -329,6 +428,11 @@ function bindEvents() {
   el("close-list-dialog").addEventListener("click", () => el("list-dialog").close());
   el("list-create-form").addEventListener("submit", createListFromDialog);
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
+  el("recommend-search").addEventListener("input", (event) => {
+    state.recommendFriendQuery = event.target.value.trim();
+    renderRecommendFriends();
+  });
+  el("send-recommendations").addEventListener("click", sendSelectedRecommendations);
   el("subtitle-search").addEventListener("submit", searchSubtitles);
   el("download-form").addEventListener("submit", createDownload);
   el("settings-show-activity").addEventListener("change", saveUserSettings);
@@ -336,8 +440,18 @@ function bindEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") sendPlaybackBeacon("progress");
   });
-  document.addEventListener("fullscreenchange", updateFullscreenButton);
-  document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
+  const playerMain = document.querySelector("#player-dialog .player-main");
+  if (playerMain) {
+    playerMain.addEventListener("pointermove", handleFullscreenActivity);
+    playerMain.addEventListener("pointerdown", handleFullscreenActivity);
+  }
+  document.addEventListener("keydown", handleFullscreenActivity);
+  window.addEventListener("popstate", async () => {
+    applyRouteFromLocation();
+    await loadCurrentView();
+  });
+  document.addEventListener("fullscreenchange", handleFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
 }
 
 function setAuthMode(mode) {
@@ -383,6 +497,7 @@ async function authenticate(mode) {
     });
     showApp();
     restoreSidebarState();
+    applyRouteFromLocation();
     await Promise.all([loadStatus(), loadCurrentView()]);
   } catch (error) {
     el("auth-error").textContent = error.message;
@@ -782,6 +897,7 @@ async function loadCurrentView() {
   if (state.view === "series") {
     el("series-view").classList.remove("hidden");
     await loadSeries();
+    if (state.activeSeriesTitle) await openSeries(state.activeSeriesTitle, { updateRoute: false });
     return;
   }
   if (state.view === "people") {
@@ -1053,6 +1169,7 @@ async function createListFromListsPage(event) {
     const list = await createList(name, kindInput.value);
     nameInput.value = "";
     state.activeListId = list.id;
+    updateRoute();
     await loadListsPage();
     await loadNotifications({ silent: true });
   } catch (error) {
@@ -1070,6 +1187,7 @@ async function showListsPage(listId = null) {
   state.activeListId = listId;
   clearHeaderSearch();
   el("view-title").textContent = "Lists";
+  updateRoute();
   await loadCurrentView();
 }
 
@@ -1117,6 +1235,7 @@ function listPageCard(list) {
   if (!(list.items || []).length) preview.innerHTML = '<span class="muted">No items yet</span>';
   const select = () => {
     state.activeListId = list.id;
+    updateRoute();
     loadListsPage().catch((error) => {
       showToast("List failed to load", error.message, 8000);
     });
@@ -1213,6 +1332,7 @@ async function deleteList(list) {
   showToast("List deleted", list.name);
   if (Number(state.activeListId) === Number(list.id)) state.activeListId = null;
   await refreshListsAfterMutation();
+  updateRoute({ replace: true });
   await loadSidebarCounts();
   await loadNotifications({ silent: true });
 }
@@ -1404,10 +1524,13 @@ async function createListFromDialog(event) {
 
 async function openRecommendDialog(payload) {
   state.pendingRecommendation = payload;
+  state.recommendFriendQuery = "";
+  state.recommendSelections = new Set();
   el("recommend-dialog-title").textContent = "Recommend";
   el("recommend-dialog-subtitle").textContent = `${payload.title}${payload.subtitle ? ` · ${payload.subtitle}` : ""}`;
   el("recommend-dialog-status").textContent = "";
   el("recommend-message").value = "";
+  el("recommend-search").value = "";
   await loadFriends();
   renderRecommendFriends();
   const dialog = el("recommend-dialog");
@@ -1432,31 +1555,56 @@ function renderRecommendFriends() {
   container.innerHTML = "";
   if (!state.friends.length) {
     container.innerHTML = '<div class="muted-row">Add friends before sending recommendations.</div>';
+    updateRecommendSendState();
     return;
   }
-  for (const friendship of state.friends) {
+  const query = state.recommendFriendQuery.trim().toLowerCase();
+  const friends = state.friends.filter((friendship) => {
+    const username = friendship.user?.username || "";
+    return !query || username.toLowerCase().includes(query);
+  });
+  if (!friends.length) {
+    container.innerHTML = '<div class="muted-row">No friends match that search.</div>';
+    updateRecommendSendState();
+    return;
+  }
+  for (const friendship of friends) {
     const friend = friendship.user || {};
+    const selected = state.recommendSelections.has(Number(friend.id));
     const button = document.createElement("button");
     button.type = "button";
     button.className = "list-option";
+    if (selected) button.classList.add("current");
     button.innerHTML = `
-      <i data-lucide="send"></i>
+      <i data-lucide="${selected ? "check" : "user-round"}"></i>
       <span>
         <strong>${escapeHtml(friend.username || "Friend")}</strong>
-        <small>Send recommendation</small>
+        <small>${selected ? "Selected" : "Click to select"}</small>
       </span>
     `;
-    button.addEventListener("click", () => sendRecommendation(friend.id, button));
+    button.addEventListener("click", () => toggleRecommendFriend(friend.id));
     container.appendChild(button);
   }
+  updateRecommendSendState();
   icons();
 }
 
-async function sendRecommendation(userId, button) {
+function toggleRecommendFriend(userId) {
+  const id = Number(userId);
+  if (!id) return;
+  if (state.recommendSelections.has(id)) state.recommendSelections.delete(id);
+  else state.recommendSelections.add(id);
+  renderRecommendFriends();
+}
+
+function updateRecommendSendState() {
+  const count = state.recommendSelections.size;
+  el("recommend-selection-summary").textContent = count ? `${pluralize(count, "recipient")} selected.` : "No recipients selected.";
+  el("send-recommendations").disabled = count <= 0;
+}
+
+function recommendationBody() {
   const payload = state.pendingRecommendation;
-  if (!payload) return;
-  if (button) button.disabled = true;
-  el("recommend-dialog-status").textContent = "Sending...";
   const body = {
     item_type: payload.item_type,
     message: el("recommend-message").value || null,
@@ -1466,20 +1614,47 @@ async function sendRecommendation(userId, button) {
   } else {
     body.media_id = payload.media_id;
   }
-  try {
-    await api(`/api/users/${userId}/recommendations`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    el("recommend-dialog-status").textContent = "Sent";
-    showToast("Recommendation sent");
-    await loadNotifications({ silent: true });
-    if (state.view === "people") await loadPeople();
-    el("recommend-dialog").close();
-  } catch (error) {
-    if (button) button.disabled = false;
-    el("recommend-dialog-status").textContent = error.message;
+  return body;
+}
+
+async function sendRecommendation(userId) {
+  return api(`/api/users/${userId}/recommendations`, {
+    method: "POST",
+    body: JSON.stringify(recommendationBody()),
+  });
+}
+
+async function sendSelectedRecommendations() {
+  const payload = state.pendingRecommendation;
+  if (!payload) return;
+  const recipients = Array.from(state.recommendSelections);
+  if (!recipients.length) {
+    el("recommend-dialog-status").textContent = "Select at least one friend.";
+    return;
   }
+  el("send-recommendations").disabled = true;
+  document.querySelectorAll("#recommend-friends .list-option").forEach((button) => {
+    button.disabled = true;
+  });
+  el("recommend-dialog-status").textContent = `Sending to ${pluralize(recipients.length, "friend")}...`;
+  const failures = [];
+  for (const userId of recipients) {
+    try {
+      await sendRecommendation(userId);
+    } catch (error) {
+      failures.push(error.message);
+    }
+  }
+  if (failures.length) {
+    el("recommend-dialog-status").textContent = failures.join("; ");
+    renderRecommendFriends();
+    return;
+  }
+  el("recommend-dialog-status").textContent = "Sent";
+  showToast("Recommendations sent", `${pluralize(recipients.length, "friend")} notified`);
+  await loadNotifications({ silent: true });
+  if (state.view === "people") await loadPeople();
+  el("recommend-dialog").close();
   icons();
 }
 
@@ -1742,7 +1917,9 @@ async function showPeoplePage() {
   state.view = "people";
   state.kind = "all";
   state.profileUserId = null;
+  state.activeSeriesTitle = null;
   el("view-title").textContent = "People";
+  updateRoute();
   await loadCurrentView();
 }
 
@@ -1753,8 +1930,10 @@ async function showUserProfile(userId) {
   state.view = "user-profile";
   state.kind = "all";
   state.profileUserId = userId;
+  state.activeSeriesTitle = null;
   el("view-title").textContent = "Profile";
   clearHeaderSearch();
+  updateRoute();
   await loadCurrentView();
 }
 
@@ -2406,8 +2585,10 @@ async function showAlbumDetail(album) {
   state.kind = "music";
   state.filters = {};
   state.query = "";
+  state.activeSeriesTitle = null;
   clearHeaderSearch();
   el("view-title").textContent = "Music";
+  updateRoute();
   await loadCurrentView();
   await openAlbum(album);
 }
@@ -2623,8 +2804,10 @@ async function applyCatalogFilter(field, value) {
   state.kind = "all";
   state.filters = { [field]: value };
   state.query = "";
+  state.activeSeriesTitle = null;
   clearHeaderSearch();
   el("view-title").textContent = "Filtered";
+  updateRoute();
   await loadCurrentView();
 }
 
@@ -2635,8 +2818,10 @@ async function showNewMovies() {
   state.kind = "movie";
   state.filters = { added_within_days: 7 };
   state.query = "";
+  state.activeSeriesTitle = null;
   clearHeaderSearch();
   el("view-title").textContent = "New Movies";
+  updateRoute();
   await loadCurrentView();
 }
 
@@ -2680,7 +2865,9 @@ async function loadSeries() {
   });
 }
 
-async function openSeries(showTitle) {
+async function openSeries(showTitle, options = {}) {
+  state.activeSeriesTitle = showTitle;
+  if (options.updateRoute !== false) updateRoute();
   return withLoading("Loading episodes", async () => {
     const data = await api(`/api/series/${encodeURIComponent(showTitle)}`);
     const detail = el("series-detail");
@@ -2747,10 +2934,11 @@ async function showSeriesDetail(showTitle) {
   state.kind = "all";
   state.filters = {};
   state.query = "";
+  state.activeSeriesTitle = showTitle;
   clearHeaderSearch();
   el("view-title").textContent = "Series";
+  updateRoute();
   await loadCurrentView();
-  await openSeries(showTitle);
 }
 
 function seriesListPayload(show) {
@@ -3262,6 +3450,49 @@ function setPlayerVolume(value) {
   updateCustomPlayerBar();
 }
 
+function playerFullscreenTarget() {
+  return document.querySelector("#player-dialog .player-main");
+}
+
+function isPlayerFullscreen() {
+  const target = playerFullscreenTarget();
+  const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement;
+  return Boolean(target && fullscreenElement && (fullscreenElement === target || target.contains(fullscreenElement)));
+}
+
+function clearFullscreenControlsTimer() {
+  if (!state.fullscreenControlsTimer) return;
+  window.clearTimeout(state.fullscreenControlsTimer);
+  state.fullscreenControlsTimer = null;
+}
+
+function showFullscreenControls() {
+  const target = playerFullscreenTarget();
+  if (!target) return;
+  target.classList.remove("fullscreen-controls-hidden");
+  clearFullscreenControlsTimer();
+  if (!isPlayerFullscreen()) return;
+  state.fullscreenControlsTimer = window.setTimeout(hideFullscreenControls, 5000);
+}
+
+function hideFullscreenControls() {
+  const target = playerFullscreenTarget();
+  if (!target || !isPlayerFullscreen()) return;
+  target.classList.add("fullscreen-controls-hidden");
+}
+
+function handleFullscreenActivity() {
+  if (isPlayerFullscreen()) showFullscreenControls();
+}
+
+function handleFullscreenChange() {
+  const target = playerFullscreenTarget();
+  clearFullscreenControlsTimer();
+  if (target) target.classList.remove("fullscreen-controls-hidden");
+  updateFullscreenButton();
+  if (isPlayerFullscreen()) showFullscreenControls();
+}
+
 async function togglePlayerFullscreen() {
   if (state.selected?.kind === "music") return;
   if (state.playerMinimized) restorePlayerFromMini();
@@ -3285,7 +3516,7 @@ async function togglePlayerFullscreen() {
   } catch (error) {
     showToast("Fullscreen failed", error.message, 8000);
   } finally {
-    updateFullscreenButton();
+    handleFullscreenChange();
   }
 }
 
@@ -3528,7 +3759,7 @@ async function runLibraryJob(path, label) {
       const result = await api(path, { method: "POST" });
       const summary = libraryJobSummary(result);
       showToast(label, summary);
-      await Promise.all([loadSidebarCounts(), loadNotifications({ silent: true })]);
+      await loadSidebarCounts();
       await loadCurrentView();
     } catch (error) {
       showToast(`${label} failed`, error.message, 8000);
@@ -3597,6 +3828,7 @@ async function closePlayer() {
   if (!state.playerOpen) return;
   const player = currentPlayerElement();
   state.closingPlayer = true;
+  clearFullscreenControlsTimer();
   await savePlaybackProgress("stop", player);
   destroyHls();
   el("video-player").onpause = null;

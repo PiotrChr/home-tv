@@ -1157,7 +1157,7 @@ nav {
   padding: 6px;
   border-color: rgba(63, 79, 85, 0.58);
   text-align: left;
-  background: #15191b;
+  /* background: #15191b; */
 }
 
 .list-preview-item > span:last-child {
@@ -1528,6 +1528,7 @@ nav {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  font-size: 12px;
 }
 
 .catalog-chips button {
@@ -1997,6 +1998,26 @@ nav {
 .player-main:-webkit-full-screen .player-stage {
   min-height: 0;
   height: 100%;
+}
+
+.player-main:fullscreen.fullscreen-controls-hidden,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden {
+  padding: 0;
+  gap: 0;
+  grid-template-rows: minmax(0, 1fr);
+  cursor: none;
+}
+
+.player-main:fullscreen.fullscreen-controls-hidden .custom-player-bar,
+.player-main:fullscreen.fullscreen-controls-hidden .player-actions,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden .custom-player-bar,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden .player-actions {
+  display: none;
+}
+
+.player-main:fullscreen.fullscreen-controls-hidden .player-stage,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden .player-stage {
+  border-radius: 0;
 }
 
 .player-heading {
@@ -2521,6 +2542,13 @@ video {
   padding: 16px;
 }
 
+.list-dialog .player-heading .icon-button {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  flex: 0 0 40px;
+}
+
 .list-options {
   display: grid;
   gap: 8px;
@@ -2533,16 +2561,20 @@ video {
   min-height: 54px;
   padding: 8px 10px;
   text-align: left;
+  border-color: rgba(63, 79, 85, 0.68);
+  background: #15191b;
 }
 
-.list-option.recommended {
+.list-option:hover,
+.list-option:focus-visible {
   border-color: var(--accent);
-  background: #1e332a;
+  background: #1a2521;
+  outline: none;
 }
 
 .list-option.current {
-  border-color: rgba(242, 184, 75, 0.58);
-  background: #211d14;
+  border-color: rgba(82, 183, 136, 0.82);
+  background: #1e332a;
 }
 
 .list-option span {
@@ -2566,6 +2598,17 @@ video {
 .list-option-action i {
   width: 18px;
   height: 18px;
+}
+
+.dialog-search {
+  margin-top: 2px;
+}
+
+.dialog-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .list-create-form {

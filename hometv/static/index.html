@@ -440,7 +440,15 @@
           Note
           <textarea id="recommend-message" maxlength="500" placeholder="Optional"></textarea>
         </label>
+        <label class="search dialog-search">
+          <i data-lucide="search"></i>
+          <input id="recommend-search" placeholder="Search friends" autocomplete="off" />
+        </label>
         <div id="recommend-friends" class="list-options"></div>
+        <div class="dialog-footer-actions">
+          <span id="recommend-selection-summary" class="muted">No recipients selected.</span>
+          <button id="send-recommendations" type="button"><i data-lucide="send"></i><span>Send</span></button>
+        </div>
         <p id="recommend-dialog-status" class="subtitle-search-state"></p>
       </div>
     </dialog>

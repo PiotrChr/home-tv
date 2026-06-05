@@ -252,23 +252,6 @@ def notification_unread_count(conn: sqlite3.Connection, user_id: int) -> int:
     return int(row["count"] if row else 0)
 
 
-def summarize_library_job(result: dict[str, Any]) -> str:
-    parts = [f"{int(result.get('media') or result.get('imported') or 0)} media"]
-    if result.get("subtitles"):
-        parts.append(f"{int(result['subtitles'])} subtitles")
-    if result.get("episode_titles"):
-        parts.append(f"{int(result['episode_titles'])} episode titles")
-    if result.get("artwork"):
-        parts.append(f"{int(result['artwork'])} art items")
-    if result.get("repairs"):
-        parts.append(f"{int(result['repairs'])} catalog fixes")
-    if result.get("pruned"):
-        parts.append(f"{int(result['pruned'])} ignored files pruned")
-    if result.get("duplicates"):
-        parts.append(f"{int(result['duplicates'])} duplicates hidden")
-    return ", ".join(parts)
-
-
 def user_list_rows(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
     ensure_default_user_lists(conn, user_id)
     return conn.execute(
@@ -1523,14 +1506,6 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
 @app.post("/api/libraries/scan")
 def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
     result = scanner.scan(conn)
-    create_notification(
-        conn,
-        int(user["id"]),
-        "library_scan",
-        "Scan complete",
-        summarize_library_job(result),
-        {"result": result},
-    )
     conn.commit()
     return {"status": "ok", **result}
 
@@ -2439,6 +2414,13 @@ def post_download(
 def list_downloads(user: User, conn: Db) -> dict[str, Any]:
     rows = conn.execute("SELECT * FROM downloads ORDER BY created_at DESC LIMIT 100").fetchall()
     return {"items": rows_to_dicts(rows)}
+
+
+@app.get("/{full_path:path}", response_class=HTMLResponse)
+def app_route_fallback(full_path: str) -> str:
+    if full_path.startswith(("api/", "assets/")):
+        raise HTTPException(status_code=404, detail="Not found")
+    return index()
 
 
 @app.exception_handler(HTTPException)
