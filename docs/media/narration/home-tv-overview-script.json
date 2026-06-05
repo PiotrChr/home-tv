@@ -1,0 +1,128 @@
+{
+  "title": "Home TV narrated overview",
+  "target_runtime_seconds": 339,
+  "voice": {
+    "model": "gpt-4o-mini-tts",
+    "voice": "verse",
+    "format": "wav",
+    "instructions": "Warm, calm product walkthrough voice. Natural pacing with short pauses between feature groups. Avoid hype. Sound like a senior engineer showing a polished self-hosted app."
+  },
+  "sections": [
+    {
+      "id": "01-dashboard",
+      "title": "Dashboard and purpose",
+      "target_seconds": 34,
+      "script": "Home TV is a self-hosted media app for a personal movie, series, and music library. The dashboard is the starting point. It summarizes the size of the library, shows how much storage each media type uses, and keeps the important personal state close at hand: lists, resume items, new movies, and recent activity. The goal is simple: keep the convenience of a polished media center, while keeping the deployment and the data under your control.",
+      "shots": [
+        "Open dashboard on hometv.home.",
+        "Pause on the stats row.",
+        "Scroll just enough to show My lists, Resume, New movies, and Recently watched."
+      ]
+    },
+    {
+      "id": "02-global-search",
+      "title": "Global search and discovery",
+      "target_seconds": 31,
+      "script": "The search bar is global. It searches local movies, series, music, albums, and playlists first, then adds public discovery results below a divider. That means you can find something already in the house, or look up a movie, show, or album that is not in the library yet. Local results include useful metadata and artwork, while external results come from movie, TV, and music data providers.",
+      "shots": [
+        "Focus global search.",
+        "Search for Matrix.",
+        "Pause on local results and remote discovery results."
+      ]
+    },
+    {
+      "id": "03-movies",
+      "title": "Movie library and recap",
+      "target_seconds": 32,
+      "script": "The movie section is built around quick scanning. Cards show poster art, year, rating, genres, and library context. Opening a movie gives a richer recap: title, director when available, runtime, content rating, synopsis, technical details, and imported critic or audience scores. This view is also where the main actions live: play, add to a list, recommend to someone, and manage tags.",
+      "shots": [
+        "Open Movies.",
+        "Open a visually strong movie card.",
+        "Pause on recap, ratings, metadata, and action buttons."
+      ]
+    },
+    {
+      "id": "04-player-subtitles",
+      "title": "Playback, resume, and subtitles",
+      "target_seconds": 49,
+      "script": "Playback uses a custom control bar for video, with direct play by default and optional HLS when transcoding is useful. Progress is tracked per user, so closing a movie without stopping it leaves a resume item instead of losing your place. The subtitle panel shows local sidecar subtitles, then can search providers by language. Results are compact, show the provider, language, and download signal, and can be downloaded into the library. Once a subtitle is available, it can be selected directly from the player.",
+      "shots": [
+        "Start playback.",
+        "Show custom controls and seek bar.",
+        "Open subtitle search, search en,pl.",
+        "Download or show a subtitle result.",
+        "Close outside player to demonstrate mini-player or resume behavior."
+      ]
+    },
+    {
+      "id": "05-series",
+      "title": "Series and episodes",
+      "target_seconds": 33,
+      "script": "Series are separated from movies and grouped by show, not just by folder name. The detail view presents seasons and episodes in a way that makes TV content easy to browse. During scanning, episode labels can be improved from TV metadata instead of relying only on filenames. Individual episodes can be played, recommended, or added to a list, while the show card keeps the series-level actions available.",
+      "shots": [
+        "Open Series.",
+        "Open a known series detail.",
+        "Pause on seasons, episodes, play buttons, and add-to-list buttons."
+      ]
+    },
+    {
+      "id": "06-music",
+      "title": "Music, playlists, and queue",
+      "target_seconds": 39,
+      "script": "Music has its own workflow. Albums use cover art from the library when available, and tracks are grouped so an album feels like an album instead of a loose file list. Playlists support listening queues, shuffle, previous and next controls, and automatic next-track playback. The queue sidebar also includes search, so a track can be added directly while music is already playing.",
+      "shots": [
+        "Open Music.",
+        "Show playlists and album grid.",
+        "Open an album.",
+        "Play a track, show queue panel.",
+        "Search for another track and add it to queue."
+      ]
+    },
+    {
+      "id": "07-catalog-lists",
+      "title": "Catalog and lists",
+      "target_seconds": 35,
+      "script": "The catalog is the library map. It exposes genres, imported tags, collections, shows, years, library roots, artists, and albums as direct filters. Lists are a separate workspace for watchlists, listening lists, and custom collections. The same manage-list dialog works from cards, movie detail, series, episodes, and music, and it can add, remove, or create lists without forcing you to leave the current screen.",
+      "shots": [
+        "Open Catalog and show the grouped chips.",
+        "Click one catalog filter.",
+        "Open Lists.",
+        "Open manage-list modal from an item and show add/remove/create."
+      ]
+    },
+    {
+      "id": "08-people-notifications-settings",
+      "title": "People, recommendations, notifications, and settings",
+      "target_seconds": 32,
+      "script": "Home TV also has a small social layer for a household or a private group. The People page lets you search users, add friends, send recommendations, and view friend activity when users choose to share it. Notifications appear first in the bell dropdown, with a full page for the longer history. Settings are intentionally small for now, starting with the privacy toggle that controls whether friends can see recent activity.",
+      "shots": [
+        "Open People.",
+        "Show user search, newest users, recommendations, and friend activity.",
+        "Open a profile.",
+        "Open notification dropdown and full notifications page.",
+        "Open Settings and show activity toggle."
+      ]
+    },
+    {
+      "id": "09-admin",
+      "title": "Admin operations",
+      "target_seconds": 29,
+      "script": "Admin users get the operational tools. Scans run from the header and report their results through toasts, so the page does not jump around while work is happening. Imports accept direct HTTP or HTTPS URLs and deliberately reject torrent-style inputs. The metrics page gives a compact view of users, media, storage, playback, subtitles, hidden duplicates, imports, and recent app events.",
+      "shots": [
+        "Show scan icon in top bar without triggering a destructive long run unless desired.",
+        "Open Imports.",
+        "Open Metrics and pause on summary cards and panels."
+      ]
+    },
+    {
+      "id": "10-close",
+      "title": "Close",
+      "target_seconds": 25,
+      "script": "The result is a compact personal media server that can share the same folders as an existing Plex setup, but is designed to be understandable, hackable, and deployable in a small home infrastructure. It covers the everyday loop: catalog, search, watch, listen, resume, organize, recommend, and operate the service from one place.",
+      "shots": [
+        "Return to Dashboard.",
+        "End on the full app shell with sidebar, search, and dashboard visible."
+      ]
+    }
+  ]
+}
