@@ -46,36 +46,40 @@
           </button>
         </div>
         <nav>
-          <button class="nav active" data-view="dashboard" data-count-key="dashboard" data-tooltip="Dashboard overview" title="Dashboard overview">
-            <i data-lucide="layout-dashboard"></i><span>Dashboard</span><small class="nav-count hidden"></small>
-          </button>
-          <button id="sidebar-resume" class="nav resume-nav hidden" type="button" data-tooltip="Resume the current item" title="Resume the current item">
-            <i data-lucide="circle-play"></i><span>Resume</span>
-          </button>
-          <button class="nav" data-kind="movie" data-count-key="movies" data-tooltip="Movies in your library" title="Movies in your library">
-            <i data-lucide="film"></i><span>Movies</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-view="series" data-count-key="series" data-tooltip="Series grouped by show" title="Series grouped by show">
-            <i data-lucide="tv"></i><span>Series</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-kind="music" data-count-key="music" data-tooltip="Songs and albums" title="Songs and albums">
-            <i data-lucide="music"></i><span>Music</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-view="catalog" data-count-key="catalog" data-tooltip="Browse filters and tags" title="Browse filters and tags">
-            <i data-lucide="tags"></i><span>Catalog</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-view="lists" data-count-key="lists" data-tooltip="Watchlists and playlists" title="Watchlists and playlists">
-            <i data-lucide="list-checks"></i><span>Lists</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-view="people" data-count-key="people" data-tooltip="Friends and recommendations" title="Friends and recommendations">
-            <i data-lucide="users"></i><span>People</span><small class="nav-count hidden"></small>
-          </button>
-          <button class="nav" data-view="settings" data-tooltip="User preferences" title="User preferences">
-            <i data-lucide="settings"></i><span>Settings</span>
-          </button>
-          <button class="nav" data-view="downloads" data-count-key="downloads" data-tooltip="Direct URL imports" title="Direct URL imports">
-            <i data-lucide="download"></i><span>Imports</span><small class="nav-count hidden"></small>
-          </button>
+          <div class="nav-section nav-primary">
+            <button class="nav active" data-view="dashboard" data-count-key="dashboard" data-tooltip="Dashboard overview" title="Dashboard overview">
+              <i data-lucide="layout-dashboard"></i><span>Dashboard</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="settings" data-tooltip="User preferences" title="User preferences">
+              <i data-lucide="settings"></i><span>Settings</span>
+            </button>
+            <button id="sidebar-resume" class="nav resume-nav hidden" type="button" data-tooltip="Resume the current item" title="Resume the current item">
+              <i data-lucide="circle-play"></i><span>Resume</span>
+            </button>
+          </div>
+          <div class="nav-section nav-library">
+            <button class="nav" data-kind="movie" data-count-key="movies" data-tooltip="Movies in your library" title="Movies in your library">
+              <i data-lucide="film"></i><span>Movies</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="series" data-count-key="series" data-tooltip="Series grouped by show" title="Series grouped by show">
+              <i data-lucide="tv"></i><span>Series</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-kind="music" data-count-key="music" data-tooltip="Songs and albums" title="Songs and albums">
+              <i data-lucide="music"></i><span>Music</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="catalog" data-count-key="catalog" data-tooltip="Browse filters and tags" title="Browse filters and tags">
+              <i data-lucide="tags"></i><span>Catalog</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="lists" data-count-key="lists" data-tooltip="Watchlists and playlists" title="Watchlists and playlists">
+              <i data-lucide="list-checks"></i><span>Lists</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="people" data-count-key="people" data-tooltip="Friends and recommendations" title="Friends and recommendations">
+              <i data-lucide="users"></i><span>People</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="downloads" data-count-key="downloads" data-admin-only="true" data-tooltip="Direct URL imports" title="Direct URL imports">
+              <i data-lucide="download"></i><span>Imports</span><small class="nav-count hidden"></small>
+            </button>
+          </div>
         </nav>
       </aside>
 
@@ -93,7 +97,7 @@
               </label>
               <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
             </div>
-            <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
+            <button id="scan" class="icon-button topbar-icon-action" type="button" data-admin-only="true" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
               <i data-lucide="scan-line"></i>
             </button>
             <button id="notification-bell" class="icon-button notification-bell" type="button" data-tooltip="Notifications" title="Notifications" aria-label="Notifications" aria-expanded="false">
@@ -115,6 +119,7 @@
           </div>
           <div id="notification-list" class="notification-list"></div>
           <div id="notification-empty" class="empty compact-empty hidden">No notifications yet.</div>
+          <button id="all-notifications-link" class="notification-page-link" type="button"><i data-lucide="inbox"></i><span>All notifications</span></button>
         </section>
         <div id="loading-indicator" class="loading-indicator hidden" role="status" aria-live="polite">
           <i data-lucide="loader-circle"></i>
@@ -125,7 +130,7 @@
           <div id="dashboard-summary" class="catalog-summary"></div>
           <section id="resume-section" class="dashboard-section hidden">
             <div class="section-heading">
-              <h3>Resume</h3>
+              <h3>Now playing</h3>
             </div>
             <div id="resume-card"></div>
           </section>
@@ -142,7 +147,7 @@
           </section>
           <section class="dashboard-section">
             <div class="section-heading">
-              <h3>Continue watching</h3>
+              <h3>Resume</h3>
             </div>
             <div id="continue-grid" class="media-grid compact-grid"></div>
             <div id="continue-empty" class="empty compact-empty hidden">Nothing in progress.</div>
@@ -270,6 +275,20 @@
               </span>
             </label>
             <p id="settings-status" class="subtitle-search-state"></p>
+          </section>
+        </section>
+
+        <section id="notifications-view" class="notifications-view hidden">
+          <section class="dashboard-section notification-page-panel">
+            <div class="section-heading">
+              <div>
+                <h3>Notifications</h3>
+                <p id="notifications-page-summary" class="section-subtitle"></p>
+              </div>
+              <button id="mark-page-notifications-read" type="button"><i data-lucide="check-check"></i><span>Mark read</span></button>
+            </div>
+            <div id="notifications-page-list" class="notification-list notification-page-list"></div>
+            <div id="notifications-page-empty" class="empty compact-empty hidden">No notifications yet.</div>
           </section>
         </section>
 

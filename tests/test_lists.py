@@ -105,6 +105,9 @@ def test_user_lists_default_and_dashboard_previews() -> None:
         assert series_add.status_code == 200
 
         dashboard = client.get("/api/dashboard").json()
+        assert dashboard["stats"]["storage"]["movie"] == 10
+        assert dashboard["stats"]["storage"]["tv"] == 10
+        assert dashboard["stats"]["storage"]["music"] == 10
         watching = next(item for item in dashboard["lists"] if item["id"] == watching_id)
         listening = next(item for item in dashboard["lists"] if item["id"] == listening_id)
         weekend = next(item for item in dashboard["lists"] if item["name"] == "Weekend")

@@ -112,6 +112,7 @@ to the deployed NAS values:
 | `HOME_TV_NOMAD_NODE_CLASS_REGEX` | `nas` |
 | `HOME_TV_PORT` | `8099` |
 | `HOME_TV_OPEN_REGISTRATION` | `true` |
+| `HOME_TV_ADMIN_USERS` | empty; optional comma-separated usernames to promote to admin |
 | `HOME_TV_PROBE_ON_SCAN` | `false` |
 | `HOME_TV_GENERATE_ART` | `true` |
 | `HOME_TV_TVMAZE_ENABLED` | `true` |
@@ -163,6 +164,9 @@ mark duplicate movie rows so they do not appear as duplicate cards.
 ## Useful environment
 
 - `HOME_TV_SECRET_KEY`: required in production.
+- `HOME_TV_ADMIN_USERS`: optional comma-separated usernames that should be
+  promoted to admin on startup/login/registration. The first registered user is
+  still admin by default. Admins can scan libraries and use direct imports.
 - `HOME_TV_DATA_DIR`: app database, posters, subtitles, and transcode cache.
 - `HOME_TV_MOVIES_DIR`, `HOME_TV_TV_DIR`, `HOME_TV_MUSIC_DIR`: library roots.
 - `HOME_TV_DOWNLOADS_DIR`: direct import target.

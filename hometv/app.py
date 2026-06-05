@@ -126,6 +126,7 @@ Db = Annotated[sqlite3.Connection, Depends(db)]
 def startup() -> None:
     init_db(settings)
     with connect(settings.db_path) as conn:
+        apply_configured_admins(conn)
         repair_catalog_metadata(conn, settings)
         mark_duplicate_media(conn)
         conn.commit()
@@ -141,7 +142,12 @@ def current_user(request: Request, conn: Db) -> dict[str, Any]:
     row = conn.execute("SELECT id, username, role, created_at FROM users WHERE id = ?", (payload["uid"],)).fetchone()
     if not row:
         raise HTTPException(status_code=401, detail="Invalid session")
-    return row_to_dict(row) or {}
+    data = row_to_dict(row) or {}
+    if is_configured_admin(data.get("username")) and data.get("role") != "admin":
+        conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (data["id"],))
+        conn.commit()
+        data["role"] = "admin"
+    return data
 
 
 User = Annotated[dict[str, Any], Depends(current_user)]
@@ -160,6 +166,27 @@ SELECT i.id AS item_id,
   FROM user_list_items i
   LEFT JOIN media m ON m.id = i.media_id
 """
+
+
+def is_configured_admin(username: str | None) -> bool:
+    return bool(username and username.strip().lower() in settings.admin_usernames)
+
+
+def apply_configured_admins(conn: sqlite3.Connection) -> int:
+    usernames = settings.admin_usernames
+    if not usernames:
+        return 0
+    placeholders = ",".join("?" for _ in usernames)
+    cur = conn.execute(
+        f"UPDATE users SET role = 'admin' WHERE lower(username) IN ({placeholders}) AND role != 'admin'",
+        tuple(usernames),
+    )
+    return int(cur.rowcount or 0)
+
+
+def require_admin(user: dict[str, Any]) -> None:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access is required")
 
 
 def clean_list_name(name: str) -> str:
@@ -1032,11 +1059,12 @@ def register(credentials: Credentials, response: Response, conn: Db) -> dict[str
     count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
     if not settings.open_registration and count > 0:
         raise HTTPException(status_code=403, detail="Registration is closed")
-    role = "admin" if count == 0 else "user"
+    username = credentials.username.strip()
+    role = "admin" if count == 0 or is_configured_admin(username) else "user"
     try:
         cur = conn.execute(
             "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-            (credentials.username.strip(), hash_password(credentials.password), role, utcnow()),
+            (username, hash_password(credentials.password), role, utcnow()),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -1044,7 +1072,7 @@ def register(credentials: Credentials, response: Response, conn: Db) -> dict[str
     ensure_default_user_lists(conn, int(cur.lastrowid))
     ensure_user_settings(conn, int(cur.lastrowid))
     set_session_cookie(response, int(cur.lastrowid))
-    return {"id": cur.lastrowid, "username": credentials.username.strip(), "role": role}
+    return {"id": cur.lastrowid, "username": username, "role": role}
 
 
 @app.post("/api/auth/login")
@@ -1505,6 +1533,7 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
 
 @app.post("/api/libraries/scan")
 def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
     result = scanner.scan(conn)
     conn.commit()
     return {"status": "ok", **result}
@@ -1512,6 +1541,7 @@ def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
 
 @app.post("/api/libraries/plex-import")
 def plex_import(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
     result = import_plex(conn, settings)
     return {"status": "ok", **result}
 
@@ -1646,6 +1676,7 @@ def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] |
 def dashboard(user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    now_playing = current_playback(conn, user_id)
     continue_rows = conn.execute(
         """
         SELECT m.*,
@@ -1658,12 +1689,16 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
           JOIN media m ON m.id = p.media_id
          WHERE p.user_id = ?
            AND p.completed = 0
-           AND p.position_seconds >= 20
+           AND p.position_seconds > 0
            AND (p.duration_seconds IS NULL OR p.position_seconds < p.duration_seconds * 0.92)
-         ORDER BY p.last_watched_at DESC
+         ORDER BY CASE
+                    WHEN ? IS NOT NULL AND m.id = ? THEN 0
+                    ELSE 1
+                  END,
+                  p.last_watched_at DESC
          LIMIT 16
         """,
-        (user_id,),
+        (user_id, now_playing.get("id") if now_playing else None, now_playing.get("id") if now_playing else None),
     ).fetchall()
     recent_rows = conn.execute(
         """
@@ -1694,6 +1729,11 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
     stat_rows = conn.execute("SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind").fetchall()
     media_stats = {row["kind"]: row["count"] for row in stat_rows}
     media_stats["movie"] = int(media_stats.get("movie") or 0) + int(media_stats.get("video") or 0)
+    size_rows = conn.execute(
+        "SELECT kind, COALESCE(SUM(size_bytes), 0) AS size_bytes FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+    ).fetchall()
+    storage_stats = {row["kind"]: int(row["size_bytes"] or 0) for row in size_rows}
+    storage_stats["movie"] = int(storage_stats.get("movie") or 0) + int(storage_stats.get("video") or 0)
     completed = conn.execute(
         "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
         (user_id,),
@@ -1701,13 +1741,16 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
     return {
         "stats": {
             "media": media_stats,
+            "storage": storage_stats,
             "completed": completed,
         },
         "continue_watching": media_with_progress_rows(continue_rows),
         "recently_watched": media_with_progress_rows(recent_rows),
         "new_movies": dedupe_media_items(media_rows_to_dicts(new_movie_rows))[:24],
         "lists": user_lists_with_items(conn, user_id),
-        "current_playback": current_playback(conn, user_id),
+        "now_playing": now_playing,
+        "resume_items": media_with_progress_rows(continue_rows),
+        "current_playback": now_playing,
     }
 
 
@@ -2391,6 +2434,7 @@ def post_download(
     user: User,
     conn: Db,
 ) -> dict[str, Any]:
+    require_admin(user)
     if not settings.enable_direct_downloads:
         raise HTTPException(status_code=403, detail="Direct imports are disabled")
     try:
@@ -2412,6 +2456,7 @@ def post_download(
 
 @app.get("/api/downloads")
 def list_downloads(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
     rows = conn.execute("SELECT * FROM downloads ORDER BY created_at DESC LIMIT 100").fetchall()
     return {"items": rows_to_dicts(rows)}
 

@@ -67,6 +67,12 @@ def test_current_playback_survives_pause_and_clears_on_stop() -> None:
         assert stop.status_code == 200
         assert client.get("/api/playback/current").json()["item"] is None
 
+        dashboard = client.get("/api/dashboard").json()
+        assert dashboard["now_playing"] is None
+        assert dashboard["current_playback"] is None
+        assert dashboard["resume_items"][0]["id"] == media_id
+        assert dashboard["resume_items"][0]["progress_seconds"] == 45
+
         stored = client.get(f"/api/media/{media_id}/progress").json()
         assert stored["position_seconds"] == 45
         assert stored["completed"] == 0

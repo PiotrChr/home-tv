@@ -37,6 +37,7 @@ class Settings:
     port: int = _int_env("HOME_TV_PORT", 8099)
     secret_key: str = os.getenv("HOME_TV_SECRET_KEY", "dev-insecure-change-me")
     open_registration: bool = _bool_env("HOME_TV_OPEN_REGISTRATION", True)
+    admin_users: str = os.getenv("HOME_TV_ADMIN_USERS", "")
     enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
     max_direct_download_gb: int = _int_env("HOME_TV_MAX_DIRECT_DOWNLOAD_GB", 80)
     probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", False)
@@ -84,6 +85,10 @@ class Settings:
     @property
     def subtitle_language_list(self) -> list[str]:
         return [part.strip() for part in self.subtitle_languages.split(",") if part.strip()]
+
+    @property
+    def admin_usernames(self) -> set[str]:
+        return {part.strip().lower() for part in self.admin_users.split(",") if part.strip()}
 
     @property
     def direct_download_limit_bytes(self) -> int:

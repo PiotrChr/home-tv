@@ -38,6 +38,10 @@ const state = {
   startFreshPlayback: false,
   seekingPlayback: false,
   fullscreenControlsTimer: null,
+  musicQueueSearchQuery: "",
+  musicQueueSearchResults: [],
+  musicQueueSearchStatus: "",
+  musicQueueSearchToken: 0,
   musicQueue: {
     items: [],
     originalItems: [],
@@ -49,6 +53,7 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 let activeTooltipTarget = null;
+const debouncedMusicQueueSearch = debounce(searchMusicQueueTracks, 240);
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -131,6 +136,7 @@ function parseAppRoute(pathname = window.location.pathname) {
       ? { ...route, view: "user-profile", title: "Profile", profileUserId: Number(detail) || null }
       : { ...route, view: "people", title: "People" };
   }
+  if (section === "notifications") return { ...route, view: "notifications", title: "Notifications" };
   if (section === "settings") return { ...route, view: "settings", title: "Settings" };
   if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
   return route;
@@ -165,6 +171,7 @@ function routeForState() {
   if (state.view === "lists") return state.activeListId ? `/lists/${state.activeListId}` : "/lists";
   if (state.view === "people") return "/people";
   if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
+  if (state.view === "notifications") return "/notifications";
   if (state.view === "settings") return "/settings";
   if (state.view === "downloads") return "/imports";
   return "/";
@@ -182,7 +189,8 @@ function syncActiveNav() {
   let selector = `.nav[data-view="${state.view}"]`;
   if (state.view === "library") selector = `.nav[data-kind="${state.kind}"]`;
   if (state.view === "user-profile") selector = '.nav[data-view="people"]';
-  const button = document.querySelector(selector);
+  if (state.view === "notifications") selector = "";
+  const button = selector ? document.querySelector(selector) : null;
   if (button) button.classList.add("active");
 }
 
@@ -335,6 +343,8 @@ function bindEvents() {
   });
   el("notification-bell").addEventListener("click", toggleNotificationPanel);
   el("mark-notifications-read").addEventListener("click", markNotificationsRead);
+  el("mark-page-notifications-read").addEventListener("click", markNotificationsRead);
+  el("all-notifications-link").addEventListener("click", showNotificationsPage);
   document.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
     if (!event.target.closest("#notification-panel") && !event.target.closest("#notification-bell")) {
@@ -349,6 +359,10 @@ function bindEvents() {
   });
   document.querySelectorAll(".nav").forEach((button) => {
     button.addEventListener("click", async () => {
+      if (button.dataset.adminOnly && !isAdmin()) {
+        showToast("Admin access required", "Imports and scans are only available to admins.");
+        return;
+      }
       activateNav(button);
       state.view = button.dataset.view || "library";
       state.kind = button.dataset.kind || "all";
@@ -386,7 +400,13 @@ function bindEvents() {
     debouncedPeopleSearch();
   });
   el("profile-back").addEventListener("click", showPeoplePage);
-  el("scan").addEventListener("click", () => runLibraryJob("/api/libraries/scan", "Scan complete"));
+  el("scan").addEventListener("click", () => {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Scanning is only available to admins.");
+      return;
+    }
+    runLibraryJob("/api/libraries/scan", "Scan complete");
+  });
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
   el("lists-page-form").addEventListener("submit", createListFromListsPage);
@@ -514,7 +534,18 @@ function showAuth() {
 function showApp() {
   el("auth").classList.add("hidden");
   el("app").classList.remove("hidden");
-  el("signed-in").textContent = state.user?.username || "";
+  el("signed-in").textContent = [state.user?.username, state.user?.role === "admin" ? "admin" : ""].filter(Boolean).join(" · ");
+  applyRoleUi();
+}
+
+function isAdmin() {
+  return state.user?.role === "admin";
+}
+
+function applyRoleUi() {
+  document.querySelectorAll("[data-admin-only]").forEach((node) => {
+    node.classList.toggle("hidden", !isAdmin());
+  });
 }
 
 function restoreSidebarState() {
@@ -760,11 +791,13 @@ function renderSidebarCounts() {
 
 async function loadNotifications(options = {}) {
   const previousUnread = state.unreadNotifications;
-  const data = await api("/api/notifications");
+  const params = new URLSearchParams({ limit: String(options.limit || 60) });
+  const data = await api(`/api/notifications?${params}`);
   state.notifications = data.items || [];
   state.unreadNotifications = Number(data.unread_count || 0);
   state.sidebarCounts.notifications = state.unreadNotifications;
   renderNotifications();
+  if (state.view === "notifications") renderNotificationsPage();
   renderSidebarCounts();
   if (!options.silent && state.unreadNotifications > previousUnread) {
     const newest = state.notifications.find((item) => !item.read);
@@ -808,19 +841,60 @@ function renderNotifications() {
     ? `${pluralize(state.unreadNotifications, "unread event")}`
     : "Everything is read";
   el("mark-notifications-read").disabled = state.unreadNotifications <= 0;
+  for (const notification of notifications.slice(0, 5)) {
+    list.appendChild(notificationRow(notification));
+  }
+  icons();
+}
+
+function notificationRow(notification) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = `notification-row ${notification.read ? "" : "unread"}`;
+  row.innerHTML = `
+    <span class="notification-icon"><i data-lucide="${notificationIcon(notification.event_type)}"></i></span>
+    <span>
+      <strong>${escapeHtml(notification.title)}</strong>
+      <small>${escapeHtml([notification.body, formatDate(notification.created_at)].filter(Boolean).join(" · "))}</small>
+    </span>
+  `;
+  row.addEventListener("click", () => openNotification(notification));
+  return row;
+}
+
+async function showNotificationsPage() {
+  closeNotificationPanel();
+  state.view = "notifications";
+  state.kind = "all";
+  state.filters = {};
+  state.query = "";
+  state.activeListId = null;
+  state.activeSeriesTitle = null;
+  state.profileUserId = null;
+  clearHeaderSearch();
+  syncActiveNav();
+  el("view-title").textContent = "Notifications";
+  updateRoute();
+  await loadCurrentView();
+}
+
+async function loadNotificationsPage() {
+  await loadNotifications({ silent: true, limit: 100 });
+  renderNotificationsPage();
+}
+
+function renderNotificationsPage() {
+  const list = el("notifications-page-list");
+  if (!list) return;
+  const notifications = state.notifications || [];
+  list.innerHTML = "";
+  el("notifications-page-empty").classList.toggle("hidden", notifications.length > 0);
+  el("notifications-page-summary").textContent = state.unreadNotifications
+    ? `${pluralize(state.unreadNotifications, "unread event")}`
+    : "Everything is read";
+  el("mark-page-notifications-read").disabled = state.unreadNotifications <= 0;
   for (const notification of notifications) {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.className = `notification-row ${notification.read ? "" : "unread"}`;
-    row.innerHTML = `
-      <span class="notification-icon"><i data-lucide="${notificationIcon(notification.event_type)}"></i></span>
-      <span>
-        <strong>${escapeHtml(notification.title)}</strong>
-        <small>${escapeHtml([notification.body, formatDate(notification.created_at)].filter(Boolean).join(" · "))}</small>
-      </span>
-    `;
-    row.addEventListener("click", () => openNotification(notification));
-    list.appendChild(row);
+    list.appendChild(notificationRow(notification));
   }
   icons();
 }
@@ -848,6 +922,7 @@ async function openNotification(notification) {
     state.view = "people";
     state.kind = "all";
     el("view-title").textContent = "People";
+    updateRoute();
     await loadCurrentView();
   } else if (metadata.list_id) {
     await showListsPage(metadata.list_id);
@@ -880,8 +955,24 @@ function notificationTypeLabel(type) {
 async function loadCurrentView() {
   hideViews();
   if (state.view === "downloads") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Imports are only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
     el("downloads-view").classList.remove("hidden");
     await loadDownloads();
+    return;
+  }
+  if (state.view === "notifications") {
+    el("notifications-view").classList.remove("hidden");
+    await loadNotificationsPage();
     return;
   }
   if (state.view === "catalog") {
@@ -935,6 +1026,7 @@ function hideViews() {
     "people-view",
     "user-profile-view",
     "settings-view",
+    "notifications-view",
   ].forEach((id) => {
     el(id).classList.add("hidden");
   });
@@ -944,18 +1036,22 @@ async function loadDashboard() {
   return withLoading("Loading dashboard", async () => {
     const dashboard = await api("/api/dashboard");
     const mediaStats = dashboard.stats.media || {};
+    const storageStats = dashboard.stats.storage || {};
     el("dashboard-summary").innerHTML = `
       <div class="metric"><strong>${mediaStats.movie || 0}</strong><span>Movies</span></div>
       <div class="metric"><strong>${mediaStats.tv || 0}</strong><span>Episodes</span></div>
       <div class="metric"><strong>${mediaStats.music || 0}</strong><span>Tracks</span></div>
+      <div class="metric"><strong>${formatBytes(storageStats.movie || 0)}</strong><span>Movie storage</span></div>
+      <div class="metric"><strong>${formatBytes(storageStats.tv || 0)}</strong><span>Series storage</span></div>
+      <div class="metric"><strong>${formatBytes(storageStats.music || 0)}</strong><span>Music storage</span></div>
       <div class="metric"><strong>${dashboard.stats.completed || 0}</strong><span>Completed</span></div>
     `;
-    renderMediaList("continue-grid", "continue-empty", dashboard.continue_watching || []);
+    renderMediaList("continue-grid", "continue-empty", dashboard.resume_items || dashboard.continue_watching || []);
     renderMediaList("new-movies-grid", "new-movies-empty", dashboard.new_movies || []);
     renderMediaList("recent-grid", "recent-empty", dashboard.recently_watched || []);
     state.lists = dashboard.lists || [];
     renderDashboardLists(state.lists);
-    state.currentPlayback = dashboard.current_playback || null;
+    state.currentPlayback = dashboard.now_playing || dashboard.current_playback || null;
     renderResumeSurfaces(state.currentPlayback);
     loadSidebarCounts().catch(() => {});
   });
@@ -2834,6 +2930,7 @@ async function loadSeries() {
     grid.innerHTML = "";
     el("series-empty").classList.toggle("hidden", data.items.length > 0);
     el("series-detail").classList.add("hidden");
+    el("series-view").classList.remove("has-detail");
     for (const show of data.items) {
       const card = interactiveCard(() => openSeries(show.show_title));
       card.innerHTML = `
@@ -2871,6 +2968,7 @@ async function openSeries(showTitle, options = {}) {
   return withLoading("Loading episodes", async () => {
     const data = await api(`/api/series/${encodeURIComponent(showTitle)}`);
     const detail = el("series-detail");
+    el("series-view").classList.add("has-detail");
     detail.classList.remove("hidden");
     detail.innerHTML = `
       <div class="collection-detail-hero">
@@ -3542,6 +3640,132 @@ function toggleSubtitleTools(visible) {
   });
 }
 
+function resetMusicQueueSearch() {
+  state.musicQueueSearchQuery = "";
+  state.musicQueueSearchResults = [];
+  state.musicQueueSearchStatus = "";
+  state.musicQueueSearchToken += 1;
+}
+
+function musicQueueTrackMeta(track) {
+  return [track.artist, track.album, track.year].filter(Boolean).join(" · ");
+}
+
+function musicQueueSearchMarkup() {
+  return `
+    <div class="queue-search">
+      <label class="search queue-search-input">
+        <i data-lucide="search"></i>
+        <input id="music-queue-search" value="${escapeHtml(state.musicQueueSearchQuery)}" placeholder="Add track to queue" autocomplete="off" />
+      </label>
+      <div id="music-queue-search-results" class="queue-search-results"></div>
+    </div>
+  `;
+}
+
+function renderMusicQueueSearchResults() {
+  const container = el("music-queue-search-results");
+  if (!container) return;
+  const query = state.musicQueueSearchQuery.trim();
+  if (!query) {
+    container.innerHTML = "";
+    return;
+  }
+  if (query.length < 2) {
+    container.innerHTML = '<div class="queue-search-state">Type at least 2 characters.</div>';
+    return;
+  }
+  if (state.musicQueueSearchStatus === "loading") {
+    container.innerHTML = '<div class="queue-search-state"><i data-lucide="loader-2"></i><span>Searching music...</span></div>';
+    icons();
+    return;
+  }
+  if (state.musicQueueSearchStatus === "error") {
+    container.innerHTML = '<div class="queue-search-state error-state">Search failed.</div>';
+    return;
+  }
+  if (!state.musicQueueSearchResults.length) {
+    container.innerHTML = '<div class="queue-search-state">No matching tracks.</div>';
+    return;
+  }
+  const queuedIds = new Set(state.musicQueue.items.map((track) => track.id));
+  container.innerHTML = state.musicQueueSearchResults.map((track) => {
+    const queued = queuedIds.has(track.id);
+    return `
+      <button type="button" class="queue-search-result ${queued ? "queued" : ""}" data-id="${track.id}">
+        <span class="queue-search-copy">
+          <strong>${escapeHtml(displayTitle(track))}</strong>
+          <small>${escapeHtml(musicQueueTrackMeta(track))}</small>
+        </span>
+        <span class="queue-search-action"><i data-lucide="${queued ? "check" : "plus"}"></i></span>
+      </button>
+    `;
+  }).join("");
+  container.querySelectorAll(".queue-search-result").forEach((button) => {
+    button.addEventListener("click", () => {
+      const track = state.musicQueueSearchResults.find((item) => String(item.id) === button.dataset.id);
+      if (track) appendTrackToMusicQueue(track);
+    });
+  });
+  icons();
+}
+
+function handleMusicQueueSearchInput(event) {
+  state.musicQueueSearchQuery = event.target.value;
+  state.musicQueueSearchResults = [];
+  state.musicQueueSearchToken += 1;
+  const query = state.musicQueueSearchQuery.trim();
+  if (!query || query.length < 2) {
+    state.musicQueueSearchStatus = query ? "short" : "";
+    renderMusicQueueSearchResults();
+    return;
+  }
+  state.musicQueueSearchStatus = "loading";
+  renderMusicQueueSearchResults();
+  debouncedMusicQueueSearch(state.musicQueueSearchToken);
+}
+
+async function searchMusicQueueTracks(token) {
+  const query = state.musicQueueSearchQuery.trim();
+  if (query.length < 2) return;
+  try {
+    const params = new URLSearchParams({ kind: "music", q: query, limit: "12" });
+    const data = await api(`/api/media?${params}`);
+    if (token !== state.musicQueueSearchToken) return;
+    state.musicQueueSearchResults = musicTracks(data.items || []);
+    state.musicQueueSearchStatus = "ready";
+  } catch (_) {
+    if (token !== state.musicQueueSearchToken) return;
+    state.musicQueueSearchResults = [];
+    state.musicQueueSearchStatus = "error";
+  }
+  renderMusicQueueSearchResults();
+}
+
+function appendTrackToMusicQueue(track) {
+  if (!track?.id || track.kind !== "music") return;
+  if (state.musicQueue.items.some((item) => item.id === track.id)) {
+    showToast("Already in queue", displayTitle(track));
+    renderMusicQueueSearchResults();
+    return;
+  }
+  if (!state.musicQueue.items.length && state.selected?.kind === "music") {
+    state.musicQueue.items = [state.selected];
+    state.musicQueue.originalItems = [state.selected];
+    state.musicQueue.index = 0;
+    state.musicQueue.source = state.selected.album || state.selected.artist || "Music";
+  }
+  state.musicQueue.items.push(track);
+  if (!state.musicQueue.originalItems.some((item) => item.id === track.id)) {
+    state.musicQueue.originalItems.push(track);
+  }
+  if (state.musicQueue.index < 0) state.musicQueue.index = 0;
+  if (!state.musicQueue.source) state.musicQueue.source = "Queue";
+  resetMusicQueueSearch();
+  renderMusicPlayerControls();
+  showToast("Added to queue", displayTitle(track));
+}
+
 function renderMusicPlayerControls() {
   const isMusic = state.selected?.kind === "music";
   const controls = el("music-player-controls");
@@ -3569,8 +3793,14 @@ function renderMusicPlayerControls() {
       <h4>Queue</h4>
       <small>${escapeHtml(state.musicQueue.source || pluralize(state.musicQueue.items.length, "track"))}</small>
     </div>
+    ${musicQueueSearchMarkup()}
     <div class="queue-list">${rows || '<div class="muted-row">No queued tracks.</div>'}</div>
   `;
+  const searchInput = el("music-queue-search");
+  if (searchInput) {
+    searchInput.addEventListener("input", handleMusicQueueSearchInput);
+  }
+  renderMusicQueueSearchResults();
   panel.querySelectorAll(".queue-row").forEach((button) => {
     button.addEventListener("click", () => {
       playMusicQueueIndex(Number(button.dataset.index || 0));
@@ -3850,6 +4080,7 @@ async function closePlayer() {
   state.currentPlayback = null;
   state.startFreshPlayback = false;
   state.musicQueue = { items: [], originalItems: [], index: -1, shuffle: false, source: "" };
+  resetMusicQueueSearch();
   renderMusicPlayerControls();
   updateCustomPlayerBar();
   toggleSubtitleTools(true);
