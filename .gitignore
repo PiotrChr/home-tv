@@ -16,3 +16,4 @@ dist/
 build/
 coverage.xml
 htmlcov/
+docs/media/narration/generated/*.wav
