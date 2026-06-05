@@ -4031,9 +4031,11 @@ function renderMusicPlayerControls() {
   const controls = el("music-player-controls");
   const panel = el("music-queue-panel");
   const detailsPanel = panel.closest(".details-panel");
+  const playerDialog = el("player-dialog");
   controls.classList.toggle("hidden", !isMusic);
   panel.classList.toggle("hidden", !isMusic);
   if (detailsPanel) detailsPanel.classList.toggle("music-sidebar-active", isMusic);
+  if (playerDialog) playerDialog.classList.toggle("music-player-active", isMusic);
   if (!isMusic) {
     panel.innerHTML = "";
     return;
