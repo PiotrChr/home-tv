@@ -1591,9 +1591,10 @@ nav {
   align-items: center;
   min-height: 46px;
   padding: 8px 10px;
-  border: 1px solid rgba(63, 79, 85, 0.58);
+  border-bottom: 1px solid rgba(63, 79, 85, 0.58);
   border-radius: 6px;
-  background: #15191b;
+  font-size: 12px;
+  font-weight: 200;
 }
 
 .metrics-row.two-col {
@@ -1634,6 +1635,7 @@ nav {
 
 .catalog-section-heading h3 {
   margin: 0;
+  margin-top: 10px;
 }
 
 .catalog-section-heading p {
@@ -1812,6 +1814,7 @@ nav {
   color: var(--text);
   text-align: left;
   padding: 8px 10px;
+  font-weight: 200;
 }
 
 .member-row[role="button"] {
@@ -1844,13 +1847,13 @@ nav {
 }
 
 .member-copy strong {
-  font-size: 15px;
+  font-size: 12px;
   line-height: 1.15;
 }
 
 .member-copy small {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 10px;
   margin-top: 3px;
 }
 

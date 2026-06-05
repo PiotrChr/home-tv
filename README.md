@@ -9,6 +9,22 @@ direct HTTP(S) imports for media you are allowed to use.
 It is intentionally not a torrent or piracy automation tool. Magnet links and
 `.torrent` inputs are rejected.
 
+## Preview
+
+The screenshots below were captured from a live Home TV deployment with a real
+library connected.
+
+![Dashboard](docs/media/screenshots/01-dashboard.png)
+
+![Movie recap](docs/media/screenshots/03-movie-recap.png)
+
+![Music albums and queue](docs/media/screenshots/06-music-album-queue.png)
+
+![Admin metrics](docs/media/screenshots/12-metrics.png)
+
+More rollout screenshots are available in
+[`docs/media/screenshots`](docs/media/screenshots).
+
 ## Local run
 
 ```bash
