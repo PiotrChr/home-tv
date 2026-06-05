@@ -9,6 +9,7 @@
   --accent: #52b788;
   --accent-2: #f2b84b;
   --danger: #ff6b6b;
+  --topbar-control-size: 48px;
 }
 
 * {
@@ -363,7 +364,7 @@ nav {
 
 .topbar-actions {
   display: flex;
-  align-items: end;
+  align-items: center;
   justify-content: flex-end;
   gap: 10px;
   min-width: 0;
@@ -372,8 +373,8 @@ nav {
 
 .topbar-icon-action,
 .notification-bell {
-  width: 44px;
-  min-height: 44px;
+  width: var(--topbar-control-size);
+  min-height: var(--topbar-control-size);
 }
 
 .topbar-icon-action.is-loading svg {
@@ -436,9 +437,9 @@ nav {
 
 .notification-bell {
   position: relative;
-  width: 44px;
-  min-height: 44px;
-  flex: 0 0 auto;
+  width: var(--topbar-control-size);
+  min-height: var(--topbar-control-size);
+  flex: 0 0 var(--topbar-control-size);
 }
 
 .notification-count {
@@ -557,13 +558,15 @@ nav {
 .search svg {
   position: absolute;
   left: 12px;
-  bottom: 11px;
+  top: 50%;
+  transform: translateY(-50%);
   width: 18px;
   height: 18px;
   color: var(--muted);
 }
 
 .search input {
+  min-height: var(--topbar-control-size);
   width: 100%;
   padding-left: 38px;
 }
@@ -2147,8 +2150,9 @@ nav {
 }
 
 .topbar .icon-button {
-  width: 44px;
-  flex: 0 0 44px;
+  width: var(--topbar-control-size);
+  min-height: var(--topbar-control-size);
+  flex: 0 0 var(--topbar-control-size);
 }
 
 .player-stage {
