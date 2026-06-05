@@ -480,7 +480,10 @@ nav {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #101314;
-  box-shadow: 0 22px 70px rgba(0, 0, 0, 0.45);
+  box-shadow:
+    inset 0 18px 20px -28px rgba(0, 0, 0, 0.9),
+    inset 0 -24px 22px -30px rgba(0, 0, 0, 0.95),
+    0 22px 70px rgba(0, 0, 0, 0.45);
   padding: 14px;
 }
 
@@ -592,7 +595,10 @@ nav {
   border: 1px solid rgba(82, 102, 109, 0.72);
   border-radius: 8px;
   background: #101314;
-  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.48);
+  box-shadow:
+    inset 0 18px 20px -28px rgba(0, 0, 0, 0.9),
+    inset 0 -24px 22px -30px rgba(0, 0, 0, 0.95),
+    0 24px 72px rgba(0, 0, 0, 0.48);
   padding: 10px;
 }
 
@@ -2418,22 +2424,31 @@ video {
   border-left: 1px solid var(--line);
   padding: 16px;
   background: var(--panel);
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
+  min-height: 0;
 }
 
 .details-panel h4 {
   margin: 0;
 }
 
+.details-panel.music-sidebar-active {
+  overflow: hidden;
+}
+
 .music-queue-panel {
-  display: grid;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   gap: 10px;
+  min-height: 0;
 }
 
 .queue-search {
   display: grid;
+  flex: 0 0 auto;
   gap: 8px;
 }
 
@@ -2449,33 +2464,54 @@ video {
 .queue-search-results {
   display: grid;
   gap: 6px;
-  max-height: 190px;
+  max-height: 238px;
   overflow: auto;
 }
 
 .queue-search-result {
   width: 100%;
-  min-height: 46px;
+  min-height: 38px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 30px;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   align-items: center;
   justify-content: stretch;
-  padding: 7px 8px;
-  border-color: rgba(63, 79, 85, 0.68);
+  padding: 5px 7px;
+  border: 1px solid rgba(63, 79, 85, 0.68);
+  border-radius: 8px;
   background: #151a1c;
   text-align: left;
 }
 
 .queue-search-result:hover,
-.queue-search-result:focus-visible {
+.queue-search-result:focus-within {
   border-color: rgba(82, 183, 136, 0.82);
   background: #1a2521;
-  outline: none;
 }
 
 .queue-search-result.queued {
   color: var(--accent);
+}
+
+.queue-search-main {
+  min-width: 0;
+  min-height: 0;
+  justify-content: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.queue-search-main:hover,
+.queue-search-main:focus-visible {
+  border-color: transparent;
+  background: transparent;
+}
+
+.queue-search-main:disabled {
+  cursor: default;
+  opacity: 1;
 }
 
 .queue-search-copy {
@@ -2491,19 +2527,26 @@ video {
 }
 
 .queue-search-copy strong {
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.15;
 }
 
 .queue-search-copy small {
   margin-top: 3px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
+}
+
+.queue-search-actions {
+  display: flex;
+  gap: 5px;
 }
 
 .queue-search-action {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
   border-radius: 7px;
   display: grid;
   place-items: center;
@@ -2511,9 +2554,10 @@ video {
   color: var(--text);
 }
 
-.queue-search-result.queued .queue-search-action {
+.queue-search-action.queued {
   background: #1e332a;
   color: var(--accent);
+  cursor: default;
 }
 
 .queue-search-action svg {
@@ -2558,9 +2602,48 @@ video {
 
 .queue-list {
   display: grid;
+  flex: 1 1 auto;
   gap: 6px;
-  max-height: 260px;
+  align-content: start;
+  min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.notification-panel,
+.global-search-panel,
+.collection-detail,
+.list-preview,
+.queue-search-results,
+.queue-list,
+#subtitle-list,
+#subtitle-results {
+  scrollbar-width: none;
+}
+
+.collection-detail,
+.list-preview,
+.queue-search-results,
+.queue-list,
+#subtitle-list,
+#subtitle-results {
+  box-shadow:
+    inset 0 18px 18px -26px rgba(0, 0, 0, 0.82),
+    inset 0 -22px 20px -28px rgba(0, 0, 0, 0.9);
+}
+
+.notification-panel::-webkit-scrollbar,
+.global-search-panel::-webkit-scrollbar,
+.collection-detail::-webkit-scrollbar,
+.list-preview::-webkit-scrollbar,
+.queue-search-results::-webkit-scrollbar,
+.queue-list::-webkit-scrollbar {
+  display: none;
+}
+
+#subtitle-list::-webkit-scrollbar,
+#subtitle-results::-webkit-scrollbar {
+  display: none;
 }
 
 .queue-row {

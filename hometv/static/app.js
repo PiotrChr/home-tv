@@ -3933,22 +3933,38 @@ function renderMusicQueueSearchResults() {
     return;
   }
   const queuedIds = new Set(state.musicQueue.items.map((track) => track.id));
-  container.innerHTML = state.musicQueueSearchResults.map((track) => {
+  const results = state.musicQueueSearchResults.slice(0, 5);
+  container.innerHTML = results.map((track) => {
     const queued = queuedIds.has(track.id);
     return `
-      <button type="button" class="queue-search-result ${queued ? "queued" : ""}" data-id="${track.id}">
-        <span class="queue-search-copy">
-          <strong>${escapeHtml(displayTitle(track))}</strong>
-          <small>${escapeHtml(musicQueueTrackMeta(track))}</small>
+      <div class="queue-search-result ${queued ? "queued" : ""}" data-id="${track.id}">
+        <button type="button" class="queue-search-main" data-action="queue" ${queued ? "disabled" : ""}>
+          <span class="queue-search-copy">
+            <strong>${escapeHtml(displayTitle(track))}</strong>
+            <small>${escapeHtml(musicQueueTrackMeta(track))}</small>
+          </span>
+        </button>
+        <span class="queue-search-actions">
+          <button type="button" class="queue-search-action" data-action="list" title="Manage lists" aria-label="Manage lists for ${escapeHtml(displayTitle(track))}">
+            <i data-lucide="list-plus"></i>
+          </button>
+          <button type="button" class="queue-search-action ${queued ? "queued" : ""}" data-action="queue" ${queued ? "disabled" : ""} title="${queued ? "Already in queue" : "Add to queue"}" aria-label="${queued ? "Already in queue" : `Add ${escapeHtml(displayTitle(track))} to queue`}">
+            <i data-lucide="${queued ? "check" : "plus"}"></i>
+          </button>
         </span>
-        <span class="queue-search-action"><i data-lucide="${queued ? "check" : "plus"}"></i></span>
-      </button>
+      </div>
     `;
   }).join("");
-  container.querySelectorAll(".queue-search-result").forEach((button) => {
+  container.querySelectorAll('[data-action="queue"]').forEach((button) => {
     button.addEventListener("click", () => {
-      const track = state.musicQueueSearchResults.find((item) => String(item.id) === button.dataset.id);
+      const track = results.find((item) => String(item.id) === button.closest(".queue-search-result")?.dataset.id);
       if (track) appendTrackToMusicQueue(track);
+    });
+  });
+  container.querySelectorAll('[data-action="list"]').forEach((button) => {
+    button.addEventListener("click", () => {
+      const track = results.find((item) => String(item.id) === button.closest(".queue-search-result")?.dataset.id);
+      if (track) openListDialog(mediaListPayload(track));
     });
   });
   icons();
@@ -3973,10 +3989,10 @@ async function searchMusicQueueTracks(token) {
   const query = state.musicQueueSearchQuery.trim();
   if (query.length < 2) return;
   try {
-    const params = new URLSearchParams({ kind: "music", q: query, limit: "12" });
+    const params = new URLSearchParams({ kind: "music", q: query, limit: "5" });
     const data = await api(`/api/media?${params}`);
     if (token !== state.musicQueueSearchToken) return;
-    state.musicQueueSearchResults = musicTracks(data.items || []);
+    state.musicQueueSearchResults = musicTracks(data.items || []).slice(0, 5);
     state.musicQueueSearchStatus = "ready";
   } catch (_) {
     if (token !== state.musicQueueSearchToken) return;
@@ -4014,8 +4030,10 @@ function renderMusicPlayerControls() {
   const isMusic = state.selected?.kind === "music";
   const controls = el("music-player-controls");
   const panel = el("music-queue-panel");
+  const detailsPanel = panel.closest(".details-panel");
   controls.classList.toggle("hidden", !isMusic);
   panel.classList.toggle("hidden", !isMusic);
+  if (detailsPanel) detailsPanel.classList.toggle("music-sidebar-active", isMusic);
   if (!isMusic) {
     panel.innerHTML = "";
     return;
