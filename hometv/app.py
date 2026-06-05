@@ -29,6 +29,7 @@ from .media import (
     media_rows_to_dicts,
     music_disc_number_from_path,
     music_track_order,
+    normalize_sort_title,
     probe_media,
     repair_catalog_metadata,
     upsert_subtitle,
@@ -343,7 +344,15 @@ def series_summary(conn: sqlite3.Connection, show_title: str) -> dict[str, Any]:
 
 
 def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
+    query = " ".join(query.strip().split())
     like = f"%{query}%"
+    folded = query.lower()
+    sort_query = normalize_sort_title(query)
+    title_prefix = f"{folded}%"
+    sort_prefix = f"{sort_query}%"
+    title_word_prefix = f"% {folded}%"
+    sort_word_prefix = f"% {sort_query}%"
+    contains = f"%{folded}%"
     media_rows = conn.execute(
         """
         SELECT *
@@ -359,7 +368,16 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
                AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR genres LIKE ? OR tags LIKE ? OR collections LIKE ?)
              )
            )
-         ORDER BY CASE kind
+         ORDER BY CASE
+                    WHEN lower(COALESCE(title, '')) = ? OR lower(COALESCE(sort_title, '')) = ? THEN 0
+                    WHEN lower(COALESCE(title, '')) LIKE ? OR lower(COALESCE(sort_title, '')) LIKE ? THEN 1
+                    WHEN lower(COALESCE(title, '')) LIKE ? OR lower(COALESCE(sort_title, '')) LIKE ? THEN 2
+                    WHEN kind = 'tv' AND lower(COALESCE(show_title, '')) LIKE ? THEN 3
+                    WHEN kind = 'tv' AND lower(COALESCE(episode_title, '')) LIKE ? THEN 4
+                    WHEN kind = 'music' AND (lower(COALESCE(album, '')) LIKE ? OR lower(COALESCE(artist, '')) LIKE ?) THEN 5
+                    ELSE 6
+                  END,
+                  CASE kind
                     WHEN 'movie' THEN 0
                     WHEN 'video' THEN 1
                     WHEN 'tv' THEN 2
@@ -370,7 +388,29 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
                   title
          LIMIT ?
         """,
-        (like, like, like, like, like, like, like, like, like, like, limit),
+        (
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            folded,
+            sort_query,
+            title_prefix,
+            sort_prefix,
+            title_word_prefix,
+            sort_word_prefix,
+            contains,
+            contains,
+            contains,
+            contains,
+            limit,
+        ),
     ).fetchall()
     media_results = [
         {
@@ -1901,7 +1941,7 @@ def add_list_item(list_id: int, payload: UserListItemRequest, user: User, conn: 
 
 
 @app.delete("/api/lists/{list_id}/items/{item_id}")
-def remove_list_item(list_id: int, item_id: int, user: User, conn: Db) -> dict[str, str]:
+def remove_list_item(list_id: int, item_id: int, user: User, conn: Db) -> dict[str, Any]:
     list_row = get_user_list(conn, int(user["id"]), list_id)
     item_row = conn.execute(f"{LIST_ITEM_SELECT} WHERE i.list_id = ? AND i.id = ?", (list_id, item_id)).fetchone()
     if not item_row:
@@ -1921,7 +1961,12 @@ def remove_list_item(list_id: int, item_id: int, user: User, conn: Db) -> dict[s
     )
     conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (utcnow(), list_id))
     conn.commit()
-    return {"status": "ok"}
+    list_row = get_user_list(conn, int(user["id"]), list_id)
+    return {
+        "status": "ok",
+        "item": item,
+        "list": serialize_user_list(conn, list_row, preview_limit=6),
+    }
 
 
 def counter_rows(counter: Counter[str], limit: int = 100) -> list[dict[str, Any]]:

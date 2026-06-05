@@ -1413,8 +1413,8 @@ function listDetailRow(list, item) {
 }
 
 async function removeListItem(listId, itemId) {
-  await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
-  showToast("Removed from list");
+  const result = await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
+  showToast(listMutationTitle("Removed", result.list), listMutationDetail(result.item));
   await refreshListsAfterMutation();
   await loadSidebarCounts();
   await loadNotifications({ silent: true });
@@ -1451,6 +1451,22 @@ function listKindLabel(kind) {
     listening: "Listening list",
     custom: "Custom list",
   }[kind] || "List";
+}
+
+function listMutationTitle(action, list) {
+  const listName = list?.name || "list";
+  return `${action} ${action === "Added" ? "to" : "from"} ${listName}`;
+}
+
+function listMutationDetail(item, fallback = {}) {
+  const isSeries = item?.item_type === "series" || fallback.item_type === "series";
+  if (isSeries) {
+    const series = item?.series || fallback;
+    const subtitle = item?.series ? seriesMetaLine(series) : fallback.subtitle;
+    return [series.show_title || fallback.title, subtitle].filter(Boolean).join(" · ");
+  }
+  const media = item?.media || fallback;
+  return [displayTitle(media) || fallback.title, item?.media ? metaLine(media) : fallback.subtitle].filter(Boolean).join(" · ");
 }
 
 function isDefaultList(list) {
@@ -1557,12 +1573,12 @@ async function addPendingItemToList(listId, button = null) {
   if (button) button.disabled = true;
   el("list-dialog-status").textContent = "Saving...";
   try {
-    await api(`/api/lists/${listId}/items`, {
+    const result = await api(`/api/lists/${listId}/items`, {
       method: "POST",
       body: JSON.stringify(body),
     });
     el("list-dialog-status").textContent = "Added";
-    showToast("Added to list");
+    showToast(listMutationTitle("Added", result.list), listMutationDetail(result.item, payload));
     await refreshListsAfterMutation();
     await loadListMemberships(payload);
     renderListOptions();
@@ -1584,9 +1600,9 @@ async function removePendingItemFromList(listId, itemId, button = null) {
   if (button) button.disabled = true;
   el("list-dialog-status").textContent = "Removing...";
   try {
-    await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
+    const result = await api(`/api/lists/${listId}/items/${itemId}`, { method: "DELETE" });
     el("list-dialog-status").textContent = "Removed";
-    showToast("Removed from list");
+    showToast(listMutationTitle("Removed", result.list), listMutationDetail(result.item, payload));
     await refreshListsAfterMutation();
     await loadListMemberships(payload);
     renderListOptions();
@@ -2795,6 +2811,7 @@ function trackRow(track, index, queueItems = null, source = "") {
   row.setAttribute("role", "button");
   const trackNumber = String(track.track || index + 1).padStart(2, "0");
   const indexLabel = track.display_disc && track.disc_number ? `D${track.disc_number} · ${trackNumber}` : trackNumber;
+  const playTrack = () => startMusicQueue(queueItems || [track], index, false, source || track.album || track.artist || "Music");
   row.innerHTML = `
     <span class="member-index">${escapeHtml(indexLabel)}</span>
     <span class="member-copy">
@@ -2802,24 +2819,31 @@ function trackRow(track, index, queueItems = null, source = "") {
       <small>${escapeHtml(track.duration_seconds ? formatDuration(track.duration_seconds) : metaLine(track))}</small>
     </span>
     <span class="member-actions">
-      <button type="button" class="icon-button" title="Add to list" aria-label="Add ${escapeHtml(track.title)} to list">
+      <button type="button" class="icon-button" data-action="list" title="Add to list" aria-label="Add ${escapeHtml(track.title)} to list">
         <i data-lucide="list-plus"></i>
       </button>
-      <i data-lucide="play"></i>
+      <button type="button" class="icon-button" data-action="play" title="Play track" aria-label="Play ${escapeHtml(track.title)}">
+        <i data-lucide="play"></i>
+      </button>
     </span>
   `;
   row.addEventListener("click", (event) => {
     if (event.target instanceof Element && event.target.closest("button")) return;
-    startMusicQueue(queueItems || [track], index, false, source || track.album || track.artist || "Music");
+    playTrack();
   });
   row.addEventListener("keydown", (event) => {
+    if (event.target instanceof Element && event.target.closest("button")) return;
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    startMusicQueue(queueItems || [track], index, false, source || track.album || track.artist || "Music");
+    playTrack();
   });
-  row.querySelector("button").addEventListener("click", (event) => {
+  row.querySelector('[data-action="list"]').addEventListener("click", (event) => {
     event.stopPropagation();
     openListDialog(mediaListPayload(track));
+  });
+  row.querySelector('[data-action="play"]').addEventListener("click", (event) => {
+    event.stopPropagation();
+    playTrack();
   });
   return row;
 }
@@ -2980,15 +3004,11 @@ async function openSeries(showTitle, options = {}) {
           <h3>${escapeHtml(data.show_title)}</h3>
           <p>${escapeHtml(seriesMetaLine(data))}</p>
           <div class="collection-actions">
-            <button type="button" data-action="add"><i data-lucide="list-plus"></i><span>Add series</span></button>
             <button type="button" data-action="recommend"><i data-lucide="send"></i><span>Recommend</span></button>
           </div>
         </div>
       </div>
     `;
-    detail.querySelector('[data-action="add"]').addEventListener("click", () => {
-      openListDialog(seriesListPayload(data));
-    });
     detail.querySelector('[data-action="recommend"]').addEventListener("click", () => {
       openRecommendDialog(seriesRecommendationPayload(data));
     });
@@ -3009,18 +3029,45 @@ async function openSeries(showTitle, options = {}) {
 }
 
 function episodeRow(episode) {
-  const row = document.createElement("button");
-  row.type = "button";
+  const row = document.createElement("div");
   row.className = "member-row episode-row";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  const title = episode.episode_title || episode.title || "Episode";
+  const playEpisode = () => openPlayer(episode.id);
   row.innerHTML = `
     <span class="member-index">${escapeHtml(formatEpisodeCode(episode))}</span>
     <span class="member-copy">
-      <strong>${escapeHtml(episode.episode_title || episode.title)}</strong>
+      <strong>${escapeHtml(title)}</strong>
       <small>${escapeHtml(metaLine(episode))}</small>
     </span>
-    <i data-lucide="play"></i>
+    <span class="member-actions">
+      <button type="button" class="icon-button" data-action="list" title="Add episode to list" aria-label="Add ${escapeHtml(title)} to list">
+        <i data-lucide="list-plus"></i>
+      </button>
+      <button type="button" class="icon-button" data-action="play" title="Play episode" aria-label="Play ${escapeHtml(title)}">
+        <i data-lucide="play"></i>
+      </button>
+    </span>
   `;
-  row.addEventListener("click", () => openPlayer(episode.id));
+  row.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("button")) return;
+    playEpisode();
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    playEpisode();
+  });
+  row.querySelector('[data-action="list"]').addEventListener("click", (event) => {
+    event.stopPropagation();
+    openListDialog(mediaListPayload(episode));
+  });
+  row.querySelector('[data-action="play"]').addEventListener("click", (event) => {
+    event.stopPropagation();
+    playEpisode();
+  });
   return row;
 }
 

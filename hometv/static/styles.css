@@ -1741,6 +1741,10 @@ nav {
   padding: 8px 10px;
 }
 
+.member-row[role="button"] {
+  cursor: pointer;
+}
+
 .member-row:hover,
 .member-row:focus-visible {
   border-color: rgba(82, 183, 136, 0.78);

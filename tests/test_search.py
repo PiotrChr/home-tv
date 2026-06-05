@@ -7,6 +7,61 @@ from hometv.database import SCHEMA
 from hometv.media import upsert_media
 
 
+def test_local_search_prioritizes_title_relevance() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    upsert_media(
+        conn,
+        {
+            "path": "/movies/steven-matrix.mkv",
+            "title": "Steven Matrix",
+            "sort_title": "steven matrix",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    upsert_media(
+        conn,
+        {
+            "path": "/movies/the-matrix.mkv",
+            "title": "The Matrix",
+            "sort_title": "matrix",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    upsert_media(
+        conn,
+        {
+            "path": "/movies/matrix-reloaded.mkv",
+            "title": "Matrix Reloaded",
+            "sort_title": "matrix reloaded",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    try:
+        titles = [item["title"] for item in app_module.local_search_results(conn, "Matrix", 10)]
+        assert titles[:3] == ["The Matrix", "Matrix Reloaded", "Steven Matrix"]
+    finally:
+        conn.close()
+
+
 def test_global_search_returns_local_and_remote_results(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

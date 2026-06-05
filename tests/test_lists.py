@@ -120,6 +120,9 @@ def test_user_lists_default_and_dashboard_previews() -> None:
 
         remove = client.delete(f"/api/lists/{watching_id}/items/{memberships[0]['item_id']}")
         assert remove.status_code == 200
+        removed = remove.json()
+        assert removed["list"]["name"] == "Watching"
+        assert removed["item"]["media"]["title"] == "Example Movie"
         memberships = client.get(f"/api/lists/memberships?item_type=media&media_id={movie_id}").json()["items"]
         assert memberships == []
 
