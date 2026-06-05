@@ -1,10 +1,33 @@
+import asyncio
 import sqlite3
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
+
+
+class FakeSearchResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class FakeSearchClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests = []
+
+    async def get(self, url, **kwargs):
+        self.requests.append((url, kwargs))
+        return FakeSearchResponse(self.payload)
 
 
 def test_local_search_prioritizes_title_relevance() -> None:
@@ -166,3 +189,78 @@ def test_global_search_returns_local_and_remote_results(monkeypatch) -> None:
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_tmdb_search_prioritizes_exact_movie_match() -> None:
+    settings = SimpleNamespace(
+        tmdb_api_key="tmdb-key",
+        tmdb_read_access_token="",
+        tmdb_base_url="https://api.themoviedb.test/3",
+        tmdb_image_base_url="https://image.tmdb.test/t/p/w342",
+    )
+    client = FakeSearchClient(
+        {
+            "results": [
+                {
+                    "id": 1,
+                    "media_type": "movie",
+                    "title": "Steven Matrix",
+                    "release_date": "1993-01-01",
+                    "poster_path": "/steven.jpg",
+                    "popularity": 99,
+                },
+                {
+                    "id": 2,
+                    "media_type": "movie",
+                    "title": "The Matrix",
+                    "release_date": "1999-03-31",
+                    "poster_path": "/matrix.jpg",
+                    "vote_average": 8.2,
+                    "popularity": 50,
+                },
+            ]
+        }
+    )
+
+    results = asyncio.run(app_module.search_tmdb_multi(client, settings, "Matrix", 5))
+
+    assert [item["title"] for item in results] == ["The Matrix", "Steven Matrix"]
+    assert results[0]["provider"] == "TMDb"
+    assert results[0]["external_url"] == "https://www.themoviedb.org/movie/2"
+    assert results[0]["image_url"] == "https://image.tmdb.test/t/p/w342/matrix.jpg"
+
+
+def test_musicbrainz_search_returns_album_results() -> None:
+    settings = SimpleNamespace(
+        musicbrainz_base_url="https://musicbrainz.test/ws/2",
+        musicbrainz_user_agent="HomeTVTests/1.0",
+    )
+    client = FakeSearchClient(
+        {
+            "release-groups": [
+                {
+                    "id": "rg-1",
+                    "title": "Toxicity",
+                    "primary-type": "Album",
+                    "first-release-date": "2001-09-04",
+                    "artist-credit": [{"artist": {"name": "System of a Down"}}],
+                }
+            ]
+        }
+    )
+
+    results = asyncio.run(app_module.search_musicbrainz_albums(client, settings, "Toxicity", 5))
+
+    assert results == [
+        {
+            "scope": "remote",
+            "provider": "MusicBrainz",
+            "type": "album",
+            "kind": "music",
+            "title": "Toxicity",
+            "subtitle": "Album · System of a Down · 2001",
+            "year": "2001",
+            "image_url": None,
+            "external_url": "https://musicbrainz.org/release-group/rg-1",
+        }
+    ]

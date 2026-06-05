@@ -555,16 +555,24 @@ async def remote_search_results(app_settings: Any, query: str, limit: int) -> li
         return []
     per_provider_limit = max(3, min(5, limit))
     async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-        movie_task = (
-            search_omdb_movies(client, app_settings, query, per_provider_limit)
-            if app_settings.omdb_api_key
-            else search_itunes_movies(client, query, per_provider_limit)
+        if app_settings.tmdb_api_key or app_settings.tmdb_read_access_token:
+            media_tasks = [search_tmdb_multi(client, app_settings, query, per_provider_limit * 2)]
+        else:
+            movie_task = (
+                search_omdb_movies(client, app_settings, query, per_provider_limit)
+                if app_settings.omdb_api_key
+                else search_itunes_movies(client, query, per_provider_limit)
+            )
+            media_tasks = [
+                movie_task,
+                search_tvmaze_series(client, app_settings, query, per_provider_limit),
+            ]
+        music_task = (
+            search_musicbrainz_albums(client, app_settings, query, per_provider_limit)
+            if app_settings.musicbrainz_enabled
+            else search_itunes_music(client, query, per_provider_limit)
         )
-        tasks = [
-            movie_task,
-            search_tvmaze_series(client, app_settings, query, per_provider_limit),
-            search_itunes_music(client, query, per_provider_limit),
-        ]
+        tasks = [*media_tasks, music_task]
         responses = await asyncio.gather(*tasks, return_exceptions=True)
     results: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str | None]] = set()
@@ -580,6 +588,84 @@ async def remote_search_results(app_settings: Any, query: str, limit: int) -> li
             if len(results) >= limit:
                 return results
     return results
+
+
+async def search_tmdb_multi(client: httpx.AsyncClient, app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {
+        "query": query,
+        "include_adult": "false",
+        "language": "en-US",
+        "page": 1,
+    }
+    headers: dict[str, str] = {}
+    if app_settings.tmdb_read_access_token:
+        headers["Authorization"] = f"Bearer {app_settings.tmdb_read_access_token}"
+    else:
+        params["api_key"] = app_settings.tmdb_api_key
+    response = await client.get(
+        f"{str(app_settings.tmdb_base_url).rstrip('/')}/search/multi",
+        params=params,
+        headers=headers,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    items = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    tmdb_items = [item for item in items if isinstance(item, dict)]
+    for item in sorted(tmdb_items, key=lambda value: tmdb_result_rank(value, query)):
+        media_type = item.get("media_type")
+        if media_type not in {"movie", "tv"}:
+            continue
+        title = str(item.get("title") or item.get("name") or "").strip()
+        tmdb_id = item.get("id")
+        if not title or not tmdb_id:
+            continue
+        release_date = str(item.get("release_date") or item.get("first_air_date") or "")
+        year = release_date[:4] or None
+        vote_average = item.get("vote_average")
+        rating = f"rating {float(vote_average):.1f}" if isinstance(vote_average, int | float) and vote_average else ""
+        result_type = "movie" if media_type == "movie" else "series"
+        label = "Movie" if result_type == "movie" else "Series"
+        poster_path = str(item.get("poster_path") or "")
+        results.append(
+            {
+                "scope": "remote",
+                "provider": "TMDb",
+                "type": result_type,
+                "kind": result_type,
+                "title": title,
+                "subtitle": " · ".join(part for part in [label, year, rating] if part),
+                "year": year,
+                "image_url": f"{str(app_settings.tmdb_image_base_url).rstrip('/')}{poster_path}"
+                if poster_path
+                else None,
+                "external_url": f"https://www.themoviedb.org/{media_type}/{tmdb_id}",
+            }
+        )
+        if len(results) >= limit:
+            break
+    return results
+
+
+def tmdb_result_rank(item: dict[str, Any], query: str) -> tuple[int, int, float]:
+    title = str(item.get("title") or item.get("name") or "").strip().lower()
+    folded = query.strip().lower()
+    normalized = normalize_sort_title(title)
+    normalized_query = normalize_sort_title(query)
+    if title == folded or normalized == normalized_query:
+        relevance = 0
+    elif title.startswith(folded) or normalized.startswith(normalized_query):
+        relevance = 1
+    elif f" {folded}" in title or f" {normalized_query}" in normalized:
+        relevance = 2
+    else:
+        relevance = 3
+    media_order = 0 if item.get("media_type") == "movie" else 1
+    popularity = item.get("popularity")
+    popularity_value = float(popularity) if isinstance(popularity, int | float) else 0.0
+    return relevance, media_order, -popularity_value
 
 
 async def search_omdb_movies(client: httpx.AsyncClient, app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
@@ -664,6 +750,53 @@ async def search_itunes_music(client: httpx.AsyncClient, query: str, limit: int)
     response.raise_for_status()
     payload = response.json()
     return [itunes_result(item, "music", "Album", "collectionName") for item in payload.get("results", []) if isinstance(item, dict)]
+
+
+async def search_musicbrainz_albums(client: httpx.AsyncClient, app_settings: Any, query: str, limit: int) -> list[dict[str, Any]]:
+    response = await client.get(
+        f"{str(app_settings.musicbrainz_base_url).rstrip('/')}/release-group",
+        params={"query": query, "fmt": "json", "limit": limit},
+        headers={"User-Agent": app_settings.musicbrainz_user_agent},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    items = payload.get("release-groups") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in items[:limit]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        release_group_id = str(item.get("id") or "").strip()
+        if not title:
+            continue
+        artists = []
+        for credit in item.get("artist-credit") or []:
+            if isinstance(credit, dict) and isinstance(credit.get("artist"), dict):
+                artist_name = str(credit["artist"].get("name") or "").strip()
+                if artist_name:
+                    artists.append(artist_name)
+        first_release_date = str(item.get("first-release-date") or "")
+        year = first_release_date[:4] or None
+        primary_type = str(item.get("primary-type") or "Album").strip()
+        parts = [primary_type or "Album", ", ".join(artists[:2]), year]
+        results.append(
+            {
+                "scope": "remote",
+                "provider": "MusicBrainz",
+                "type": "album",
+                "kind": "music",
+                "title": title,
+                "subtitle": " · ".join(part for part in parts if part),
+                "year": year,
+                "image_url": None,
+                "external_url": f"https://musicbrainz.org/release-group/{release_group_id}"
+                if release_group_id
+                else None,
+            }
+        )
+    return results
 
 
 def itunes_result(item: dict[str, Any], kind: str, label: str, title_key: str) -> dict[str, Any]:

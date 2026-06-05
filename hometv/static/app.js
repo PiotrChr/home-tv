@@ -53,6 +53,7 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 let activeTooltipTarget = null;
+let tooltipShowTimer = null;
 const debouncedMusicQueueSearch = debounce(searchMusicQueueTracks, 240);
 
 async function api(path, options = {}) {
@@ -227,7 +228,7 @@ function tooltipText(target) {
 function handleTooltipShow(event) {
   const target = tooltipTargetFromEvent(event);
   if (!target) return;
-  showTooltip(target);
+  scheduleTooltip(target);
 }
 
 function handleTooltipHide(event) {
@@ -237,10 +238,26 @@ function handleTooltipHide(event) {
   hideTooltip();
 }
 
-function showTooltip(target) {
+function scheduleTooltip(target) {
+  const text = tooltipText(target);
+  if (!text) return;
+  window.clearTimeout(tooltipShowTimer);
+  tooltipShowTimer = window.setTimeout(() => showTooltip(target, text), tooltipDelayMs(target));
+}
+
+function tooltipDelayMs(target) {
+  const button = target.closest("button, .nav");
+  if (!button) return 1000;
+  const hasVisibleText = Array.from(button.querySelectorAll("span")).some((span) => {
+    if (span.classList.contains("nav-count") || span.classList.contains("notification-count")) return false;
+    return window.getComputedStyle(span).display !== "none" && span.textContent.trim().length > 0;
+  });
+  return hasVisibleText ? 4000 : 1000;
+}
+
+function showTooltip(target, text = tooltipText(target)) {
   const tooltip = el("tooltip");
   if (!tooltip) return;
-  const text = tooltipText(target);
   if (!text) return;
   activeTooltipTarget?.removeAttribute("aria-describedby");
   activeTooltipTarget = target;
@@ -265,12 +282,20 @@ function positionTooltip(target, tooltip) {
 }
 
 function hideTooltip() {
+  window.clearTimeout(tooltipShowTimer);
+  tooltipShowTimer = null;
   const tooltip = el("tooltip");
   if (!tooltip) return;
   tooltip.classList.add("hidden");
   tooltip.textContent = "";
   activeTooltipTarget?.removeAttribute("aria-describedby");
   activeTooltipTarget = null;
+}
+
+function updateOverlayScrollLock() {
+  const hasDialog = Boolean(document.querySelector("dialog[open]"));
+  const hasPanel = [el("notification-panel"), el("global-search-panel")].some((node) => node && !node.classList.contains("hidden"));
+  document.body.classList.toggle("overlay-scroll-lock", hasDialog || hasPanel);
 }
 
 async function withLoading(label, task) {
@@ -333,6 +358,10 @@ async function boot() {
 
 function bindEvents() {
   setupTooltips();
+  document.querySelectorAll("dialog").forEach((dialog) => {
+    dialog.addEventListener("close", updateOverlayScrollLock);
+    dialog.addEventListener("cancel", () => window.setTimeout(updateOverlayScrollLock, 0));
+  });
   el("auth-login-tab").addEventListener("click", () => setAuthMode("login"));
   el("auth-register-tab").addEventListener("click", () => setAuthMode("register"));
   el("auth-form").addEventListener("submit", async (event) => {
@@ -528,6 +557,9 @@ async function authenticate(mode) {
 
 function showAuth() {
   stopNotificationPolling();
+  document.body.classList.remove("overlay-scroll-lock");
+  closeGlobalSearchPanel();
+  closeNotificationPanel();
   setAuthMode("login");
   el("auth").classList.remove("hidden");
   el("app").classList.add("hidden");
@@ -627,6 +659,7 @@ function renderGlobalSearchLoading(query) {
       <span>Searching ${escapeHtml(query)}</span>
     </div>
   `;
+  updateOverlayScrollLock();
   icons();
 }
 
@@ -635,6 +668,7 @@ function renderGlobalSearchError(message) {
   panel.classList.remove("hidden");
   el("search").setAttribute("aria-expanded", "true");
   panel.innerHTML = `<div class="search-state error-state">${escapeHtml(message)}</div>`;
+  updateOverlayScrollLock();
 }
 
 function renderGlobalSearchResults() {
@@ -645,6 +679,7 @@ function renderGlobalSearchResults() {
     panel.classList.remove("hidden");
     el("search").setAttribute("aria-expanded", "true");
     panel.innerHTML = '<div class="search-state">No matches found.</div>';
+    updateOverlayScrollLock();
     return;
   }
   panel.classList.remove("hidden");
@@ -657,6 +692,7 @@ function renderGlobalSearchResults() {
     groups.push(searchGroupMarkup("Public results", remote, offset));
   }
   panel.innerHTML = groups.join("");
+  updateOverlayScrollLock();
   panel.querySelectorAll("[data-search-index]").forEach((button) => {
     button.addEventListener("click", () => openGlobalSearchItem(Number(button.dataset.searchIndex)));
   });
@@ -737,6 +773,7 @@ function closeGlobalSearchPanel() {
   if (panel) panel.classList.add("hidden");
   if (el("search")) el("search").setAttribute("aria-expanded", "false");
   state.searchActiveIndex = -1;
+  updateOverlayScrollLock();
 }
 
 function clearHeaderSearch() {
@@ -826,12 +863,14 @@ function toggleNotificationPanel(event) {
   const open = panel.classList.contains("hidden");
   panel.classList.toggle("hidden", !open);
   el("notification-bell").setAttribute("aria-expanded", String(open));
+  updateOverlayScrollLock();
   if (open) loadNotifications({ silent: true }).catch(() => {});
 }
 
 function closeNotificationPanel() {
   el("notification-panel").classList.add("hidden");
   el("notification-bell").setAttribute("aria-expanded", "false");
+  updateOverlayScrollLock();
 }
 
 function renderNotifications() {
@@ -1506,6 +1545,7 @@ async function openListDialog(payload) {
       dialog.show();
     }
   }
+  updateOverlayScrollLock();
   icons();
 }
 
@@ -1669,6 +1709,7 @@ async function openRecommendDialog(payload) {
       dialog.show();
     }
   }
+  updateOverlayScrollLock();
   icons();
 }
 
@@ -2589,6 +2630,7 @@ async function openMediaDetail(id) {
     ]);
     renderMediaDetail(item, progress, subtitles.items || []);
     el("media-detail-dialog").showModal();
+    updateOverlayScrollLock();
     icons();
   });
 }
@@ -3615,6 +3657,7 @@ function restorePlayerElements() {
 
 function showPlayerDialog() {
   if (!el("player-dialog").open) el("player-dialog").showModal();
+  updateOverlayScrollLock();
 }
 
 function minimizePlayer() {

@@ -75,6 +75,14 @@ folders, and mark duplicate movie rows so they do not appear as duplicate cards.
   OMDb for IMDb/Rotten Tomatoes/Metacritic-style ratings and stores them on the
   media row. Without it, Home TV displays the critic/audience ratings already
   imported from Plex.
+- `TMDB_API_KEY` or `TMDB_READ_ACCESS_TOKEN`: optional but recommended for
+  public movie/series discovery in the global search dropdown. When absent,
+  Home TV falls back to OMDb/iTunes for movies and TVmaze for series.
+- `HOME_TV_MUSICBRAINZ_ENABLED`: optional public music discovery toggle.
+  Defaults to `true`; MusicBrainz is used for remote album search instead of
+  iTunes.
+- `MUSICBRAINZ_USER_AGENT`: optional MusicBrainz user agent string. Set this to
+  identify your deployment if you publish or share the service.
 - `HOME_TV_TVMAZE_ENABLED`: optional TV episode metadata toggle. Defaults to
   `true`; scans use TVmaze to replace filename-derived episode labels when a
   show, season, and episode number can be matched.

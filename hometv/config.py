@@ -54,8 +54,17 @@ class Settings:
     subtitle_languages: str = os.getenv("HOME_TV_SUBTITLE_LANGUAGES", "en,pl")
     omdb_api_key: str = os.getenv("OMDB_API_KEY", "")
     omdb_base_url: str = os.getenv("OMDB_BASE_URL", "https://www.omdbapi.com/")
+    tmdb_api_key: str = os.getenv("TMDB_API_KEY", "")
+    tmdb_read_access_token: str = os.getenv("TMDB_READ_ACCESS_TOKEN", "")
+    tmdb_base_url: str = os.getenv("TMDB_BASE_URL", "https://api.themoviedb.org/3")
+    tmdb_image_base_url: str = os.getenv("TMDB_IMAGE_BASE_URL", "https://image.tmdb.org/t/p/w342")
     tvmaze_enabled: bool = _bool_env("HOME_TV_TVMAZE_ENABLED", True)
     tvmaze_base_url: str = os.getenv("TVMAZE_BASE_URL", "https://api.tvmaze.com")
+    musicbrainz_enabled: bool = _bool_env("HOME_TV_MUSICBRAINZ_ENABLED", True)
+    musicbrainz_base_url: str = os.getenv("MUSICBRAINZ_BASE_URL", "https://musicbrainz.org/ws/2")
+    musicbrainz_user_agent: str = os.getenv(
+        "MUSICBRAINZ_USER_AGENT", "HomeTV/0.1.0 (self-hosted media server)"
+    )
 
     @property
     def db_path(self) -> Path:

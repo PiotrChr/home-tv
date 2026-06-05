@@ -135,8 +135,15 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         OPENSUBTITLES_PASSWORD          = "${OPENSUBTITLES_PASSWORD}"
         SUBDL_API_KEY                   = "${SUBDL_API_KEY}"
         OMDB_API_KEY                    = "${OMDB_API_KEY}"
+        TMDB_API_KEY                    = "${TMDB_API_KEY}"
+        TMDB_READ_ACCESS_TOKEN          = "${TMDB_READ_ACCESS_TOKEN}"
+        TMDB_BASE_URL                   = "${TMDB_BASE_URL}"
+        TMDB_IMAGE_BASE_URL             = "${TMDB_IMAGE_BASE_URL}"
         HOME_TV_TVMAZE_ENABLED          = "${HOME_TV_TVMAZE_ENABLED}"
         TVMAZE_BASE_URL                 = "${TVMAZE_BASE_URL}"
+        HOME_TV_MUSICBRAINZ_ENABLED     = "${HOME_TV_MUSICBRAINZ_ENABLED}"
+        MUSICBRAINZ_BASE_URL            = "${MUSICBRAINZ_BASE_URL}"
+        MUSICBRAINZ_USER_AGENT          = "${MUSICBRAINZ_USER_AGENT}"
       }
 
       service {
