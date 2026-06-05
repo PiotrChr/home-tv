@@ -1553,6 +1553,64 @@ nav {
   padding: 14px;
 }
 
+.metrics-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.metrics-panel {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 14px;
+}
+
+.metrics-table,
+.metrics-recent {
+  display: grid;
+  gap: 8px;
+}
+
+.metrics-recent {
+  margin-top: 12px;
+}
+
+.metrics-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 46px;
+  padding: 8px 10px;
+  border: 1px solid rgba(63, 79, 85, 0.58);
+  border-radius: 6px;
+  background: #15191b;
+}
+
+.metrics-row.two-col {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.metrics-row strong,
+.metrics-row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metrics-row small {
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+.metrics-row > span:not(:first-child) {
+  color: var(--muted);
+  font-weight: 700;
+  text-align: right;
+}
+
 .catalog-section h3,
 .season-section h4 {
   margin: 0 0 12px;

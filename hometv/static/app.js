@@ -138,6 +138,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   }
   if (section === "notifications") return { ...route, view: "notifications", title: "Notifications" };
   if (section === "settings") return { ...route, view: "settings", title: "Settings" };
+  if (section === "metrics") return { ...route, view: "metrics", title: "Metrics" };
   if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
   return route;
 }
@@ -173,6 +174,7 @@ function routeForState() {
   if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
   if (state.view === "notifications") return "/notifications";
   if (state.view === "settings") return "/settings";
+  if (state.view === "metrics") return "/metrics";
   if (state.view === "downloads") return "/imports";
   return "/";
 }
@@ -970,6 +972,22 @@ async function loadCurrentView() {
     await loadDownloads();
     return;
   }
+  if (state.view === "metrics") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Metrics are only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
+    el("metrics-view").classList.remove("hidden");
+    await loadAppMetrics();
+    return;
+  }
   if (state.view === "notifications") {
     el("notifications-view").classList.remove("hidden");
     await loadNotificationsPage();
@@ -1026,6 +1044,7 @@ function hideViews() {
     "people-view",
     "user-profile-view",
     "settings-view",
+    "metrics-view",
     "notifications-view",
   ].forEach((id) => {
     el(id).classList.add("hidden");
@@ -2144,6 +2163,144 @@ async function loadSettings() {
 function renderSettings() {
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-status").textContent = "";
+}
+
+async function loadAppMetrics() {
+  return withLoading("Loading app metrics", async () => {
+    const metrics = await api("/api/admin/metrics");
+    renderAppMetrics(metrics);
+  });
+}
+
+function renderAppMetrics(metrics) {
+  el("metrics-generated").textContent = metrics.generated_at ? `Updated ${formatDateTime(metrics.generated_at)}` : "";
+  el("metrics-summary").innerHTML = `
+    ${metricsSummaryCard("Users", metrics.users?.total || 0, `${formatNumber(metrics.users?.by_role?.admin || 0)} admins`)}
+    ${metricsSummaryCard("Media", metrics.media?.total || 0, formatBytes(metrics.media?.storage_bytes || 0))}
+    ${metricsSummaryCard("Active sessions", metrics.playback?.active_sessions || 0, `${formatNumber(metrics.playback?.in_progress || 0)} in progress`)}
+    ${metricsSummaryCard("Database", formatBytes(metrics.app?.database_size_bytes || 0), "SQLite")}
+  `;
+  const sections = el("metrics-sections");
+  sections.innerHTML = "";
+  sections.appendChild(metricsPanel("Media by type", "film", metricsMediaRows(metrics.media?.by_kind || [])));
+  sections.appendChild(metricsPanel("Libraries", "folder", metricsMediaRows(metrics.media?.by_library || [])));
+  sections.appendChild(metricsPanel("Users and lists", "users", metricsKeyRows([
+    ["Activity sharing", metrics.users?.sharing_activity || 0],
+    ["Lists", metrics.lists?.total || 0],
+    ["List items", metrics.lists?.items || 0],
+    ["Friendships", sumMetricMap(metrics.social?.friendships)],
+    ["Recommendations", sumMetricMap(metrics.social?.recommendations)],
+  ])));
+  sections.appendChild(metricsPanel("Playback", "circle-play", metricsKeyRows([
+    ["Active sessions", metrics.playback?.active_sessions || 0],
+    ["Resume items", metrics.playback?.in_progress || 0],
+    ["Completed items", metrics.playback?.completed || 0],
+    ["Events last 7 days", metrics.playback?.events_7d || 0],
+  ])));
+  sections.appendChild(metricsPanel("Catalog health", "activity", metricsKeyRows([
+    ["Subtitles", metrics.media?.subtitles || 0],
+    ["Items with art", metrics.media?.with_art || 0],
+    ["Hidden duplicates", metrics.media?.duplicates || 0],
+    ["Open registration", metrics.app?.open_registration ? "On" : "Off"],
+    ["Direct imports", metrics.app?.direct_downloads_enabled ? "On" : "Off"],
+    ["TVMaze scraping", metrics.app?.tvmaze_enabled ? "On" : "Off"],
+  ])));
+  sections.appendChild(metricsPanel("Imports", "download", metricsDownloadRows(metrics.downloads?.by_status || [], metrics.downloads?.recent || [])));
+  sections.appendChild(metricsPanel("Recent events", "bell", metricsEventRows(metrics.recent_events || [])));
+  icons();
+}
+
+function metricsSummaryCard(label, value, detail) {
+  return `<div class="metric"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</div>`;
+}
+
+function metricsPanel(title, icon, body) {
+  const section = document.createElement("section");
+  section.className = "metrics-panel";
+  section.innerHTML = `
+    <div class="catalog-section-heading">
+      <span><i data-lucide="${icon}"></i></span>
+      <div>
+        <h3>${escapeHtml(title)}</h3>
+      </div>
+    </div>
+    ${body}
+  `;
+  return section;
+}
+
+function metricsMediaRows(rows) {
+  if (!rows.length) return '<div class="muted-row">No data yet.</div>';
+  return `
+    <div class="metrics-table">
+      ${rows.map((row) => `
+        <div class="metrics-row">
+          <span><strong>${escapeHtml(metricLabel(row.name))}</strong>${row.duration_seconds ? `<small>${escapeHtml(formatRuntime(row.duration_seconds))}</small>` : ""}</span>
+          <span>${escapeHtml(formatNumber(row.count || 0))}</span>
+          <span>${escapeHtml(formatBytes(row.size_bytes || 0))}</span>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function metricsKeyRows(rows) {
+  return `
+    <div class="metrics-table">
+      ${rows.map(([label, value]) => `
+        <div class="metrics-row two-col">
+          <span><strong>${escapeHtml(label)}</strong></span>
+          <span>${escapeHtml(typeof value === "number" ? formatNumber(value) : value)}</span>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function metricsDownloadRows(statusRows, recentRows) {
+  const statuses = statusRows.length ? statusRows.map((row) => `
+    <div class="metrics-row">
+      <span><strong>${escapeHtml(metricLabel(row.name))}</strong><small>${escapeHtml(formatBytes(row.bytes_downloaded || 0))} downloaded</small></span>
+      <span>${escapeHtml(formatNumber(row.count || 0))}</span>
+      <span>${escapeHtml(formatBytes(row.bytes_total || 0))}</span>
+    </div>
+  `).join("") : '<div class="muted-row">No imports yet.</div>';
+  const recent = recentRows.length ? `
+    <div class="metrics-recent">
+      ${recentRows.map((item) => `
+        <div class="metrics-row two-col">
+          <span><strong>${escapeHtml(item.filename || item.id)}</strong><small>${escapeHtml([item.target, formatDateTime(item.updated_at)].filter(Boolean).join(" · "))}</small></span>
+          <span>${escapeHtml(metricLabel(item.status))}</span>
+        </div>
+      `).join("")}
+    </div>
+  ` : "";
+  return `<div class="metrics-table">${statuses}</div>${recent}`;
+}
+
+function metricsEventRows(rows) {
+  if (!rows.length) return '<div class="muted-row">No recent app events.</div>';
+  return `
+    <div class="metrics-table">
+      ${rows.map((item) => `
+        <div class="metrics-row two-col">
+          <span><strong>${escapeHtml(item.title || metricLabel(item.event_type))}</strong><small>${escapeHtml(item.body || metricLabel(item.event_type))}</small></span>
+          <span>${escapeHtml(formatDateTime(item.created_at))}</span>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function sumMetricMap(value) {
+  if (!value || typeof value !== "object") return 0;
+  return Object.values(value).reduce((total, item) => total + Number(item || 0), 0);
+}
+
+function metricLabel(value) {
+  return String(value || "unknown")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
 async function saveUserSettings(event) {
@@ -4188,6 +4345,12 @@ function formatDate(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function formatDateTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 function formatDuration(seconds) {

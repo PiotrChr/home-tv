@@ -129,10 +129,12 @@ jobs:
           set -euo pipefail
           : "${NOMAD_ADDR:=http://127.0.0.1:4646}"
           : "${HOME_TV_NOMAD_NODE_CLASS_REGEX:=nas}"
+          : "${HOME_TV_ADMIN_USERS:=pchrusciel}"
           : "${IMAGE_NAME:=pchrusciel/home-tv}"
           : "${REGISTRY:=192.168.1.119:3001}"
           export NOMAD_ADDR
           export HOME_TV_NOMAD_NODE_CLASS_REGEX
+          export HOME_TV_ADMIN_USERS
           if [ -f .home-tv-image ]; then
             HOME_TV_IMAGE="$(cat .home-tv-image)"
           else

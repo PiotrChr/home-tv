@@ -1571,6 +1571,158 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
     }
 
 
+def group_count_rows(rows: list[sqlite3.Row]) -> dict[str, int]:
+    return {str(row["name"] or "unknown"): int(row["count"] or 0) for row in rows}
+
+
+def metric_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [row_to_dict(row) or {} for row in rows]
+
+
+@app.get("/api/admin/metrics")
+def app_metrics(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    now = datetime.now(timezone.utc)
+    week_cutoff = (now - timedelta(days=7)).isoformat()
+    media_rows = conn.execute(
+        """
+        SELECT kind AS name,
+               COUNT(*) AS count,
+               COALESCE(SUM(size_bytes), 0) AS size_bytes,
+               COALESCE(SUM(duration_seconds), 0) AS duration_seconds
+          FROM media
+         WHERE duplicate_of_id IS NULL
+         GROUP BY kind
+         ORDER BY CASE kind
+                    WHEN 'movie' THEN 0
+                    WHEN 'video' THEN 1
+                    WHEN 'tv' THEN 2
+                    WHEN 'music' THEN 3
+                    ELSE 4
+                  END,
+                  kind
+        """
+    ).fetchall()
+    library_rows = conn.execute(
+        """
+        SELECT library AS name,
+               COUNT(*) AS count,
+               COALESCE(SUM(size_bytes), 0) AS size_bytes
+          FROM media
+         WHERE duplicate_of_id IS NULL
+         GROUP BY library
+         ORDER BY count DESC, library
+        """
+    ).fetchall()
+    storage_total = conn.execute(
+        "SELECT COALESCE(SUM(size_bytes), 0) AS size_bytes FROM media WHERE duplicate_of_id IS NULL"
+    ).fetchone()["size_bytes"]
+    media_total = conn.execute("SELECT COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL").fetchone()["count"]
+    duplicate_count = conn.execute("SELECT COUNT(*) AS count FROM media WHERE duplicate_of_id IS NOT NULL").fetchone()["count"]
+    subtitle_count = conn.execute("SELECT COUNT(*) AS count FROM subtitles").fetchone()["count"]
+    art_count = conn.execute("SELECT COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL AND art_path IS NOT NULL").fetchone()["count"]
+    db_size = settings.db_path.stat().st_size if settings.db_path.exists() else 0
+    user_rows = conn.execute(
+        """
+        SELECT role AS name,
+               COUNT(*) AS count
+          FROM users
+         GROUP BY role
+         ORDER BY role
+        """
+    ).fetchall()
+    sharing_users = conn.execute("SELECT COUNT(*) AS count FROM user_settings WHERE show_activity = 1").fetchone()["count"]
+    list_rows = conn.execute(
+        """
+        SELECT kind AS name,
+               COUNT(*) AS count
+          FROM user_lists
+         GROUP BY kind
+         ORDER BY kind
+        """
+    ).fetchall()
+    download_rows = conn.execute(
+        """
+        SELECT status AS name,
+               COUNT(*) AS count,
+               COALESCE(SUM(bytes_downloaded), 0) AS bytes_downloaded,
+               COALESCE(SUM(bytes_total), 0) AS bytes_total
+          FROM downloads
+         GROUP BY status
+         ORDER BY status
+        """
+    ).fetchall()
+    recent_downloads = conn.execute(
+        """
+        SELECT id, filename, target, status, bytes_downloaded, bytes_total, created_at, updated_at
+          FROM downloads
+         ORDER BY updated_at DESC
+         LIMIT 6
+        """
+    ).fetchall()
+    recent_events = conn.execute(
+        """
+        SELECT event_type, title, body, created_at
+          FROM user_notifications
+         WHERE event_type IN ('library_scan', 'download_queued', 'list_item_added', 'list_item_removed')
+         ORDER BY created_at DESC
+         LIMIT 8
+        """
+    ).fetchall()
+    return {
+        "generated_at": now.isoformat(),
+        "app": {
+            "database_size_bytes": int(db_size),
+            "open_registration": settings.open_registration,
+            "direct_downloads_enabled": settings.enable_direct_downloads,
+            "generate_art": settings.generate_art,
+            "tvmaze_enabled": settings.tvmaze_enabled,
+            "configured_admin_users": len(settings.admin_usernames),
+        },
+        "users": {
+            "total": int(sum(row["count"] for row in user_rows)),
+            "by_role": group_count_rows(user_rows),
+            "sharing_activity": int(sharing_users or 0),
+        },
+        "media": {
+            "total": int(media_total or 0),
+            "storage_bytes": int(storage_total or 0),
+            "duplicates": int(duplicate_count or 0),
+            "subtitles": int(subtitle_count or 0),
+            "with_art": int(art_count or 0),
+            "by_kind": metric_rows(media_rows),
+            "by_library": metric_rows(library_rows),
+        },
+        "playback": {
+            "active_sessions": int(conn.execute("SELECT COUNT(*) AS count FROM user_playback_state").fetchone()["count"] or 0),
+            "in_progress": int(
+                conn.execute("SELECT COUNT(*) AS count FROM user_media_progress WHERE completed = 0 AND position_seconds > 0").fetchone()["count"] or 0
+            ),
+            "completed": int(conn.execute("SELECT COUNT(*) AS count FROM user_media_progress WHERE completed = 1").fetchone()["count"] or 0),
+            "events_7d": int(conn.execute("SELECT COUNT(*) AS count FROM user_watch_events WHERE created_at >= ?", (week_cutoff,)).fetchone()["count"] or 0),
+        },
+        "lists": {
+            "total": int(conn.execute("SELECT COUNT(*) AS count FROM user_lists").fetchone()["count"] or 0),
+            "items": int(conn.execute("SELECT COUNT(*) AS count FROM user_list_items").fetchone()["count"] or 0),
+            "by_kind": group_count_rows(list_rows),
+        },
+        "social": {
+            "friendships": group_count_rows(
+                conn.execute("SELECT status AS name, COUNT(*) AS count FROM user_friendships GROUP BY status").fetchall()
+            ),
+            "recommendations": group_count_rows(
+                conn.execute("SELECT status AS name, COUNT(*) AS count FROM user_recommendations GROUP BY status").fetchall()
+            ),
+        },
+        "downloads": {
+            "total": int(conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"] or 0),
+            "by_status": metric_rows(download_rows),
+            "recent": rows_to_dicts(recent_downloads),
+        },
+        "recent_events": rows_to_dicts(recent_events),
+    }
+
+
 @app.post("/api/libraries/scan")
 def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)

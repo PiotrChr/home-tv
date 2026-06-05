@@ -53,6 +53,9 @@
             <button class="nav" data-view="settings" data-tooltip="User preferences" title="User preferences">
               <i data-lucide="settings"></i><span>Settings</span>
             </button>
+            <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
+              <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
+            </button>
             <button id="sidebar-resume" class="nav resume-nav hidden" type="button" data-tooltip="Resume the current item" title="Resume the current item">
               <i data-lucide="circle-play"></i><span>Resume</span>
             </button>
@@ -276,6 +279,18 @@
             </label>
             <p id="settings-status" class="subtitle-search-state"></p>
           </section>
+        </section>
+
+        <section id="metrics-view" class="metrics-view hidden">
+          <section class="catalog-header">
+            <div>
+              <p class="eyebrow">Admin</p>
+              <h3>App metrics</h3>
+              <p id="metrics-generated" class="section-subtitle"></p>
+            </div>
+            <div id="metrics-summary" class="catalog-summary"></div>
+          </section>
+          <div id="metrics-sections" class="metrics-sections"></div>
         </section>
 
         <section id="notifications-view" class="notifications-view hidden">
