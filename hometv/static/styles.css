@@ -835,6 +835,7 @@ nav {
   display: grid;
   grid-template-rows: 1fr auto;
   cursor: pointer;
+  font-weight: 200;
 }
 
 .album-card {
@@ -933,6 +934,7 @@ nav {
 
 .card-copy strong {
   display: block;
+  font-weight: 400;
   line-height: 1.25;
 }
 
@@ -940,7 +942,7 @@ nav {
   display: block;
   margin-top: 6px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 8px;
 }
 
 .album-folder-hint {
@@ -1205,8 +1207,10 @@ nav {
   padding: 6px;
   border-color: rgba(63, 79, 85, 0.58);
   text-align: left;
+  font-size: 10px;
   overflow: hidden;
-  /* background: #15191b; */
+  font-size: 8px;
+  
 }
 
 .list-preview-item > span:last-child {
@@ -1222,7 +1226,8 @@ nav {
 }
 
 .list-preview-item strong {
-  font-size: 14px;
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.15;
 }
 
