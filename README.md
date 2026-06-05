@@ -14,6 +14,10 @@ It is intentionally not a torrent or piracy automation tool. Magnet links and
 The screenshots below were captured from a live Home TV deployment with a real
 library connected.
 
+[![Home TV narrated overview](https://img.youtube.com/vi/1JUgMKnI--U/maxresdefault.jpg)](https://www.youtube.com/watch?v=1JUgMKnI--U)
+
+[Watch the narrated overview on YouTube](https://www.youtube.com/watch?v=1JUgMKnI--U).
+
 ![Dashboard](docs/media/screenshots/01-dashboard.png)
 
 ![Movie recap](docs/media/screenshots/03-movie-recap.png)

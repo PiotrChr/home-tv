@@ -128,6 +128,11 @@ async function runSection(page, id, startedAt, action) {
   if (remaining > 0) await wait(remaining);
 }
 
+async function waitUntilSchedule(startedAt, seconds) {
+  const remaining = Math.max(0, seconds * 1000 - (Date.now() - startedAt));
+  if (remaining > 0) await wait(remaining);
+}
+
 const storageState = await authState();
 const videoDir = path.join(workDir, "video");
 await mkdir(videoDir, { recursive: true });
@@ -190,6 +195,7 @@ await runSection(page, "04-player-subtitles", startedAt, async () => {
   } catch {
     await page.waitForTimeout(1500);
   }
+  await waitUntilSchedule(startedAt, sectionById("04-player-subtitles").end_seconds - 8);
   await page.mouse.click(24, 24);
   await page.waitForTimeout(1200);
 });
@@ -206,7 +212,7 @@ await runSection(page, "05-series", startedAt, async () => {
 
 await runSection(page, "06-music", startedAt, async () => {
   await nav(page, '.nav[data-kind="music"]', "#library-view:not(.hidden) #grid .media-card");
-  const album = page.locator('#grid article.album-card:has-text("Chinese Democracy")').first();
+  const album = page.locator('#grid article.media-card:has-text("Chinese Democracy")').first();
   if (await album.count()) await clickTarget(album);
   else await clickTarget(page.locator("#grid article.media-card").first());
   await page.waitForSelector("#album-detail:not(.hidden)", { timeout: 30000 });

@@ -17,6 +17,10 @@ Screenshots in `screenshots/` were captured from `https://hometv.home` using the
 - `11-imports.png`: admin import form
 - `12-metrics.png`: admin metrics dashboard
 
-The narrated overview video is saved outside the repo at:
+The narrated overview video is available on YouTube:
 
-`~/Downloads/home-tv-overview-2026-06-05.mp4`
+https://www.youtube.com/watch?v=1JUgMKnI--U
+
+The local render is saved outside the repo at:
+
+`~/Downloads/home-tv-overview-2026-06-05-final-v5.mp4`
