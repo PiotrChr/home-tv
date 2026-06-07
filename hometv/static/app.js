@@ -259,6 +259,8 @@ function showTooltip(target, text = tooltipText(target)) {
   const tooltip = el("tooltip");
   if (!tooltip) return;
   if (!text) return;
+  const tooltipParent = target.closest("dialog[open]") || document.body;
+  if (tooltip.parentElement !== tooltipParent) tooltipParent.appendChild(tooltip);
   activeTooltipTarget?.removeAttribute("aria-describedby");
   activeTooltipTarget = target;
   target.setAttribute("aria-describedby", "tooltip");
@@ -288,6 +290,7 @@ function hideTooltip() {
   if (!tooltip) return;
   tooltip.classList.add("hidden");
   tooltip.textContent = "";
+  if (tooltip.parentElement !== document.body) document.body.appendChild(tooltip);
   activeTooltipTarget?.removeAttribute("aria-describedby");
   activeTooltipTarget = null;
 }
@@ -387,6 +390,9 @@ function bindEvents() {
   });
   document.addEventListener("click", (event) => {
     if (event.target.closest("#sidebar-toggle")) toggleSidebar();
+  });
+  window.addEventListener("resize", () => {
+    if (!el("notification-panel").classList.contains("hidden")) positionNotificationPanel();
   });
   document.querySelectorAll(".nav").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -861,10 +867,20 @@ function toggleNotificationPanel(event) {
   event.stopPropagation();
   const panel = el("notification-panel");
   const open = panel.classList.contains("hidden");
+  if (open) positionNotificationPanel();
   panel.classList.toggle("hidden", !open);
   el("notification-bell").setAttribute("aria-expanded", String(open));
   updateOverlayScrollLock();
   if (open) loadNotifications({ silent: true }).catch(() => {});
+}
+
+function positionNotificationPanel() {
+  const panel = el("notification-panel");
+  const bell = el("notification-bell");
+  if (!panel || !bell) return;
+  const rect = bell.getBoundingClientRect();
+  const top = Math.max(8, Math.min(window.innerHeight - 140, rect.bottom + 8));
+  panel.style.setProperty("--notification-panel-top", `${top}px`);
 }
 
 function closeNotificationPanel() {
@@ -2640,8 +2656,10 @@ function renderMediaDetail(item, progress, subtitles) {
   content.style.setProperty("--detail-art", `url("/api/media/${item.id}/art")`);
   const directorLine = item.directors?.length ? `Directed by ${item.directors.slice(0, 2).join(", ")}` : item.studio || "";
   const summary = item.summary || item.tagline || "No synopsis available yet.";
+  const playLabel = progress?.position_seconds > 20 ? "Resume" : "Play";
+  const playTooltip = playLabel === "Resume" ? "Resume from your last saved position" : "Start playback";
   content.innerHTML = `
-    <button type="button" class="media-detail-close icon-button" data-action="close" aria-label="Close"><i data-lucide="x"></i></button>
+    <button type="button" class="media-detail-close icon-button" data-action="close" data-tooltip="Close details" aria-label="Close"><i data-lucide="x"></i></button>
     <div class="media-detail-copy">
       <div>
         <h2>${escapeHtml(item.title || "Untitled")}</h2>
@@ -2651,10 +2669,10 @@ function renderMediaDetail(item, progress, subtitles) {
       ${movieGenreLine(item) ? `<p class="media-detail-genres">${escapeHtml(movieGenreLine(item))}</p>` : ""}
       ${ratingBadges(item)}
       <div class="media-detail-actions">
-        <button type="button" class="primary-play" data-action="play"><i data-lucide="play"></i><span>${progress?.position_seconds > 20 ? "Resume" : "Play"}</span></button>
-        <button type="button" class="icon-button" data-action="list" title="Add to list" aria-label="Add to list"><i data-lucide="bookmark"></i></button>
-        <button type="button" class="icon-button" data-action="watched" title="Mark watched" aria-label="Mark watched"><i data-lucide="check-circle"></i></button>
-        <button type="button" class="icon-button" data-action="recommend" title="Recommend" aria-label="Recommend"><i data-lucide="send"></i></button>
+        <button type="button" class="primary-play" data-action="play" data-tooltip="${escapeHtml(playTooltip)}"><i data-lucide="play"></i><span>${escapeHtml(playLabel)}</span></button>
+        <button type="button" class="icon-button" data-action="list" data-tooltip="Manage lists" aria-label="Manage lists"><i data-lucide="bookmark"></i></button>
+        <button type="button" class="icon-button" data-action="watched" data-tooltip="Mark as watched" aria-label="Mark as watched"><i data-lucide="check-circle"></i></button>
+        <button type="button" class="icon-button" data-action="recommend" data-tooltip="Recommend to friends" aria-label="Recommend to friends"><i data-lucide="send"></i></button>
       </div>
       <p class="media-detail-summary">${escapeHtml(summary)}</p>
       <dl class="media-detail-technical">
@@ -2705,7 +2723,7 @@ function ratingBadges(item) {
   return `
     <div class="rating-strip">
       ${ratings.slice(0, 4).map((rating) => `
-        <span class="rating-pill ${escapeHtml(rating.kind || "critic")}">
+        <span class="rating-pill ${escapeHtml(rating.kind || "critic")}" data-tooltip="${escapeHtml(ratingTooltip(rating))}" tabindex="0">
           <span class="rating-mark">${escapeHtml(ratingMark(rating))}</span>
           <strong>${escapeHtml(rating.percent != null ? `${rating.percent}%` : rating.value || "")}</strong>
           <small>${escapeHtml(ratingLabel(rating))}</small>
@@ -2743,6 +2761,12 @@ function ratingMark(rating) {
 
 function ratingLabel(rating) {
   return String(rating.source || (rating.kind === "audience" ? "Audience" : "Critic")).replace(/^Plex\s+/i, "");
+}
+
+function ratingTooltip(rating) {
+  const label = ratingLabel(rating);
+  const score = rating.percent != null ? `${rating.percent}%` : rating.value || "No score";
+  return `${label} score: ${score}`;
 }
 
 function movieTechnicalRows(item, subtitles) {
