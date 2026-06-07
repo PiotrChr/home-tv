@@ -2998,8 +2998,13 @@ video {
 }
 
 @media (max-width: 860px) {
+  :root {
+    --topbar-control-size: 46px;
+  }
+
   .app-shell {
     grid-template-columns: 1fr;
+    min-height: 100dvh;
   }
 
   .app-shell.sidebar-collapsed {
@@ -3012,10 +3017,56 @@ video {
     z-index: 2;
     border-right: 0;
     border-bottom: 1px solid var(--line);
+    gap: 12px;
+    padding: 12px 14px 10px;
   }
 
   nav {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .nav-section {
+    display: flex;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+
+  .nav-section + .nav-section {
+    margin-top: 0;
+    padding-top: 0;
+    padding-left: 10px;
+    border-top: 0;
+    border-left: 1px solid rgba(69, 86, 92, 0.62);
+  }
+
+  .nav {
+    min-width: max-content;
+    min-height: 44px;
+    padding: 0 10px;
+    gap: 8px;
+    font-size: 14px;
+  }
+
+  .nav svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .nav-count {
+    min-width: 20px;
+    height: 20px;
+    margin-left: 2px;
+    padding: 0 6px;
+    font-size: 11px;
   }
 
   .sidebar-collapsed .brand > div,
@@ -3023,29 +3074,139 @@ video {
     display: initial;
   }
 
+  .sidebar-collapsed .sidebar {
+    padding: 12px 14px 10px;
+    justify-items: stretch;
+  }
+
+  .sidebar-collapsed .brand {
+    display: flex;
+    gap: 12px;
+  }
+
+  .sidebar-collapsed .brand-mark {
+    width: 44px;
+    height: 44px;
+    font-size: inherit;
+  }
+
+  .sidebar-collapsed nav {
+    width: auto;
+    justify-items: stretch;
+  }
+
+  .sidebar-collapsed .nav-section {
+    width: auto;
+    justify-items: stretch;
+  }
+
+  .sidebar-collapsed .nav-section + .nav-section {
+    padding-top: 0;
+  }
+
+  .sidebar-collapsed .nav,
+  .sidebar-collapsed .sidebar-toggle {
+    width: auto;
+    min-height: 44px;
+    padding: 0 10px;
+  }
+
+  .sidebar-collapsed .nav-count {
+    position: static;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .sidebar-collapsed .nav svg,
+  .sidebar-collapsed .sidebar-toggle svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .content {
+    padding: 18px 16px 22px;
+  }
+
   .topbar {
     align-items: stretch;
     flex-direction: column;
+    gap: 12px;
+    margin-bottom: 18px;
   }
 
   .topbar > div:first-child {
+    min-width: 0;
     max-width: none;
   }
 
   .topbar-actions {
     display: grid;
-    grid-template-columns: 1fr repeat(3, auto);
-    align-items: end;
+    grid-template-columns: minmax(0, 1fr) repeat(3, var(--topbar-control-size));
+    align-items: stretch;
   }
 
   .global-search {
+    min-width: 0;
+    max-width: none;
     width: 100%;
   }
 
+  .global-search-panel,
   .notification-panel {
-    top: 156px;
-    right: 16px;
-    width: calc(100vw - 32px);
+    top: calc(100% + 8px);
+    right: 0;
+    left: 0;
+    width: auto;
+    max-height: min(560px, calc(100dvh - 170px));
+  }
+
+  .notification-panel {
+    padding: 12px;
+  }
+
+  .media-grid,
+  .compact-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .media-card {
+    min-height: 0;
+  }
+
+  .card-copy {
+    padding: 10px;
+  }
+
+  .card-copy strong {
+    font-size: 14px;
+  }
+
+  .card-copy span {
+    margin-top: 5px;
+    font-size: 11px;
+    line-height: 1.2;
+  }
+
+  .card-action {
+    width: 34px;
+    min-height: 34px;
+  }
+
+  .playlist-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .playlist-card {
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    padding: 10px;
+  }
+
+  .playlist-icon {
+    width: 40px;
+    height: 40px;
   }
 
   .catalog-header,
@@ -3154,6 +3315,7 @@ video {
   }
 
   .collection-detail {
+    order: -1;
     position: static;
     max-height: none;
   }
@@ -3182,5 +3344,28 @@ video {
   .details-panel {
     border-left: 0;
     border-top: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 380px) {
+  .topbar-actions {
+    grid-template-columns: minmax(0, 1fr) repeat(3, var(--topbar-control-size));
+    justify-content: stretch;
+  }
+
+  .global-search {
+    grid-column: 1 / -1;
+  }
+
+  #scan {
+    grid-column: 2;
+  }
+
+  #notification-bell {
+    grid-column: 3;
+  }
+
+  #logout {
+    grid-column: 4;
   }
 }
