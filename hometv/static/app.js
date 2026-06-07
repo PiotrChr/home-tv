@@ -4201,6 +4201,7 @@ async function searchSubtitles(event) {
     row.className = "subtitle-result muted-row";
     row.innerHTML = "<span>No matches found</span>";
     container.appendChild(row);
+    revealSubtitleResults(container);
     return;
   }
   for (const result of results.items) {
@@ -4254,7 +4255,31 @@ async function searchSubtitles(event) {
     });
     container.appendChild(row);
   }
+  revealSubtitleResults(container);
   icons();
+}
+
+function revealSubtitleResults(container) {
+  if (!container?.children.length) return;
+  requestAnimationFrame(() => {
+    const scrollers = [
+      container.closest(".details-panel"),
+      container.closest("dialog"),
+    ].filter(Boolean);
+    for (const scroller of scrollers) {
+      revealWithinScroller(scroller, container);
+    }
+  });
+}
+
+function revealWithinScroller(scroller, target) {
+  if (!scroller || scroller.scrollHeight <= scroller.clientHeight) return;
+  const padding = 12;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  if (targetRect.top >= scrollerRect.top + padding && targetRect.bottom <= scrollerRect.bottom - padding) return;
+  const nextTop = Math.max(0, scroller.scrollTop + targetRect.top - scrollerRect.top - padding);
+  scroller.scrollTo({ top: nextTop, behavior: "smooth" });
 }
 
 async function runLibraryJob(path, label) {

@@ -2789,9 +2789,17 @@ video {
 }
 
 #subtitle-results {
+  width: 100%;
+  min-height: 0;
   max-height: min(280px, 34vh);
   overflow: auto;
+  overscroll-behavior: contain;
   padding-right: 2px;
+}
+
+.details-panel:not(.music-sidebar-active) #subtitle-results:not(:empty) {
+  flex: 1 1 180px;
+  min-height: 92px;
 }
 
 .subtitle-row {
@@ -2845,6 +2853,8 @@ video {
 }
 
 .subtitle-result {
+  width: 100%;
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 34px;
   gap: 8px;
@@ -2853,6 +2863,11 @@ video {
   border: 1px solid var(--line);
   border-radius: 6px;
   background: #151a1c;
+}
+
+.subtitle-result.error-row,
+.subtitle-result.muted-row {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .subtitle-result-copy {
