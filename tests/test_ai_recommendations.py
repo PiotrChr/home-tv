@@ -149,6 +149,49 @@ def test_ai_recommendation_uses_taste_watched_and_list_context(monkeypatch) -> N
         conn.close()
 
 
+def test_ai_recommendation_without_list_reads_all_lists_without_excluding_them(monkeypatch) -> None:
+    conn = memory_db()
+    listed_id = add_movie(conn, "Listed Candidate", 2022, rating=8.2)
+    candidate_id = add_movie(conn, "Global Pick", 2024, rating=9.2)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        payload = json.loads(messages[1]["content"])
+        assert payload["active_list"] == "All lists"
+        assert any("Weekend Queue" in item and "Listed Candidate" in item for item in payload["list_items"])
+        assert any("Listed Candidate" in item for item in payload["candidate_movies"])
+        return {
+            "media_id": candidate_id,
+            "title": "Global Pick",
+            "reason": "Uses the full library context.",
+            "question": "Is this title ok?",
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "global-ai", "password": "correct horse battery staple"}).status_code == 200
+        custom_list = client.post("/api/lists", json={"name": "Weekend Queue", "kind": "custom"}).json()
+        assert client.post(
+            f"/api/lists/{custom_list['id']}/items",
+            json={"item_type": "media", "media_id": listed_id},
+        ).status_code == 200
+
+        recommendation = client.post("/api/ai/recommendations", json={})
+        assert recommendation.status_code == 200
+        body = recommendation.json()
+        assert body["item"]["id"] == candidate_id
+        assert body["source"] == "ai"
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_mcp_can_set_preference_and_request_ai_recommendation(monkeypatch) -> None:
     conn = memory_db()
     movie_id = add_movie(conn, "MCP Preference", 2023, rating=8.3)

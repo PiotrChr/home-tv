@@ -294,7 +294,16 @@ User = Annotated[dict[str, Any], Depends(current_user)]
 
 DEFAULT_USER_LISTS = (("Watching", "watching"), ("Listening", "listening"))
 USER_LIST_KINDS = {"watching", "listening", "custom"}
-LIST_ITEM_META_FIELDS = {"item_id", "item_type", "media_id", "item_show_title", "item_added_at"}
+LIST_ITEM_META_FIELDS = {
+    "item_id",
+    "item_type",
+    "media_id",
+    "item_show_title",
+    "item_added_at",
+    "context_list_id",
+    "context_list_name",
+    "context_list_kind",
+}
 LIST_ITEM_SELECT = """
 SELECT i.id AS item_id,
        i.item_type,
@@ -1101,6 +1110,12 @@ def serialize_list_item(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str,
         "item_type": row["item_type"],
         "created_at": row["item_added_at"],
     }
+    if "context_list_id" in row.keys():
+        item["list"] = {
+            "id": row["context_list_id"],
+            "name": row["context_list_name"],
+            "kind": row["context_list_kind"],
+        }
     if row["item_type"] == "series":
         item["series"] = series_summary(conn, row["item_show_title"])
         return item
@@ -1566,7 +1581,37 @@ def list_context_items(
     limit: int = 60,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], set[int]]:
     if not list_id:
-        return None, [], set()
+        ensure_default_user_lists(conn, user_id)
+        rows = conn.execute(
+            f"""
+            SELECT i.id AS item_id,
+                   i.item_type,
+                   i.media_id,
+                   i.show_title AS item_show_title,
+                   i.created_at AS item_added_at,
+                   l.id AS context_list_id,
+                   l.name AS context_list_name,
+                   l.kind AS context_list_kind,
+                   m.*
+              FROM user_list_items i
+              JOIN user_lists l ON l.id = i.list_id
+              LEFT JOIN media m ON m.id = i.media_id
+             WHERE l.user_id = ?
+             ORDER BY CASE l.kind
+                        WHEN 'watching' THEN 0
+                        WHEN 'listening' THEN 1
+                        ELSE 2
+                      END,
+                      i.created_at DESC,
+                      i.id DESC
+             LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        items = [serialize_list_item(conn, row) for row in rows]
+        media_ids = {int(item["media"]["id"]) for item in items if item.get("media", {}).get("id")}
+        list_info = {"name": "All lists", "item_count": len(items)} if items else None
+        return list_info, items, media_ids
     list_row = get_user_list(conn, user_id, list_id)
     rows = conn.execute(
         f"""
@@ -1607,10 +1652,11 @@ def build_ai_recommendation_prompt(
 ) -> list[dict[str, str]]:
     list_lines = []
     for item in list_items[:40]:
+        prefix = f"{item.get('list', {}).get('name')}: " if item.get("list", {}).get("name") else ""
         if item.get("media"):
-            list_lines.append(ai_media_line(item["media"]))
+            list_lines.append(f"{prefix}{ai_media_line(item['media'])}")
         elif item.get("series"):
-            list_lines.append(f"Series | {item['series'].get('show_title')}")
+            list_lines.append(f"{prefix}Series | {item['series'].get('show_title')}")
     user_text = {
         "taste_description": taste or "No explicit taste description provided.",
         "additional_guidance": guidance or "",
@@ -1721,10 +1767,11 @@ async def build_ai_recommendation(
     watched, watched_ids = watched_movie_context(conn, user_id)
     list_info, list_items, list_media_ids = list_context_items(conn, user_id, payload.list_id)
     explicit_excludes = {int(media_id) for media_id in payload.exclude_media_ids if media_id}
-    excluded = watched_ids | list_media_ids | explicit_excludes
+    active_list_excludes = list_media_ids if payload.list_id is not None else set()
+    excluded = watched_ids | active_list_excludes | explicit_excludes
     candidates = ai_candidate_movies(conn, user_id, excluded)
     if not candidates:
-        candidates = ai_candidate_movies(conn, user_id, list_media_ids | explicit_excludes)
+        candidates = ai_candidate_movies(conn, user_id, active_list_excludes | explicit_excludes)
     ai_error = None
     source = "ai"
     try:

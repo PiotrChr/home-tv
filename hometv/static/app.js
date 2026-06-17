@@ -1543,21 +1543,17 @@ function renderListPageDetail(list) {
         <span>${escapeHtml(listKindLabel(list.kind))}</span>
         <h3>${escapeHtml(list.name)}</h3>
         <p>${escapeHtml(pluralize(list.item_count || 0, "item"))}</p>
-        <div class="collection-actions">
-          <button type="button" data-action="ai-recommend-list" title="AI recommend">
-            <i data-lucide="sparkles"></i><span>AI recommend</span>
-          </button>
-          ${canDelete ? `
+        ${canDelete ? `
+          <div class="collection-actions">
             <button type="button" class="danger-button" data-action="delete-list" title="Delete list">
               <i data-lucide="trash-2"></i><span>Delete</span>
             </button>
-          ` : ""}
-        </div>
+          </div>
+        ` : ""}
       </div>
     </div>
     <div class="member-list list-member-list"></div>
   `;
-  detail.querySelector('[data-action="ai-recommend-list"]').addEventListener("click", () => openAiRecommendDialog(list));
   if (canDelete) {
     detail.querySelector('[data-action="delete-list"]').addEventListener("click", () => deleteList(list));
   }
@@ -1598,16 +1594,16 @@ function listDetailRow(list, item) {
   return row;
 }
 
-function openAiRecommendDialog(list) {
+function openAiRecommendDialog() {
   state.aiRecommendation = {
-    listId: list?.id || null,
+    listId: null,
     item: null,
     excludeIds: [],
   };
   el("ai-recommend-title").textContent = "AI recommendation";
-  el("ai-recommend-subtitle").textContent = list?.name ? `Using ${list.name}` : "Using your watched movies";
+  el("ai-recommend-subtitle").textContent = "Using watched titles, ratings, lists, and the available library";
   el("ai-recommend-guidance").value = "";
-  el("ai-recommend-result").innerHTML = '<div class="muted-row">Looking through your library...</div>';
+  el("ai-recommend-result").innerHTML = '<div class="muted-row">Reading everything available...</div>';
   el("ai-recommend-status").textContent = "";
   el("ai-recommend-open").disabled = true;
   el("ai-recommend-dialog").showModal();
@@ -2988,6 +2984,7 @@ function renderActiveFilters() {
 function renderMediaList(gridId, emptyId, items) {
   const grid = el(gridId);
   grid.innerHTML = "";
+  grid.appendChild(aiRecommendTile());
   el(emptyId).classList.toggle("hidden", items.length > 0);
   for (const item of items) {
     grid.appendChild(mediaCard(item, () => openMediaItem(item)));
@@ -2998,11 +2995,29 @@ function renderMediaList(gridId, emptyId, items) {
 function renderAlbumList(gridId, emptyId, albums) {
   const grid = el(gridId);
   grid.innerHTML = "";
+  grid.appendChild(aiRecommendTile({ album: true }));
   el(emptyId).classList.toggle("hidden", albums.length > 0);
   for (const album of albums) {
     grid.appendChild(albumCard(album));
   }
   icons();
+}
+
+function aiRecommendTile(options = {}) {
+  const card = interactiveCard(() => openAiRecommendDialog());
+  card.classList.add("ai-recommend-tile");
+  if (options.album) card.classList.add("album-card");
+  card.setAttribute("aria-label", "Get an AI recommendation");
+  card.innerHTML = `
+    <div class="poster ${options.album ? "album-poster " : ""}ai-recommend-poster">
+      <i data-lucide="sparkles"></i>
+    </div>
+    <div class="card-copy">
+      <strong>AI recommend</strong>
+      <span>From everything available</span>
+    </div>
+  `;
+  return card;
 }
 
 function renderMusicPlaylists(playlists) {
@@ -3736,6 +3751,7 @@ async function loadSeries() {
     const data = await api(`/api/series?${params}`);
     const grid = el("series-grid");
     grid.innerHTML = "";
+    grid.appendChild(aiRecommendTile());
     el("series-empty").classList.toggle("hidden", data.items.length > 0);
     el("series-detail").classList.add("hidden");
     el("series-view").classList.remove("has-detail");

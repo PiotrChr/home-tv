@@ -899,6 +899,32 @@ nav {
   min-height: 238px;
 }
 
+.ai-recommend-tile {
+  border-color: rgba(92, 211, 157, 0.36);
+  background: #162023;
+}
+
+.ai-recommend-poster {
+  background: #1f3034;
+}
+
+.ai-recommend-poster svg {
+  width: 44px;
+  height: 44px;
+  color: var(--accent-2);
+  stroke-width: 1.5;
+}
+
+.ai-recommend-tile .card-copy strong {
+  color: var(--accent-2);
+  font-weight: 800;
+}
+
+.ai-recommend-tile .card-copy span {
+  font-size: 10px;
+  line-height: 1.35;
+}
+
 .media-card:hover,
 .media-card:focus-visible {
   border-color: var(--accent);
