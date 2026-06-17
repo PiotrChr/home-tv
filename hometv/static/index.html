@@ -56,6 +56,9 @@
             <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
               <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
             </button>
+            <button class="nav" data-view="movie-requests" data-count-key="movie_requests" data-admin-only="true" data-tooltip="Movie requests" title="Movie requests">
+              <i data-lucide="inbox"></i><span>Requests</span><small class="nav-count hidden"></small>
+            </button>
             <button class="nav" data-view="downloads" data-count-key="downloads" data-admin-only="true" data-tooltip="Direct URL imports" title="Direct URL imports">
               <i data-lucide="download"></i><span>Imports</span><small class="nav-count hidden"></small>
             </button>
@@ -268,6 +271,23 @@
         <section id="settings-view" class="settings-view hidden">
           <section class="dashboard-section settings-panel">
             <div class="section-heading">
+              <h3>Profile settings</h3>
+            </div>
+            <div class="profile-settings-row">
+              <span id="settings-avatar" class="profile-avatar settings-avatar"><i data-lucide="user-round"></i></span>
+              <div class="settings-profile-copy">
+                <strong id="settings-username"></strong>
+                <small>JPEG, PNG, WebP, or GIF up to 2 MB.</small>
+                <div class="profile-avatar-actions">
+                  <input id="settings-avatar-input" class="hidden-file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
+                  <button id="settings-avatar-upload" type="button"><i data-lucide="upload"></i><span>Upload avatar</span></button>
+                  <button id="settings-avatar-clear" class="icon-button" type="button" data-tooltip="Remove avatar" title="Remove avatar" aria-label="Remove avatar"><i data-lucide="trash-2"></i></button>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="dashboard-section settings-panel">
+            <div class="section-heading">
               <h3>User settings</h3>
             </div>
             <label class="toggle-row">
@@ -278,6 +298,21 @@
               </span>
             </label>
             <p id="settings-status" class="subtitle-search-state"></p>
+          </section>
+        </section>
+
+        <section id="movie-requests-view" class="metrics-view hidden">
+          <section class="catalog-header">
+            <div>
+              <p class="eyebrow">Admin</p>
+              <h3>Movie requests</h3>
+              <p class="section-subtitle">Requests from public search results that are not in the library.</p>
+            </div>
+            <div id="movie-requests-summary" class="catalog-summary"></div>
+          </section>
+          <section class="dashboard-section movie-requests-panel">
+            <div id="movie-requests-list" class="social-list"></div>
+            <div id="movie-requests-empty" class="empty compact-empty hidden">No movie requests yet.</div>
           </section>
         </section>
 

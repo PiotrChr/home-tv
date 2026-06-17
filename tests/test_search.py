@@ -186,6 +186,7 @@ def test_global_search_returns_local_and_remote_results(monkeypatch) -> None:
         assert "Example Show" in local_titles
         assert "Example Album" in local_titles
         assert body["remote"][0]["title"] == "Example Remote"
+        assert body["remote"][0]["requestable"] is True
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

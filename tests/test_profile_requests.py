@@ -1,0 +1,115 @@
+import sqlite3
+
+from fastapi.testclient import TestClient
+
+from hometv import app as app_module
+from hometv.database import SCHEMA
+from hometv.media import upsert_media
+
+
+ONE_PIXEL_PNG = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+)
+
+
+def test_profile_avatar_upload_and_delete(tmp_path) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    original_data_dir = app_module.settings.data_dir
+    object.__setattr__(app_module.settings, "data_dir", tmp_path)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        register = client.post("/api/auth/register", json={"username": "avatar-user", "password": "correct horse battery staple"})
+        assert register.status_code == 200
+
+        uploaded = client.put("/api/settings/avatar", json={"data_url": ONE_PIXEL_PNG})
+        assert uploaded.status_code == 200
+        avatar_url = uploaded.json()["avatar_url"]
+        assert avatar_url
+
+        image = client.get(avatar_url)
+        assert image.status_code == 200
+        assert image.headers["content-type"] == "image/png"
+        assert client.get("/api/me").json()["avatar_url"] == avatar_url
+
+        cleared = client.delete("/api/settings/avatar")
+        assert cleared.status_code == 200
+        assert cleared.json()["avatar_url"] is None
+        assert client.get(avatar_url).status_code == 404
+    finally:
+        object.__setattr__(app_module.settings, "data_dir", original_data_dir)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_movie_requests_can_be_created_and_marked_by_admin() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    upsert_media(
+        conn,
+        {
+            "path": "/movies/the-matrix.mkv",
+            "title": "The Matrix",
+            "sort_title": "matrix",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "year": 1999,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        admin = TestClient(app_module.app)
+        regular = TestClient(app_module.app)
+        assert admin.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple"}).status_code == 200
+
+        exists = regular.post("/api/movie-requests", json={"title": "The Matrix", "year": "1999"})
+        assert exists.status_code == 409
+
+        created = regular.post(
+            "/api/movie-requests",
+            json={
+                "title": "Missing Movie",
+                "year": "2026",
+                "provider": "TMDb",
+                "external_url": "https://example.test/movie",
+            },
+        )
+        assert created.status_code == 200
+        assert created.json()["created"] is True
+        request_id = created.json()["request"]["id"]
+
+        duplicate = regular.post("/api/movie-requests", json={"title": "Missing Movie", "year": "2026"})
+        assert duplicate.status_code == 200
+        assert duplicate.json()["created"] is False
+        assert duplicate.json()["request"]["id"] == request_id
+
+        listed = admin.get("/api/admin/movie-requests").json()
+        assert listed["counts"]["pending"] == 1
+        assert listed["items"][0]["title"] == "Missing Movie"
+        assert listed["items"][0]["user"]["username"] == "regular"
+
+        updated = admin.patch(f"/api/admin/movie-requests/{request_id}", json={"status": "added"})
+        assert updated.status_code == 200
+        assert updated.json()["request"]["status"] == "added"
+        assert updated.json()["request"]["handled_by_user"]["username"] == "owner"
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

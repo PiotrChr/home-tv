@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS user_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   show_activity INTEGER NOT NULL DEFAULT 0,
+  avatar_path TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -245,6 +246,30 @@ CREATE INDEX IF NOT EXISTS idx_user_recommendations_to
 
 CREATE INDEX IF NOT EXISTS idx_user_recommendations_from
   ON user_recommendations(from_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS movie_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  normalized_title TEXT NOT NULL,
+  year TEXT,
+  provider TEXT,
+  subtitle TEXT,
+  external_url TEXT,
+  image_url TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  handled_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  handled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (status IN ('pending', 'handled', 'added'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_movie_requests_status
+  ON movie_requests(status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_movie_requests_user
+  ON movie_requests(user_id, created_at DESC);
 """
 
 
@@ -276,6 +301,10 @@ MEDIA_COLUMN_DEFINITIONS = {
     "duplicate_of_id": "INTEGER REFERENCES media(id) ON DELETE SET NULL",
 }
 
+USER_SETTINGS_COLUMN_DEFINITIONS = {
+    "avatar_path": "TEXT",
+}
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
@@ -289,6 +318,7 @@ def init_db(settings: Settings) -> None:
     with connect(settings.db_path) as conn:
         conn.executescript(SCHEMA)
         ensure_media_columns(conn)
+        ensure_user_settings_columns(conn)
 
 
 def ensure_media_columns(conn: sqlite3.Connection) -> None:
@@ -299,6 +329,13 @@ def ensure_media_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_show_title ON media(show_title)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_plex_guid ON media(plex_guid)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_duplicate_of ON media(duplicate_of_id)")
+
+
+def ensure_user_settings_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(user_settings)").fetchall()}
+    for column, definition in USER_SETTINGS_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE user_settings ADD COLUMN {column} {definition}")
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

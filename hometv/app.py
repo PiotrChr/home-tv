@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import mimetypes
 import sqlite3
@@ -8,6 +10,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
@@ -43,6 +46,14 @@ from .transcode import HlsManager
 SESSION_COOKIE = "home_tv_session"
 STATIC_DIR = Path(__file__).parent / "static"
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+AVATAR_MIME_EXTENSIONS = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+MOVIE_REQUEST_STATUSES = {"pending", "handled", "added"}
 
 app = FastAPI(title="Home TV", version="0.1.0")
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
@@ -108,6 +119,23 @@ class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
 
 
+class AvatarUploadRequest(BaseModel):
+    data_url: str = Field(min_length=32, max_length=3_000_000)
+
+
+class MovieRequestCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    year: str | None = Field(default=None, max_length=24)
+    provider: str | None = Field(default=None, max_length=80)
+    subtitle: str | None = Field(default=None, max_length=240)
+    external_url: str | None = Field(default=None, max_length=500)
+    image_url: str | None = Field(default=None, max_length=500)
+
+
+class MovieRequestStatusUpdate(BaseModel):
+    status: str = Field(max_length=24)
+
+
 class NotificationStatusRequest(BaseModel):
     read: bool = True
 
@@ -140,7 +168,20 @@ def current_user(request: Request, conn: Db) -> dict[str, Any]:
     payload = verify_session(token, settings.secret_key)
     if not payload or not payload.get("uid"):
         raise HTTPException(status_code=401, detail="Invalid session")
-    row = conn.execute("SELECT id, username, role, created_at FROM users WHERE id = ?", (payload["uid"],)).fetchone()
+    row = conn.execute(
+        """
+        SELECT u.id,
+               u.username,
+               u.role,
+               u.created_at,
+               us.avatar_path,
+               us.updated_at AS settings_updated_at
+          FROM users u
+          LEFT JOIN user_settings us ON us.user_id = u.id
+         WHERE u.id = ?
+        """,
+        (payload["uid"],),
+    ).fetchone()
     if not row:
         raise HTTPException(status_code=401, detail="Invalid session")
     data = row_to_dict(row) or {}
@@ -148,6 +189,9 @@ def current_user(request: Request, conn: Db) -> dict[str, Any]:
         conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (data["id"],))
         conn.commit()
         data["role"] = "admin"
+    data["avatar_url"] = avatar_url_for(data.get("id"), data.get("avatar_path"), data.get("settings_updated_at"))
+    data.pop("avatar_path", None)
+    data.pop("settings_updated_at", None)
     return data
 
 
@@ -223,8 +267,8 @@ def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
     now = utcnow()
     conn.execute(
         """
-        INSERT OR IGNORE INTO user_settings (user_id, show_activity, created_at, updated_at)
-        VALUES (?, 0, ?, ?)
+        INSERT OR IGNORE INTO user_settings (user_id, show_activity, avatar_path, created_at, updated_at)
+        VALUES (?, 0, NULL, ?, ?)
         """,
         (user_id, now, now),
     )
@@ -233,12 +277,83 @@ def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
     return row
 
 
+def avatar_url_for(user_id: Any, avatar_path: str | None, version: str | None = None) -> str | None:
+    if not user_id or not avatar_path:
+        return None
+    url = f"/api/users/{int(user_id)}/avatar"
+    if version:
+        url = f"{url}?v={quote(str(version), safe='')}"
+    return url
+
+
 def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     return {
         "show_activity": bool(data.get("show_activity")),
+        "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
         "updated_at": data.get("updated_at"),
     }
+
+
+def avatar_file_path(name: str | None) -> Path | None:
+    if not name:
+        return None
+    path = (settings.avatar_dir / Path(name).name).resolve()
+    try:
+        path.relative_to(settings.avatar_dir.resolve())
+    except ValueError:
+        return None
+    return path
+
+
+def avatar_magic_matches(body: bytes, mime_type: str) -> bool:
+    if mime_type == "image/jpeg":
+        return body.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/png":
+        return body.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/webp":
+        return len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] == b"WEBP"
+    if mime_type == "image/gif":
+        return body.startswith((b"GIF87a", b"GIF89a"))
+    return False
+
+
+def decode_avatar_upload(data_url: str) -> tuple[str, bytes]:
+    try:
+        header, encoded = data_url.split(",", 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Avatar upload must be a data URL") from exc
+    header_parts = header.split(";")
+    mime_type = header_parts[0].removeprefix("data:").lower()
+    if mime_type not in AVATAR_MIME_EXTENSIONS or "base64" not in header_parts[1:]:
+        raise HTTPException(status_code=400, detail="Avatar must be a JPEG, PNG, WebP, or GIF image")
+    try:
+        body = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Avatar image data is invalid") from exc
+    if not body:
+        raise HTTPException(status_code=400, detail="Avatar image is empty")
+    if len(body) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="Avatar image must be 2 MB or smaller")
+    if not avatar_magic_matches(body, mime_type):
+        raise HTTPException(status_code=400, detail="Avatar image type does not match the uploaded file")
+    return mime_type, body
+
+
+def store_avatar(conn: sqlite3.Connection, user_id: int, mime_type: str, body: bytes) -> sqlite3.Row:
+    settings.avatar_dir.mkdir(parents=True, exist_ok=True)
+    for stale in settings.avatar_dir.glob(f"{user_id}.*"):
+        stale.unlink(missing_ok=True)
+    filename = f"{user_id}{AVATAR_MIME_EXTENSIONS[mime_type]}"
+    path = settings.avatar_dir / filename
+    path.write_bytes(body)
+    now = utcnow()
+    conn.execute(
+        "UPDATE user_settings SET avatar_path = ?, updated_at = ? WHERE user_id = ?",
+        (filename, now, user_id),
+    )
+    conn.commit()
+    return conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
 
 
 def serialize_notification(row: sqlite3.Row) -> dict[str, Any]:
@@ -908,6 +1023,7 @@ def public_user(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | No
         "username": data.get("username"),
         "role": data.get("role"),
         "created_at": data.get("created_at"),
+        "avatar_url": avatar_url_for(data.get("id"), data.get("avatar_path"), data.get("settings_updated_at")),
     }
 
 
@@ -918,7 +1034,20 @@ def friendship_pair(user_id: int, other_user_id: int) -> tuple[int, int]:
 
 
 def get_public_user(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
-    row = conn.execute("SELECT id, username, role, created_at FROM users WHERE id = ?", (user_id,)).fetchone()
+    row = conn.execute(
+        """
+        SELECT u.id,
+               u.username,
+               u.role,
+               u.created_at,
+               us.avatar_path,
+               us.updated_at AS settings_updated_at
+          FROM users u
+          LEFT JOIN user_settings us ON us.user_id = u.id
+         WHERE u.id = ?
+        """,
+        (user_id,),
+    ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
     return row
@@ -1056,6 +1185,101 @@ def merge_labels(*groups: list[str]) -> list[str]:
     return merged[:32]
 
 
+def clean_request_text(value: str | None, limit: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).strip().split())
+    return cleaned[:limit] if cleaned else None
+
+
+def normalize_request_year(value: str | None) -> str | None:
+    cleaned = clean_request_text(value, 24)
+    if not cleaned:
+        return None
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    return digits[:4] if len(digits) >= 4 else cleaned[:24]
+
+
+def movie_request_key(title: str) -> str:
+    return normalize_sort_title(title).strip().lower()
+
+
+def movie_exists_in_library(conn: sqlite3.Connection, title: str, year: str | None = None) -> bool:
+    normalized = movie_request_key(title)
+    if not normalized:
+        return False
+    year_value = int(year) if year and year.isdigit() and len(year) == 4 else None
+    params: list[Any] = [normalized, title.strip().lower()]
+    year_clause = ""
+    if year_value is not None:
+        year_clause = "AND (year = ? OR year IS NULL)"
+        params.append(year_value)
+    row = conn.execute(
+        f"""
+        SELECT 1
+          FROM media
+         WHERE kind IN ('movie', 'video')
+           AND duplicate_of_id IS NULL
+           AND (lower(sort_title) = ? OR lower(title) = ?)
+           {year_clause}
+         LIMIT 1
+        """,
+        params,
+    ).fetchone()
+    return bool(row)
+
+
+def request_row_for_user(
+    conn: sqlite3.Connection,
+    user_id: int,
+    normalized_title: str,
+    year: str | None,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT *
+          FROM movie_requests
+         WHERE user_id = ?
+           AND normalized_title = ?
+           AND COALESCE(year, '') = COALESCE(?, '')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1
+        """,
+        (user_id, normalized_title, year),
+    ).fetchone()
+
+
+def annotate_remote_search_results(
+    conn: sqlite3.Connection,
+    user_id: int,
+    results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    annotated: list[dict[str, Any]] = []
+    for item in results:
+        data = dict(item)
+        if data.get("type") == "movie" or data.get("kind") == "movie":
+            title = str(data.get("title") or "")
+            year = normalize_request_year(str(data.get("year") or "") or None)
+            in_library = movie_exists_in_library(conn, title, year)
+            data["in_library"] = in_library
+            data["requestable"] = not in_library
+            if not in_library:
+                row = request_row_for_user(conn, user_id, movie_request_key(title), year)
+                data["request_status"] = row["status"] if row else None
+                data["request_id"] = row["id"] if row else None
+        annotated.append(data)
+    return annotated
+
+
+def serialize_movie_request(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    user_id = data.get("user_id")
+    handled_by_user_id = data.get("handled_by_user_id")
+    data["user"] = public_user(get_public_user(conn, int(user_id))) if user_id else None
+    data["handled_by_user"] = public_user(get_public_user(conn, int(handled_by_user_id))) if handled_by_user_id else None
+    return data
+
+
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
@@ -1144,6 +1368,8 @@ def friend_activity_items(
                u.username AS friend_username,
                u.role AS friend_role,
                u.created_at AS friend_created_at,
+               us.avatar_path AS friend_avatar_path,
+               us.updated_at AS friend_settings_updated_at,
                p.position_seconds AS progress_seconds,
                p.duration_seconds AS progress_duration_seconds,
                p.completed AS progress_completed,
@@ -1163,7 +1389,14 @@ def friend_activity_items(
         (*friend_ids, limit),
     ).fetchall()
     items: list[dict[str, Any]] = []
-    meta_fields = {"friend_id", "friend_username", "friend_role", "friend_created_at"}
+    meta_fields = {
+        "friend_id",
+        "friend_username",
+        "friend_role",
+        "friend_created_at",
+        "friend_avatar_path",
+        "friend_settings_updated_at",
+    }
     for row in rows:
         media_data = media_item_to_dict({key: row[key] for key in row.keys() if key not in meta_fields}) or {}
         items.append(
@@ -1173,6 +1406,7 @@ def friend_activity_items(
                     "username": row["friend_username"],
                     "role": row["friend_role"],
                     "created_at": row["friend_created_at"],
+                    "avatar_url": avatar_url_for(row["friend_id"], row["friend_avatar_path"], row["friend_settings_updated_at"]),
                 },
                 "media": media_data,
                 "last_watched_at": row["last_watched_at"],
@@ -1293,6 +1527,37 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     return serialize_user_settings(row)
 
 
+@app.put("/api/settings/avatar")
+def upload_avatar(payload: AvatarUploadRequest, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    ensure_user_settings(conn, user_id)
+    mime_type, body = decode_avatar_upload(payload.data_url)
+    return serialize_user_settings(store_avatar(conn, user_id, mime_type, body))
+
+
+@app.delete("/api/settings/avatar")
+def delete_avatar(user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    row = ensure_user_settings(conn, user_id)
+    path = avatar_file_path(row["avatar_path"])
+    if path:
+        path.unlink(missing_ok=True)
+    conn.execute("UPDATE user_settings SET avatar_path = NULL, updated_at = ? WHERE user_id = ?", (utcnow(), user_id))
+    conn.commit()
+    row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+    return serialize_user_settings(row)
+
+
+@app.get("/api/users/{target_user_id}/avatar")
+def user_avatar(target_user_id: int, user: User, conn: Db) -> Response:
+    get_public_user(conn, target_user_id)
+    row = ensure_user_settings(conn, target_user_id)
+    path = avatar_file_path(row["avatar_path"])
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
+
 @app.get("/api/notifications")
 def list_notifications(user: User, conn: Db, limit: int = Query(60, ge=1, le=200)) -> dict[str, Any]:
     user_id = int(user["id"])
@@ -1354,23 +1619,29 @@ def list_users(
     limit: int = Query(5, ge=1, le=50),
 ) -> dict[str, Any]:
     user_id = int(user["id"])
-    filters = ["id != ?"]
+    filters = ["u.id != ?"]
     params: list[Any] = [user_id]
     query = " ".join((q or "").strip().split())
     if query:
-        filters.append("lower(username) LIKE ?")
+        filters.append("lower(u.username) LIKE ?")
         params.append(f"%{query.lower()}%")
     total = conn.execute(
-        f"SELECT COUNT(*) AS count FROM users WHERE {' AND '.join(filters)}",
+        f"SELECT COUNT(*) AS count FROM users u WHERE {' AND '.join(filters)}",
         params,
     ).fetchone()["count"]
     params.append(limit)
     rows = conn.execute(
         f"""
-        SELECT id, username, role, created_at
-          FROM users
+        SELECT u.id,
+               u.username,
+               u.role,
+               u.created_at,
+               us.avatar_path,
+               us.updated_at AS settings_updated_at
+          FROM users u
+          LEFT JOIN user_settings us ON us.user_id = u.id
          WHERE {' AND '.join(filters)}
-         ORDER BY created_at DESC, id DESC
+         ORDER BY u.created_at DESC, u.id DESC
          LIMIT ?
         """,
         params,
@@ -1686,6 +1957,9 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
     list_count = conn.execute("SELECT COUNT(*) AS count FROM user_lists WHERE user_id = ?", (user_id,)).fetchone()["count"]
     people_count = conn.execute("SELECT COUNT(*) AS count FROM users WHERE id != ?", (user_id,)).fetchone()["count"]
     import_count = conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"]
+    movie_request_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM movie_requests WHERE status = 'pending'"
+    ).fetchone()["count"]
     media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
     movie_like_count = media_counts.get("movie", 0) + media_counts.get("video", 0)
     catalog_total = sum(media_counts.values())
@@ -1699,6 +1973,7 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
             "lists": int(list_count or 0),
             "people": int(people_count or 0),
             "downloads": int(import_count or 0),
+            "movie_requests": int(movie_request_count or 0) if user.get("role") == "admin" else 0,
             "notifications": notification_unread_count(conn, user_id),
         }
     }
@@ -1859,7 +2134,21 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
 @app.post("/api/libraries/scan")
 def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)
+    started_at = utcnow()
     result = scanner.scan(conn)
+    result["new_movies"] = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) AS count
+              FROM media
+             WHERE kind IN ('movie', 'video')
+               AND duplicate_of_id IS NULL
+               AND added_at >= ?
+            """,
+            (started_at,),
+        ).fetchone()["count"]
+        or 0
+    )
     conn.commit()
     return {"status": "ok", **result}
 
@@ -1882,8 +2171,124 @@ async def global_search(
     if len(query) < 2:
         return {"query": query, "local": [], "remote": []}
     local = local_search_results(conn, query, limit)
-    remote = await remote_search_results(settings, query, limit)
+    remote = annotate_remote_search_results(conn, int(user["id"]), await remote_search_results(settings, query, limit))
     return {"query": query, "local": local, "remote": remote}
+
+
+@app.post("/api/movie-requests")
+def create_movie_request(payload: MovieRequestCreate, user: User, conn: Db) -> dict[str, Any]:
+    title = clean_request_text(payload.title, 240)
+    if not title:
+        raise HTTPException(status_code=400, detail="Movie title is required")
+    year = normalize_request_year(payload.year)
+    normalized_title = movie_request_key(title)
+    if not normalized_title:
+        raise HTTPException(status_code=400, detail="Movie title is required")
+    if movie_exists_in_library(conn, title, year):
+        raise HTTPException(status_code=409, detail="This movie is already in the library")
+    user_id = int(user["id"])
+    existing = request_row_for_user(conn, user_id, normalized_title, year)
+    if existing:
+        return {"status": "ok", "created": False, "request": serialize_movie_request(conn, existing)}
+    now = utcnow()
+    cur = conn.execute(
+        """
+        INSERT INTO movie_requests (
+          user_id, title, normalized_title, year, provider, subtitle, external_url, image_url,
+          status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """,
+        (
+            user_id,
+            title,
+            normalized_title,
+            year,
+            clean_request_text(payload.provider, 80),
+            clean_request_text(payload.subtitle, 240),
+            clean_request_text(payload.external_url, 500),
+            clean_request_text(payload.image_url, 500),
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return {"status": "ok", "created": True, "request": serialize_movie_request(conn, row)}
+
+
+@app.get("/api/admin/movie-requests")
+def list_movie_requests(
+    user: User,
+    conn: Db,
+    status: str | None = None,
+    limit: int = Query(100, ge=1, le=250),
+) -> dict[str, Any]:
+    require_admin(user)
+    status_filter = status.strip().lower() if status else None
+    if status_filter and status_filter not in MOVIE_REQUEST_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported movie request status")
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status_filter:
+        clauses.append("status = ?")
+        params.append(status_filter)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM movie_requests
+          {where}
+         ORDER BY CASE status
+                    WHEN 'pending' THEN 0
+                    WHEN 'handled' THEN 1
+                    WHEN 'added' THEN 2
+                    ELSE 3
+                  END,
+                  updated_at DESC,
+                  id DESC
+         LIMIT ?
+        """,
+        (*params, limit),
+    ).fetchall()
+    count_rows = conn.execute(
+        "SELECT status AS name, COUNT(*) AS count FROM movie_requests GROUP BY status"
+    ).fetchall()
+    return {
+        "items": [serialize_movie_request(conn, row) for row in rows],
+        "counts": group_count_rows(count_rows),
+    }
+
+
+@app.patch("/api/admin/movie-requests/{request_id}")
+def update_movie_request(
+    request_id: int,
+    payload: MovieRequestStatusUpdate,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_admin(user)
+    status = payload.status.strip().lower()
+    if status not in MOVIE_REQUEST_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported movie request status")
+    handled_at = None if status == "pending" else utcnow()
+    handled_by = None if status == "pending" else int(user["id"])
+    cur = conn.execute(
+        """
+        UPDATE movie_requests
+           SET status = ?,
+               handled_by_user_id = ?,
+               handled_at = ?,
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (status, handled_by, handled_at, utcnow(), request_id),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Movie request not found")
+    conn.commit()
+    row = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (request_id,)).fetchone()
+    return {"status": "ok", "request": serialize_movie_request(conn, row)}
 
 
 @app.get("/api/media")

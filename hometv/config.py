@@ -75,6 +75,10 @@ class Settings:
         return self.data_dir / "art"
 
     @property
+    def avatar_dir(self) -> Path:
+        return self.data_dir / "avatars"
+
+    @property
     def transcode_dir(self) -> Path:
         return self.data_dir / "transcodes"
 
@@ -107,6 +111,7 @@ class Settings:
         for path in [
             self.data_dir,
             self.art_dir,
+            self.avatar_dir,
             self.transcode_dir,
             self.managed_subtitles_dir,
         ]:

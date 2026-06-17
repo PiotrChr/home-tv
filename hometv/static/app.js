@@ -23,6 +23,7 @@ const state = {
   searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
+  movieRequests: [],
   currentPlayback: null,
   selected: null,
   pendingListItem: null,
@@ -139,6 +140,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   }
   if (section === "notifications") return { ...route, view: "notifications", title: "Notifications" };
   if (section === "settings") return { ...route, view: "settings", title: "Settings" };
+  if (section === "requests") return { ...route, view: "movie-requests", title: "Requests" };
   if (section === "metrics") return { ...route, view: "metrics", title: "Metrics" };
   if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
   return route;
@@ -175,6 +177,7 @@ function routeForState() {
   if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
   if (state.view === "notifications") return "/notifications";
   if (state.view === "settings") return "/settings";
+  if (state.view === "movie-requests") return "/requests";
   if (state.view === "metrics") return "/metrics";
   if (state.view === "downloads") return "/imports";
   return "/";
@@ -493,6 +496,9 @@ function bindEvents() {
   el("subtitle-search").addEventListener("submit", searchSubtitles);
   el("download-form").addEventListener("submit", createDownload);
   el("settings-show-activity").addEventListener("change", saveUserSettings);
+  el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
+  el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
+  el("settings-avatar-clear").addEventListener("click", clearAvatar);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") sendPlaybackBeacon("progress");
@@ -503,6 +509,8 @@ function bindEvents() {
     playerMain.addEventListener("pointerdown", handleFullscreenActivity);
   }
   document.addEventListener("keydown", handleFullscreenActivity);
+  document.addEventListener("keydown", handlePlaybackKeyboard);
+  document.addEventListener("wheel", handlePlaybackWheel, { passive: false });
   window.addEventListener("popstate", async () => {
     applyRouteFromLocation();
     await loadCurrentView();
@@ -702,6 +710,9 @@ function renderGlobalSearchResults() {
   panel.querySelectorAll("[data-search-index]").forEach((button) => {
     button.addEventListener("click", () => openGlobalSearchItem(Number(button.dataset.searchIndex)));
   });
+  panel.querySelectorAll("[data-request-index]").forEach((button) => {
+    button.addEventListener("click", () => requestSearchMovie(Number(button.dataset.requestIndex), button));
+  });
   icons();
 }
 
@@ -716,14 +727,33 @@ function searchGroupMarkup(label, items, offset) {
 
 function searchResultMarkup(item, index) {
   const active = index === state.searchActiveIndex ? " active" : "";
+  const requestButton = searchRequestButtonMarkup(item, index);
   return `
-    <button type="button" class="search-result${active}" data-search-index="${index}">
-      <span class="search-result-art">${searchResultArt(item)}</span>
-      <span class="search-result-copy">
-        <strong>${escapeHtml(item.title || "Untitled")}</strong>
-        <small>${escapeHtml(item.subtitle || searchResultKindLabel(item))}</small>
-      </span>
-      <span class="search-result-source">${escapeHtml(item.scope === "remote" ? item.provider || "Public" : searchResultKindLabel(item))}</span>
+    <div class="search-result-row${active}">
+      <button type="button" class="search-result${active}" data-search-index="${index}">
+        <span class="search-result-art">${searchResultArt(item)}</span>
+        <span class="search-result-copy">
+          <strong>${escapeHtml(item.title || "Untitled")}</strong>
+          <small>${escapeHtml(item.subtitle || searchResultKindLabel(item))}</small>
+        </span>
+        <span class="search-result-source">${escapeHtml(item.scope === "remote" ? item.provider || "Public" : searchResultKindLabel(item))}</span>
+      </button>
+      ${requestButton}
+    </div>
+  `;
+}
+
+function searchRequestButtonMarkup(item, index) {
+  if (item.scope !== "remote" || item.requestable !== true || item.type !== "movie") return "";
+  const status = item.request_status || "";
+  if (status) {
+    const label = { pending: "Requested", handled: "Handled", added: "Added" }[status] || "Requested";
+    const icon = { pending: "clock", handled: "check", added: "library" }[status] || "clock";
+    return `<button type="button" class="search-result-request" disabled><i data-lucide="${icon}"></i><span>${escapeHtml(label)}</span></button>`;
+  }
+  return `
+    <button type="button" class="search-result-request" data-request-index="${index}" data-tooltip="Request movie" aria-label="Request ${escapeHtml(item.title || "movie")}">
+      <i data-lucide="send"></i><span>Request</span>
     </button>
   `;
 }
@@ -807,6 +837,33 @@ async function openGlobalSearchItem(index) {
     return;
   }
   if (item.media?.id) openMediaItem(item.media);
+}
+
+async function requestSearchMovie(index, button) {
+  const item = globalSearchItems()[index];
+  if (!item || item.scope !== "remote") return;
+  button.disabled = true;
+  try {
+    const result = await api("/api/movie-requests", {
+      method: "POST",
+      body: JSON.stringify({
+        title: item.title || "Untitled",
+        year: item.year || null,
+        provider: item.provider || null,
+        subtitle: item.subtitle || null,
+        external_url: item.external_url || null,
+        image_url: item.image_url || null,
+      }),
+    });
+    item.request_status = result.request?.status || "pending";
+    item.request_id = result.request?.id || null;
+    showToast(result.created ? "Movie requested" : "Movie already requested", item.title || "");
+    renderGlobalSearchResults();
+    await loadSidebarCounts();
+  } catch (error) {
+    button.disabled = false;
+    showToast("Request failed", error.message, 8000);
+  }
 }
 
 async function loadSidebarCounts() {
@@ -1043,6 +1100,22 @@ async function loadCurrentView() {
     await loadAppMetrics();
     return;
   }
+  if (state.view === "movie-requests") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Movie requests are only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
+    el("movie-requests-view").classList.remove("hidden");
+    await loadMovieRequests();
+    return;
+  }
   if (state.view === "notifications") {
     el("notifications-view").classList.remove("hidden");
     await loadNotificationsPage();
@@ -1099,6 +1172,7 @@ function hideViews() {
     "people-view",
     "user-profile-view",
     "settings-view",
+    "movie-requests-view",
     "metrics-view",
     "notifications-view",
   ].forEach((id) => {
@@ -1900,7 +1974,7 @@ function renderUsers(data) {
     el("users-summary").textContent = total > users.length ? `Showing ${users.length} newest of ${total}.` : `${pluralize(total, "user")} available.`;
   }
   for (const user of users) {
-    const row = socialRow(user.username, friendshipStatusLine(user), "user-round");
+    const row = socialRow(user.username, friendshipStatusLine(user), "user-round", user);
     makeSocialRowClickable(row, () => showUserProfile(user.id), `Open ${user.username}'s profile`);
     const actions = row.querySelector(".social-actions");
     actions.appendChild(friendshipActionButton(user));
@@ -1997,6 +2071,7 @@ function renderRecommendations(recommendations) {
       recommendationTitle(recommendation),
       recommendationLine(recommendation),
       recommendation.item_type === "series" ? "tv" : "send",
+      recommendation.from_user,
     );
     if (recommendation.status === "unread") row.classList.add("unread");
     const actions = row.querySelector(".social-actions");
@@ -2062,6 +2137,7 @@ function renderFriendActivity(items) {
       displayTitle(media),
       `${item.friend?.username || "Friend"} · ${activityStatus(item)} · ${metaLine(media)}`,
       media.kind === "tv" ? "tv" : "clapperboard",
+      item.friend,
     );
     row.setAttribute("role", "button");
     row.tabIndex = 0;
@@ -2140,7 +2216,7 @@ function renderUserProfile(data) {
   const stats = data.stats || {};
   el("user-profile-content").innerHTML = `
     <section class="profile-hero">
-      <span class="profile-avatar"><i data-lucide="user-round"></i></span>
+      <span class="profile-avatar">${avatarMarkup(user)}</span>
       <div class="profile-copy">
         <p class="eyebrow">${escapeHtml(status)}</p>
         <h3>${escapeHtml(user.username || "User")}</h3>
@@ -2218,8 +2294,166 @@ async function loadSettings() {
 }
 
 function renderSettings() {
+  const userProfile = { ...(state.user || {}), avatar_url: state.settings?.avatar_url || state.user?.avatar_url };
+  if (state.user) state.user.avatar_url = userProfile.avatar_url || null;
+  el("settings-avatar").innerHTML = avatarMarkup(userProfile);
+  el("settings-username").textContent = state.user?.username || "Profile";
+  el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-status").textContent = "";
+  icons();
+}
+
+async function uploadSelectedAvatar(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    showToast("Avatar upload failed", "Choose an image file.", 8000);
+    return;
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    showToast("Avatar upload failed", "Choose an image up to 2 MB.", 8000);
+    return;
+  }
+  el("settings-status").textContent = "Uploading...";
+  try {
+    const dataUrl = await fileToDataUrl(file);
+    state.settings = await api("/api/settings/avatar", {
+      method: "PUT",
+      body: JSON.stringify({ data_url: dataUrl }),
+    });
+    if (state.user) state.user.avatar_url = state.settings.avatar_url;
+    renderSettings();
+    showToast("Avatar updated");
+  } catch (error) {
+    el("settings-status").textContent = error.message;
+    showToast("Avatar upload failed", error.message, 8000);
+  }
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read the selected file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function clearAvatar() {
+  el("settings-avatar-clear").disabled = true;
+  el("settings-status").textContent = "Removing...";
+  try {
+    state.settings = await api("/api/settings/avatar", { method: "DELETE" });
+    if (state.user) state.user.avatar_url = null;
+    renderSettings();
+    showToast("Avatar removed");
+  } catch (error) {
+    el("settings-status").textContent = error.message;
+    el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
+  }
+}
+
+async function loadMovieRequests() {
+  return withLoading("Loading movie requests", async () => {
+    const data = await api("/api/admin/movie-requests");
+    state.movieRequests = data.items || [];
+    renderMovieRequests(data);
+  });
+}
+
+function renderMovieRequests(data) {
+  const counts = data.counts || {};
+  el("movie-requests-summary").innerHTML = `
+    ${metricsSummaryCard("Pending", counts.pending || 0, "Needs review")}
+    ${metricsSummaryCard("Added", counts.added || 0, "In library")}
+    ${metricsSummaryCard("Handled", counts.handled || 0, "Resolved")}
+  `;
+  const container = el("movie-requests-list");
+  const requests = data.items || [];
+  container.innerHTML = "";
+  el("movie-requests-empty").classList.toggle("hidden", requests.length > 0);
+  for (const request of requests) {
+    const row = document.createElement("article");
+    row.className = `social-row movie-request-row status-${request.status || "pending"}`;
+    row.innerHTML = `
+      <span class="social-avatar movie-request-art">${movieRequestArt(request)}</span>
+      <span class="social-copy">
+        <strong>${escapeHtml(request.title || "Untitled")}</strong>
+        <small>${escapeHtml(movieRequestLine(request))}</small>
+      </span>
+      <span class="request-status">${escapeHtml(requestStatusLabel(request.status))}</span>
+      <span class="social-actions"></span>
+    `;
+    const actions = row.querySelector(".social-actions");
+    if (request.external_url) {
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "icon-button";
+      open.dataset.tooltip = "Open source";
+      open.setAttribute("aria-label", `Open ${request.title}`);
+      open.innerHTML = '<i data-lucide="external-link"></i>';
+      open.addEventListener("click", () => window.open(request.external_url, "_blank", "noopener"));
+      actions.appendChild(open);
+    }
+    if (request.status === "pending") {
+      actions.appendChild(movieRequestActionButton(request, "added", "library", "Added"));
+      actions.appendChild(movieRequestActionButton(request, "handled", "check", "Handled"));
+    } else {
+      actions.appendChild(movieRequestActionButton(request, "pending", "rotate-ccw", "Reopen"));
+    }
+    container.appendChild(row);
+  }
+  icons();
+}
+
+function movieRequestArt(request) {
+  if (request.image_url) {
+    return `<img src="${escapeHtml(request.image_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
+  }
+  return '<i data-lucide="film"></i>';
+}
+
+function movieRequestLine(request) {
+  const parts = [];
+  if (request.user?.username) parts.push(`Requested by ${request.user.username}`);
+  if (request.year) parts.push(String(request.year));
+  if (request.provider) parts.push(String(request.provider));
+  if (request.created_at) parts.push(formatDateTime(request.created_at));
+  if (request.handled_by_user?.username && request.handled_at) {
+    parts.push(`${requestStatusLabel(request.status)} by ${request.handled_by_user.username} ${formatDate(request.handled_at)}`);
+  }
+  return parts.join(" · ");
+}
+
+function requestStatusLabel(status) {
+  return { pending: "Pending", handled: "Handled", added: "Added" }[status] || "Pending";
+}
+
+function movieRequestActionButton(request, status, icon, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "social-action";
+  button.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(label)}</span>`;
+  button.addEventListener("click", () => updateMovieRequestStatus(request.id, status, button));
+  return button;
+}
+
+async function updateMovieRequestStatus(id, status, button) {
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/admin/movie-requests/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    showToast("Movie request updated", requestStatusLabel(status));
+    await Promise.all([loadMovieRequests(), loadSidebarCounts()]);
+  } catch (error) {
+    showToast("Update failed", error.message, 8000);
+    if (button) button.disabled = false;
+  }
 }
 
 async function loadAppMetrics() {
@@ -2380,11 +2614,18 @@ async function saveUserSettings(event) {
   }
 }
 
-function socialRow(title, subtitle, icon) {
+function avatarMarkup(user, icon = "user-round") {
+  if (user?.avatar_url) {
+    return `<img src="${escapeHtml(user.avatar_url)}" alt="" loading="lazy" />`;
+  }
+  return `<i data-lucide="${icon}"></i>`;
+}
+
+function socialRow(title, subtitle, icon, user = null) {
   const row = document.createElement("article");
   row.className = "social-row";
   row.innerHTML = `
-    <span class="social-avatar"><i data-lucide="${icon}"></i></span>
+    <span class="social-avatar">${avatarMarkup(user, icon)}</span>
     <span class="social-copy">
       <strong>${escapeHtml(title || "")}</strong>
       <small>${escapeHtml(subtitle || "")}</small>
@@ -3478,11 +3719,11 @@ function renderMetadata(item) {
   if (item.actors?.length) rows.push(["Cast", item.actors.slice(0, 5).join(", ")]);
   if (item.artist) rows.push(["Artist", item.artist]);
   if (item.album) rows.push(["Album", item.album]);
+  const labelChips = mergedChipValues(item.genres, item.tags);
   panel.innerHTML = `
     ${item.tagline ? `<p class="tagline">${escapeHtml(item.tagline)}</p>` : ""}
     ${item.summary ? `<p>${escapeHtml(item.summary)}</p>` : ""}
-    ${chipList(item.genres)}
-    ${chipList(item.tags)}
+    ${chipList(labelChips)}
     ${chipList(item.collections)}
     <dl>${rows.map(([key, value]) => `<div><dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}</dl>
     ${metadataTagEditor(item)}
@@ -3494,6 +3735,21 @@ function renderMetadata(item) {
 function chipList(values) {
   if (!values?.length) return "";
   return `<div class="metadata-chips">${values.slice(0, 8).map((value) => `<span>${escapeHtml(value)}</span>`).join("")}</div>`;
+}
+
+function mergedChipValues(...groups) {
+  const seen = new Set();
+  const values = [];
+  for (const group of groups) {
+    for (const value of group || []) {
+      const label = String(value || "").trim();
+      const key = label.toLowerCase();
+      if (!label || seen.has(key)) continue;
+      seen.add(key);
+      values.push(label);
+    }
+  }
+  return values;
 }
 
 function metadataTagEditor(item) {
@@ -3814,6 +4070,55 @@ function setPlayerVolume(value) {
     player.volume = volume;
   });
   updateCustomPlayerBar();
+}
+
+function shouldIgnorePlaybackShortcut(event) {
+  if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey) return true;
+  if (!(event.target instanceof Element)) return false;
+  return Boolean(event.target.closest("button, a, input, textarea, select, [contenteditable='true']"));
+}
+
+function handlePlaybackKeyboard(event) {
+  if (shouldIgnorePlaybackShortcut(event)) return;
+  if (event.code === "Space") {
+    event.preventDefault();
+    toggleCurrentPlayback();
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    seekRelative(-10);
+    return;
+  }
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    seekRelative(30);
+    return;
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    adjustPlayerVolume(0.05);
+    return;
+  }
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    adjustPlayerVolume(-0.05);
+  }
+}
+
+function handlePlaybackWheel(event) {
+  if (!state.playerOpen || shouldIgnorePlaybackShortcut(event)) return;
+  if (!(event.target instanceof Element)) return;
+  const overPlayer = event.target.closest("#player-dialog, #mini-player") || isPlayerFullscreen();
+  if (!overPlayer) return;
+  event.preventDefault();
+  adjustPlayerVolume(event.deltaY < 0 ? 0.04 : -0.04);
+}
+
+function adjustPlayerVolume(delta) {
+  const player = currentPlayerElement();
+  const current = player ? Number(player.volume) : Number(el("bar-volume").value || 1);
+  setPlayerVolume(current + delta);
 }
 
 function playerFullscreenTarget() {
@@ -4315,6 +4620,9 @@ async function runLibraryJob(path, label) {
 function libraryJobSummary(result) {
   const mediaCount = result.media ?? result.imported ?? 0;
   const parts = [`${pluralize(mediaCount, "media", "media")}`];
+  if (Object.prototype.hasOwnProperty.call(result, "new_movies")) {
+    parts.push(`${pluralize(Number(result.new_movies || 0), "new movie")} added`);
+  }
   if (Number(result.subtitles || 0) > 0) parts.push(pluralize(result.subtitles, "subtitle"));
   if (Number(result.episode_titles || 0) > 0) parts.push(`${pluralize(result.episode_titles, "episode title")} scraped`);
   if (Number(result.artwork || 0) > 0) parts.push(`${pluralize(result.artwork, "art item")} copied`);
