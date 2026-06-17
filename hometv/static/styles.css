@@ -618,40 +618,42 @@ nav {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
-  align-items: center;
+  align-items: stretch;
 }
 
 .search-result {
   width: 100%;
   min-height: 64px;
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) auto;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: center;
   justify-content: stretch;
-  padding: 8px;
+  padding: 6px;
   border-color: rgba(63, 79, 85, 0.68);
   background: #15191b;
   text-align: left;
 }
 
 .search-result-request {
-  min-width: 0;
-  min-height: 32px;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 999px;
+  width: 48px;
+  min-width: 48px;
+  min-height: 64px;
+  height: 100%;
+  padding: 0;
+  border-radius: 8px;
   border-color: rgba(82, 183, 136, 0.28);
   background: rgba(82, 183, 136, 0.08);
   color: var(--text);
-  font-size: 11px;
-  font-weight: 800;
-  gap: 6px;
 }
 
 .search-result-request svg {
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
+}
+
+.search-result-request span {
+  display: none;
 }
 
 .search-result-request:disabled {
@@ -670,8 +672,8 @@ nav {
 }
 
 .search-result-art {
-  width: 48px;
-  height: 58px;
+  width: 42px;
+  height: 52px;
   border-radius: 6px;
   background: #243237;
   color: var(--muted);
@@ -3320,11 +3322,6 @@ video {
 
   .search-result-row {
     grid-template-columns: minmax(0, 1fr) auto;
-  }
-
-  .search-result-request {
-    min-height: 32px;
-    width: auto;
   }
 
   .notification-panel {

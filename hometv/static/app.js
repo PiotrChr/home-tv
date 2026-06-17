@@ -750,7 +750,7 @@ function searchRequestButtonMarkup(item, index) {
   if (status) {
     const label = { pending: "Requested", handled: "Handled", added: "Added" }[status] || "Requested";
     const icon = { pending: "clock", handled: "check", added: "library" }[status] || "clock";
-    return `<button type="button" class="search-result-request" disabled><i data-lucide="${icon}"></i><span>${escapeHtml(label)}</span></button>`;
+    return `<button type="button" class="search-result-request" disabled data-tooltip="${escapeHtml(label)}" aria-label="${escapeHtml(label)}"><i data-lucide="${icon}"></i><span>${escapeHtml(label)}</span></button>`;
   }
   return `
     <button type="button" class="search-result-request" data-request-index="${index}" data-tooltip="Request movie" aria-label="Request ${escapeHtml(item.title || "movie")}">
