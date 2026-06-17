@@ -593,7 +593,20 @@ function showApp() {
   el("auth").classList.add("hidden");
   el("app").classList.remove("hidden");
   el("signed-in").textContent = [state.user?.username, state.user?.role === "admin" ? "admin" : ""].filter(Boolean).join(" · ");
+  renderBrandMark();
   applyRoleUi();
+}
+
+function renderBrandMark() {
+  const mark = el("brand-mark");
+  if (!mark) return;
+  if (state.user?.avatar_url) {
+    mark.classList.add("has-avatar");
+    mark.innerHTML = `<img src="${escapeHtml(state.user.avatar_url)}" alt="" loading="lazy" />`;
+  } else {
+    mark.classList.remove("has-avatar");
+    mark.textContent = "HT";
+  }
 }
 
 function isAdmin() {
@@ -2313,6 +2326,7 @@ function renderSettings() {
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-status").textContent = "";
+  renderBrandMark();
   renderApiTokens();
   icons();
 }

@@ -58,6 +58,37 @@ After the first run or library path changes, run a scan from the UI. Scans
 catalog new files, discover sidecar subtitles, import music covers from album
 folders, and mark duplicate movie rows so they do not appear as duplicate cards.
 
+## API and MCP access
+
+Authenticated users can create API tokens from `Settings -> API access`. Tokens
+are shown only once when created, can be revoked from the same settings panel,
+and work as bearer tokens:
+
+```bash
+curl -H "Authorization: Bearer htv_your_token" http://localhost:8099/api/lists
+```
+
+The OpenAPI schema is available at `/openapi.json`, and the Swagger UI is linked
+from settings as `/api/docs` (redirecting to `/docs`). Token-authenticated API
+access supports normal user list management endpoints such as `/api/lists`,
+`/api/lists/{list_id}`, and `/api/lists/{list_id}/items`. Admin tokens can also
+read and update movie requests through `/api/admin/movie-requests`.
+
+MCP clients can use the `/mcp` endpoint with the same bearer token. The endpoint
+accepts JSON-RPC requests over HTTP and exposes tools for list management plus
+admin-only movie request review:
+
+```bash
+curl -H "Authorization: Bearer htv_your_token" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+  http://localhost:8099/mcp
+```
+
+Available MCP tools include `list_lists`, `get_list`, `create_list`,
+`delete_list`, `add_list_item`, `remove_list_item`, `list_movie_requests`, and
+`update_movie_request`. Movie request admin tools require an admin token.
+
 ## Useful environment
 
 - `HOME_TV_SECRET_KEY`: required in production.

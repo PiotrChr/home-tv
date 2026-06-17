@@ -209,6 +209,17 @@ label {
   display: grid;
   place-items: center;
   font-weight: 800;
+  overflow: hidden;
+}
+
+.brand-mark.has-avatar {
+  background: #243237;
+}
+
+.brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .brand small {
@@ -1589,6 +1600,10 @@ nav {
 
 .api-token-row.is-revoked {
   opacity: 0.62;
+}
+
+.api-token-row {
+  grid-template-columns: 44px minmax(0, 1fr) auto auto;
 }
 
 .movie-requests-panel {
@@ -3525,6 +3540,16 @@ video {
   .api-token-created > div,
   .api-token-created input {
     grid-column: 1 / -1;
+  }
+
+  .api-token-row {
+    grid-template-columns: 44px minmax(0, 1fr);
+  }
+
+  .api-token-row .request-status,
+  .api-token-row .social-actions {
+    grid-column: 2;
+    justify-self: start;
   }
 
   .download-form,
