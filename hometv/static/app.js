@@ -509,7 +509,8 @@ function bindEvents() {
     playerMain.addEventListener("pointerdown", handleFullscreenActivity);
   }
   document.addEventListener("keydown", handleFullscreenActivity);
-  document.addEventListener("keydown", handlePlaybackKeyboard);
+  document.addEventListener("keydown", handlePlaybackKeyboard, true);
+  document.addEventListener("keyup", suppressPlaybackKeyboardDefault, true);
   document.addEventListener("wheel", handlePlaybackWheel, { passive: false });
   window.addEventListener("popstate", async () => {
     applyRouteFromLocation();
@@ -4072,42 +4073,61 @@ function setPlayerVolume(value) {
   updateCustomPlayerBar();
 }
 
+function isEditableTextTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.closest("textarea, select, [contenteditable='true']")) return true;
+  const input = target.closest("input");
+  if (!input) return false;
+  const type = (input.getAttribute("type") || "text").toLowerCase();
+  return !["button", "checkbox", "file", "radio", "range", "reset", "submit"].includes(type);
+}
+
 function shouldIgnorePlaybackShortcut(event) {
   if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey) return true;
-  if (!(event.target instanceof Element)) return false;
-  return Boolean(event.target.closest("button, a, input, textarea, select, [contenteditable='true']"));
+  return isEditableTextTarget(event.target);
+}
+
+function isPlaybackShortcutKey(event) {
+  return event.code === "Space" || ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key);
+}
+
+function claimPlaybackShortcut(event) {
+  event.preventDefault();
+  event.stopImmediatePropagation();
 }
 
 function handlePlaybackKeyboard(event) {
-  if (shouldIgnorePlaybackShortcut(event)) return;
+  if (shouldIgnorePlaybackShortcut(event) || !isPlaybackShortcutKey(event)) return;
+  claimPlaybackShortcut(event);
+  handleFullscreenActivity(event);
   if (event.code === "Space") {
-    event.preventDefault();
     toggleCurrentPlayback();
     return;
   }
   if (event.key === "ArrowLeft") {
-    event.preventDefault();
     seekRelative(-10);
     return;
   }
   if (event.key === "ArrowRight") {
-    event.preventDefault();
     seekRelative(30);
     return;
   }
   if (event.key === "ArrowUp") {
-    event.preventDefault();
     adjustPlayerVolume(0.05);
     return;
   }
   if (event.key === "ArrowDown") {
-    event.preventDefault();
     adjustPlayerVolume(-0.05);
   }
 }
 
+function suppressPlaybackKeyboardDefault(event) {
+  if (shouldIgnorePlaybackShortcut(event) || !isPlaybackShortcutKey(event)) return;
+  claimPlaybackShortcut(event);
+}
+
 function handlePlaybackWheel(event) {
-  if (!state.playerOpen || shouldIgnorePlaybackShortcut(event)) return;
+  if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey || isEditableTextTarget(event.target)) return;
   if (!(event.target instanceof Element)) return;
   const overPlayer = event.target.closest("#player-dialog, #mini-player") || isPlayerFullscreen();
   if (!overPlayer) return;
