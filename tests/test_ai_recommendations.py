@@ -1,0 +1,207 @@
+import json
+import sqlite3
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from hometv import app as app_module
+from hometv.database import SCHEMA
+from hometv.media import upsert_media
+
+
+def memory_db():
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def add_movie(conn, title: str, year: int, rating: float = 8.0) -> int:
+    media_id = upsert_media(
+        conn,
+        {
+            "path": f"/movies/{title.lower().replace(' ', '-')}.mkv",
+            "title": title,
+            "sort_title": title.lower(),
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "year": year,
+            "rating": rating,
+            "genres": ["Drama", "Sci-Fi"],
+            "summary": f"{title} summary",
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    return media_id
+
+
+def set_ai_settings(enabled: bool = True) -> tuple[str, str, str]:
+    original = (
+        app_module.settings.ai_api_url,
+        app_module.settings.ai_api_token,
+        app_module.settings.ai_api_model,
+    )
+    object.__setattr__(app_module.settings, "ai_api_url", "https://api.deepseek.com/v1" if enabled else "")
+    object.__setattr__(app_module.settings, "ai_api_token", "test-token" if enabled else "")
+    object.__setattr__(app_module.settings, "ai_api_model", "deepseek-v4-flash" if enabled else "")
+    return original
+
+
+def restore_ai_settings(original: tuple[str, str, str]) -> None:
+    object.__setattr__(app_module.settings, "ai_api_url", original[0])
+    object.__setattr__(app_module.settings, "ai_api_token", original[1])
+    object.__setattr__(app_module.settings, "ai_api_model", original[2])
+
+
+def test_media_preference_sets_rating_and_seen_state() -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Preference Movie", 2025)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "rater", "password": "correct horse battery staple"}).status_code == 200
+
+        preference = client.put(f"/api/media/{movie_id}/preference", json={"rating": 9, "seen": True})
+        assert preference.status_code == 200
+        body = preference.json()
+        assert body["user_rating"] == 9
+        assert body["completed"] == 1
+        assert body["seen_at"]
+
+        media = client.get(f"/api/media/{movie_id}").json()
+        assert media["user_rating"] == 9
+        assert media["user_seen"] is True
+
+        cleared = client.put(f"/api/media/{movie_id}/preference", json={"rating": None, "seen": False}).json()
+        assert cleared["user_rating"] is None
+        assert cleared["completed"] == 0
+        assert cleared["seen_at"] is None
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_ai_recommendation_uses_taste_watched_and_list_context(monkeypatch) -> None:
+    conn = memory_db()
+    watched_id = add_movie(conn, "Watched Signal", 2020, rating=7.5)
+    listed_id = add_movie(conn, "Already Listed", 2021, rating=8.0)
+    candidate_id = add_movie(conn, "Recommended Choice", 2024, rating=9.1)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        assert app_module.ai_chat_completions_url() == "https://api.deepseek.com/v1/chat/completions"
+        payload = json.loads(messages[1]["content"])
+        assert "slow, thoughtful science fiction" in payload["taste_description"]
+        assert any("Watched Signal" in item for item in payload["watched_movies"])
+        assert any("Already Listed" in item for item in payload["list_items"])
+        assert all("Already Listed" not in item for item in payload["candidate_movies"])
+        return {
+            "media_id": candidate_id,
+            "title": "Recommended Choice",
+            "reason": "Matches the user's taste and avoids the active list.",
+            "question": "Is this title ok, or should I tune the mood?",
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "ai-user", "password": "correct horse battery staple"}).status_code == 200
+        settings = client.patch(
+            "/api/settings",
+            json={"movie_taste_description": "slow, thoughtful science fiction"},
+        )
+        assert settings.status_code == 200
+        assert settings.json()["ai_enabled"] is True
+        assert settings.json()["movie_taste_description"] == "slow, thoughtful science fiction"
+
+        assert client.put(f"/api/media/{watched_id}/preference", json={"rating": 8, "seen": True}).status_code == 200
+        custom_list = client.post("/api/lists", json={"name": "Tonight", "kind": "custom"}).json()
+        assert client.post(
+            f"/api/lists/{custom_list['id']}/items",
+            json={"item_type": "media", "media_id": listed_id},
+        ).status_code == 200
+
+        recommendation = client.post(
+            "/api/ai/recommendations",
+            json={"list_id": custom_list["id"], "guidance": "not too intense"},
+        )
+        assert recommendation.status_code == 200
+        body = recommendation.json()
+        assert body["item"]["id"] == candidate_id
+        assert body["reason"] == "Matches the user's taste and avoids the active list."
+        assert "tune the mood" in body["question"]
+        assert body["source"] == "ai"
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_mcp_can_set_preference_and_request_ai_recommendation(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "MCP Preference", 2023, rating=8.3)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        return {
+            "media_id": movie_id,
+            "title": "MCP Preference",
+            "reason": "Good MCP pick.",
+            "question": "Is this title ok?",
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "mcp-user", "password": "correct horse battery staple"}).status_code == 200
+        token = client.post("/api/tokens", json={"name": "MCP"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        preference = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_media_preference",
+                    "arguments": {"media_id": movie_id, "rating": 10, "seen": True},
+                },
+            },
+        ).json()
+        assert preference["result"]["structuredContent"]["user_rating"] == 10
+        assert preference["result"]["structuredContent"]["completed"] == 1
+
+        recommendation = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "ai_recommend_movie", "arguments": {"guidance": "surprise me"}},
+            },
+        ).json()
+        assert recommendation["result"]["structuredContent"]["item"]["id"] == movie_id
+        assert recommendation["result"]["structuredContent"]["reason"] == "Good MCP pick."
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()

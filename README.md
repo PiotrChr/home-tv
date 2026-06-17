@@ -86,8 +86,15 @@ curl -H "Authorization: Bearer htv_your_token" \
 ```
 
 Available MCP tools include `list_lists`, `get_list`, `create_list`,
-`delete_list`, `add_list_item`, `remove_list_item`, `list_movie_requests`, and
-`update_movie_request`. Movie request admin tools require an admin token.
+`delete_list`, `add_list_item`, `remove_list_item`, `set_media_preference`,
+`ai_recommend_movie`, `list_movie_requests`, and `update_movie_request`. Movie
+request admin tools require an admin token.
+
+Users can score movies from 1-10 and mark titles as seen from the movie detail
+view or through `PUT /api/media/{media_id}/preference`. When AI is configured,
+the settings page also exposes a movie taste description field. List pages show
+an AI recommendation button that asks the configured OpenAI-compatible model for
+a library title using the user's taste, watched movies, and active list context.
 
 ## Useful environment
 
@@ -121,3 +128,6 @@ Available MCP tools include `list_lists`, `get_list`, `create_list`,
 - `HOME_TV_TVMAZE_ENABLED`: optional TV episode metadata toggle. Defaults to
   `true`; scans use TVmaze to replace filename-derived episode labels when a
   show, season, and episode number can be matched.
+- `AI_API_URL`, `AI_API_TOKEN`, `AI_API_MODEL`: optional OpenAI-compatible chat
+  completion endpoint, bearer token, and model name. When all three are set,
+  Home TV enables movie taste settings and AI movie recommendations.

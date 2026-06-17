@@ -19,7 +19,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Req
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
@@ -93,6 +93,11 @@ class ProgressUpdate(BaseModel):
     completed: bool | None = None
 
 
+class MediaPreferenceRequest(BaseModel):
+    rating: int | None = Field(default=None, ge=1, le=10)
+    seen: bool | None = None
+
+
 class UserListRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     kind: str = Field(default="custom", max_length=32)
@@ -122,6 +127,7 @@ class MediaTagsRequest(BaseModel):
 
 class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
+    movie_taste_description: str | None = Field(default=None, max_length=2000)
 
 
 class ApiTokenCreateRequest(BaseModel):
@@ -144,6 +150,12 @@ class MovieRequestCreate(BaseModel):
 class MovieRequestStatusUpdate(BaseModel):
     status: str = Field(max_length=24)
     force: bool = False
+
+
+class AiRecommendationRequest(BaseModel):
+    list_id: int | None = None
+    guidance: str | None = Field(default=None, max_length=1000)
+    exclude_media_ids: list[int] = Field(default_factory=list, max_length=50)
 
 
 class NotificationStatusRequest(BaseModel):
@@ -373,8 +385,55 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "show_activity": bool(data.get("show_activity")),
         "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
+        "movie_taste_description": data.get("movie_taste_description") or "",
+        "ai_enabled": settings.ai_enabled,
         "updated_at": data.get("updated_at"),
     }
+
+
+def media_state_rows(conn: sqlite3.Connection, user_id: int, media_ids: list[int]) -> dict[int, sqlite3.Row]:
+    ids = sorted({int(media_id) for media_id in media_ids if media_id})
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT media_id, position_seconds, duration_seconds, completed, user_rating, seen_at, last_watched_at
+          FROM user_media_progress
+         WHERE user_id = ?
+           AND media_id IN ({placeholders})
+        """,
+        (user_id, *ids),
+    ).fetchall()
+    return {int(row["media_id"]): row for row in rows}
+
+
+def apply_user_media_state(item: dict[str, Any], row: sqlite3.Row | None) -> dict[str, Any]:
+    completed = item.get("progress_completed")
+    if row:
+        item.setdefault("progress_seconds", row["position_seconds"])
+        item.setdefault("progress_duration_seconds", row["duration_seconds"])
+        item.setdefault("last_watched_at", row["last_watched_at"])
+        completed = row["completed"]
+        item["user_rating"] = row["user_rating"]
+        item["seen_at"] = row["seen_at"]
+    else:
+        item.setdefault("user_rating", None)
+        item.setdefault("seen_at", None)
+    item["user_seen"] = bool(completed)
+    return item
+
+
+def annotate_media_items_with_user_state(
+    conn: sqlite3.Connection,
+    user_id: int,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    states = media_state_rows(conn, user_id, [int(item["id"]) for item in items if item.get("id")])
+    for item in items:
+        media_id = item.get("id")
+        apply_user_media_state(item, states.get(int(media_id)) if media_id else None)
+    return items
 
 
 def avatar_file_path(name: str | None) -> Path | None:
@@ -449,6 +508,13 @@ def serialize_api_token(row: sqlite3.Row) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     data["revoked"] = bool(data.get("revoked_at"))
     return data
+
+
+def payload_field_names(payload: BaseModel) -> set[str]:
+    fields = getattr(payload, "model_fields_set", None)
+    if fields is None:
+        fields = getattr(payload, "__fields_set__", set())
+    return set(fields)
 
 
 def serialize_notification(row: sqlite3.Row) -> dict[str, Any]:
@@ -1426,6 +1492,261 @@ def update_movie_request_status_value(
     return serialize_movie_request(conn, updated)
 
 
+def ai_chat_completions_url() -> str:
+    base = settings.ai_api_url.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return f"{base}/chat/completions"
+
+
+def media_platform_score(item: dict[str, Any]) -> float:
+    external = item.get("external_ratings") if isinstance(item.get("external_ratings"), list) else []
+    percents = [float(rating["percent"]) / 10 for rating in external if isinstance(rating, dict) and isinstance(rating.get("percent"), (int, float))]
+    if percents:
+        return max(percents)
+    if item.get("rating") is not None:
+        return float(item.get("rating") or 0)
+    if item.get("audience_rating") is not None:
+        return float(item.get("audience_rating") or 0)
+    return 0.0
+
+
+def ai_candidate_movies(
+    conn: sqlite3.Connection,
+    user_id: int,
+    excluded_ids: set[int],
+    limit: int = 80,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind IN ('movie', 'video')
+           AND duplicate_of_id IS NULL
+         ORDER BY COALESCE(rating, audience_rating, 0) DESC,
+                  COALESCE(year, 0) DESC,
+                  sort_title
+         LIMIT 400
+        """
+    ).fetchall()
+    items = [media_item_to_dict(row) or {} for row in rows]
+    filtered = [item for item in items if item.get("id") and int(item["id"]) not in excluded_ids]
+    filtered.sort(key=lambda item: (media_platform_score(item), int(item.get("year") or 0), str(item.get("title") or "")), reverse=True)
+    return annotate_media_items_with_user_state(conn, user_id, filtered[:limit])
+
+
+def watched_movie_context(conn: sqlite3.Connection, user_id: int, limit: int = 40) -> tuple[list[dict[str, Any]], set[int]]:
+    rows = conn.execute(
+        """
+        SELECT m.*,
+               p.user_rating,
+               p.seen_at,
+               p.last_watched_at,
+               p.completed AS progress_completed
+          FROM user_media_progress p
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id = ?
+           AND p.completed = 1
+           AND m.kind IN ('movie', 'video')
+           AND m.duplicate_of_id IS NULL
+         ORDER BY COALESCE(p.user_rating, 0) DESC,
+                  p.last_watched_at DESC
+         LIMIT ?
+        """,
+        (user_id, limit),
+    ).fetchall()
+    items = [media_item_to_dict(row) or {} for row in rows]
+    return items, {int(item["id"]) for item in items if item.get("id")}
+
+
+def list_context_items(
+    conn: sqlite3.Connection,
+    user_id: int,
+    list_id: int | None,
+    limit: int = 60,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], set[int]]:
+    if not list_id:
+        return None, [], set()
+    list_row = get_user_list(conn, user_id, list_id)
+    rows = conn.execute(
+        f"""
+        {LIST_ITEM_SELECT}
+         WHERE i.list_id = ?
+         ORDER BY i.created_at DESC, i.id DESC
+         LIMIT ?
+        """,
+        (list_id, limit),
+    ).fetchall()
+    items = [serialize_list_item(conn, row) for row in rows]
+    media_ids = {int(item["media"]["id"]) for item in items if item.get("media", {}).get("id")}
+    return serialize_user_list(conn, list_row, preview_limit=0), items, media_ids
+
+
+def ai_media_line(item: dict[str, Any]) -> str:
+    bits = [f"#{item.get('id')}", str(item.get("title") or "Untitled")]
+    if item.get("year"):
+        bits.append(str(item["year"]))
+    labels = item.get("genres") or item.get("tags") or []
+    if labels:
+        bits.append(", ".join(labels[:4]))
+    score = media_platform_score(item)
+    if score:
+        bits.append(f"platform score {score:.1f}/10")
+    if item.get("user_rating"):
+        bits.append(f"user score {item['user_rating']}/10")
+    return " | ".join(bits)
+
+
+def build_ai_recommendation_prompt(
+    taste: str,
+    watched: list[dict[str, Any]],
+    list_info: dict[str, Any] | None,
+    list_items: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    guidance: str | None,
+) -> list[dict[str, str]]:
+    list_lines = []
+    for item in list_items[:40]:
+        if item.get("media"):
+            list_lines.append(ai_media_line(item["media"]))
+        elif item.get("series"):
+            list_lines.append(f"Series | {item['series'].get('show_title')}")
+    user_text = {
+        "taste_description": taste or "No explicit taste description provided.",
+        "additional_guidance": guidance or "",
+        "active_list": list_info.get("name") if list_info else None,
+        "watched_movies": [ai_media_line(item) for item in watched[:40]],
+        "list_items": list_lines,
+        "candidate_movies": [ai_media_line(item) for item in candidates],
+    }
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You recommend one movie that already exists in the Home TV library. "
+                "Choose exactly one candidate by media_id. Respond only as compact JSON with keys "
+                "media_id, title, reason, and question. The question should ask whether the title is ok "
+                "and invite more guidance for a better recommendation."
+            ),
+        },
+        {"role": "user", "content": json.dumps(user_text, ensure_ascii=False)},
+    ]
+
+
+def parse_ai_json(content: str) -> dict[str, Any]:
+    text = content.strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("AI response was not JSON") from None
+        parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("AI response was not an object")
+    return parsed
+
+
+async def request_ai_recommendation(messages: list[dict[str, str]]) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=35) as client:
+        response = await client.post(
+            ai_chat_completions_url(),
+            headers={
+                "Authorization": f"Bearer {settings.ai_api_token.strip()}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": settings.ai_api_model.strip(),
+                "messages": messages,
+                "temperature": 0.7,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+    content = payload.get("choices", [{}])[0].get("message", {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("AI response was empty")
+    return parse_ai_json(content)
+
+
+def local_recommendation_payload(candidates: list[dict[str, Any]], reason: str | None = None) -> dict[str, Any]:
+    if not candidates:
+        raise HTTPException(status_code=404, detail="No eligible movies found in the library")
+    item = max(candidates, key=lambda candidate: (media_platform_score(candidate), int(candidate.get("year") or 0)))
+    return {
+        "media_id": int(item["id"]),
+        "title": item.get("title") or "Untitled",
+        "reason": reason or "This is the strongest library match based on platform score and your current filters.",
+        "question": "Does this title work, or should I adjust the mood, pace, genre, or era?",
+    }
+
+
+def recommendation_from_ai_payload(
+    payload: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    by_id = {int(item["id"]): item for item in candidates if item.get("id")}
+    media_id = payload.get("media_id")
+    try:
+        media_id = int(media_id)
+    except (TypeError, ValueError):
+        media_id = None
+    if media_id not in by_id:
+        title = str(payload.get("title") or "").strip().lower()
+        matches = [item for item in candidates if str(item.get("title") or "").strip().lower() == title]
+        if matches:
+            media_id = int(matches[0]["id"])
+    if media_id not in by_id:
+        raise ValueError("AI did not choose an eligible library title")
+    item = by_id[media_id]
+    return {
+        "media_id": media_id,
+        "title": item.get("title") or payload.get("title") or "Untitled",
+        "reason": str(payload.get("reason") or "Recommended from your library context.").strip(),
+        "question": str(payload.get("question") or "Does this title work, or should I adjust the recommendation?").strip(),
+    }
+
+
+async def build_ai_recommendation(
+    conn: sqlite3.Connection,
+    user: dict[str, Any],
+    payload: AiRecommendationRequest,
+) -> dict[str, Any]:
+    if not settings.ai_enabled:
+        raise HTTPException(status_code=503, detail="AI recommendations are not configured")
+    user_id = int(user["id"])
+    settings_row = ensure_user_settings(conn, user_id)
+    taste = row_to_dict(settings_row).get("movie_taste_description") or ""
+    watched, watched_ids = watched_movie_context(conn, user_id)
+    list_info, list_items, list_media_ids = list_context_items(conn, user_id, payload.list_id)
+    explicit_excludes = {int(media_id) for media_id in payload.exclude_media_ids if media_id}
+    excluded = watched_ids | list_media_ids | explicit_excludes
+    candidates = ai_candidate_movies(conn, user_id, excluded)
+    if not candidates:
+        candidates = ai_candidate_movies(conn, user_id, list_media_ids | explicit_excludes)
+    ai_error = None
+    source = "ai"
+    try:
+        ai_payload = await request_ai_recommendation(
+            build_ai_recommendation_prompt(taste, watched, list_info, list_items, candidates, payload.guidance)
+        )
+        recommendation = recommendation_from_ai_payload(ai_payload, candidates)
+    except Exception as exc:  # noqa: BLE001
+        ai_error = str(exc)
+        source = "local_fallback"
+        recommendation = local_recommendation_payload(candidates, "AI could not return a valid library title, so this is a local fallback.")
+    item = get_media(int(recommendation["media_id"]), user, conn)
+    return {
+        "item": item,
+        "reason": recommendation["reason"],
+        "question": recommendation["question"],
+        "source": source,
+        "ai_error": ai_error,
+        "list": list_info,
+    }
+
+
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
@@ -1669,6 +1990,9 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     if payload.show_activity is not None:
         updates.append("show_activity = ?")
         values.append(int(payload.show_activity))
+    if payload.movie_taste_description is not None:
+        updates.append("movie_taste_description = ?")
+        values.append(payload.movie_taste_description.strip()[:2000])
     if updates:
         updates.append("updated_at = ?")
         values.extend([utcnow(), user_id])
@@ -1726,6 +2050,11 @@ def revoke_api_token(token_id: int, user: User, conn: Db) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="API token not found")
     conn.commit()
     return {"status": "ok"}
+
+
+@app.post("/api/ai/recommendations")
+async def ai_recommendation(payload: AiRecommendationRequest, user: User, conn: Db) -> dict[str, Any]:
+    return await build_ai_recommendation(conn, user, payload)
 
 
 @app.put("/api/settings/avatar")
@@ -2546,7 +2875,7 @@ def list_media(
         """,
         params,
     ).fetchall()
-    items = dedupe_media_items(media_rows_to_dicts(rows))
+    items = annotate_media_items_with_user_state(conn, int(user["id"]), dedupe_media_items(media_rows_to_dicts(rows)))
     return {"items": items[offset : offset + limit], "total": len(items)}
 
 
@@ -2580,7 +2909,11 @@ def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] |
     ).fetchone()
     if not row:
         return None
-    return media_item_to_dict(row)
+    item = media_item_to_dict(row)
+    if not item:
+        return None
+    states = media_state_rows(conn, user_id, [int(item["id"])])
+    return apply_user_media_state(item, states.get(int(item["id"])))
 
 
 @app.get("/api/dashboard")
@@ -2649,18 +2982,21 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
         (user_id,),
     ).fetchone()["count"]
+    continue_items = annotate_media_items_with_user_state(conn, user_id, media_with_progress_rows(continue_rows))
+    recent_items = annotate_media_items_with_user_state(conn, user_id, media_with_progress_rows(recent_rows))
+    new_movie_items = annotate_media_items_with_user_state(conn, user_id, dedupe_media_items(media_rows_to_dicts(new_movie_rows))[:24])
     return {
         "stats": {
             "media": media_stats,
             "storage": storage_stats,
             "completed": completed,
         },
-        "continue_watching": media_with_progress_rows(continue_rows),
-        "recently_watched": media_with_progress_rows(recent_rows),
-        "new_movies": dedupe_media_items(media_rows_to_dicts(new_movie_rows))[:24],
+        "continue_watching": continue_items,
+        "recently_watched": recent_items,
+        "new_movies": new_movie_items,
         "lists": user_lists_with_items(conn, user_id),
         "now_playing": now_playing,
-        "resume_items": media_with_progress_rows(continue_rows),
+        "resume_items": continue_items,
         "current_playback": now_playing,
     }
 
@@ -3047,6 +3383,7 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     item = media_item_to_dict(row) or {}
+    apply_user_media_state(item, media_state_rows(conn, int(user["id"]), [media_id]).get(media_id))
     if item.get("duration_seconds") is None:
         updates = probe_media(Path(item["path"]))
         if updates:
@@ -3109,6 +3446,8 @@ def get_progress(media_id: int, user: User, conn: Db) -> dict[str, Any]:
         "position_seconds": 0,
         "duration_seconds": None,
         "completed": 0,
+        "user_rating": None,
+        "seen_at": None,
     }
 
 
@@ -3130,18 +3469,23 @@ def save_progress(media_id: int, payload: ProgressUpdate, user: User, conn: Db) 
         completed = True
     elif duration and duration > 0 and payload.position_seconds >= duration * 0.92:
         completed = True
+    seen_at = now if completed else None
     increments_play = payload.event in {"start", "resume"}
     conn.execute(
         """
         INSERT INTO user_media_progress (
           user_id, media_id, position_seconds, duration_seconds, completed,
-          play_count, first_started_at, last_watched_at, updated_at
+          user_rating, seen_at, play_count, first_started_at, last_watched_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, media_id) DO UPDATE SET
           position_seconds = excluded.position_seconds,
           duration_seconds = COALESCE(excluded.duration_seconds, user_media_progress.duration_seconds),
           completed = excluded.completed,
+          seen_at = CASE
+            WHEN excluded.completed = 1 THEN COALESCE(user_media_progress.seen_at, excluded.seen_at)
+            ELSE user_media_progress.seen_at
+          END,
           play_count = user_media_progress.play_count + ?,
           last_watched_at = excluded.last_watched_at,
           updated_at = excluded.updated_at
@@ -3152,6 +3496,7 @@ def save_progress(media_id: int, payload: ProgressUpdate, user: User, conn: Db) 
             payload.position_seconds,
             duration,
             int(completed),
+            seen_at,
             1 if increments_play else 0,
             now,
             now,
@@ -3198,6 +3543,78 @@ def save_progress(media_id: int, payload: ProgressUpdate, user: User, conn: Db) 
     )
     conn.commit()
     return get_progress(media_id, user, conn)
+
+
+def update_media_preference_value(
+    conn: sqlite3.Connection,
+    user_id: int,
+    media_id: int,
+    payload: MediaPreferenceRequest,
+) -> dict[str, Any]:
+    media_row = conn.execute("SELECT id, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not media_row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    fields = payload_field_names(payload)
+    if not fields:
+        return get_progress(media_id, {"id": user_id}, conn)
+    existing = conn.execute(
+        "SELECT * FROM user_media_progress WHERE user_id = ? AND media_id = ?",
+        (user_id, media_id),
+    ).fetchone()
+    now = utcnow()
+    position = float(existing["position_seconds"] if existing else 0)
+    duration = existing["duration_seconds"] if existing and existing["duration_seconds"] is not None else media_row["duration_seconds"]
+    completed = int(existing["completed"] if existing else 0)
+    seen_at = existing["seen_at"] if existing else None
+    rating = existing["user_rating"] if existing else None
+    if "rating" in fields:
+        rating = payload.rating
+    if "seen" in fields and payload.seen is not None:
+        completed = 1 if payload.seen else 0
+        seen_at = now if payload.seen else None
+        if payload.seen and duration:
+            position = float(duration)
+    if existing:
+        conn.execute(
+            """
+            UPDATE user_media_progress
+               SET position_seconds = ?,
+                   duration_seconds = COALESCE(?, duration_seconds),
+                   completed = ?,
+                   user_rating = ?,
+                   seen_at = ?,
+                   last_watched_at = CASE WHEN ? = 1 THEN ? ELSE last_watched_at END,
+                   updated_at = ?
+             WHERE user_id = ?
+               AND media_id = ?
+            """,
+            (position, duration, completed, rating, seen_at, completed, now, now, user_id, media_id),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO user_media_progress (
+              user_id, media_id, position_seconds, duration_seconds, completed,
+              user_rating, seen_at, play_count, first_started_at, last_watched_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (user_id, media_id, position, duration, completed, rating, seen_at, now, now, now),
+        )
+    if completed:
+        conn.execute("DELETE FROM user_playback_state WHERE user_id = ? AND media_id = ?", (user_id, media_id))
+    conn.commit()
+    return get_progress(media_id, {"id": user_id}, conn)
+
+
+@app.put("/api/media/{media_id}/preference")
+def update_media_preference(
+    media_id: int,
+    payload: MediaPreferenceRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    return update_media_preference_value(conn, int(user["id"]), media_id, payload)
 
 
 @app.get("/api/media/{media_id}/stream")
@@ -3455,6 +3872,37 @@ def mcp_tools() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "set_media_preference",
+            "description": "Set or clear the authenticated user's movie score and seen flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media_id": {"type": "integer", "minimum": 1},
+                    "rating": {"type": ["integer", "null"], "minimum": 1, "maximum": 10},
+                    "seen": {"type": "boolean"},
+                },
+                "required": ["media_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "ai_recommend_movie",
+            "description": "Ask the configured AI model for a movie recommendation from the library.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer", "minimum": 1},
+                    "guidance": {"type": "string", "maxLength": 1000},
+                    "exclude_media_ids": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "maxItems": 50,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "list_movie_requests",
             "description": "Admin-only: list movie requests.",
             "inputSchema": {
@@ -3550,7 +3998,7 @@ def mcp_tool_response(payload: Any) -> dict[str, Any]:
     }
 
 
-def call_mcp_tool(name: str, arguments: dict[str, Any], user: dict[str, Any], conn: sqlite3.Connection) -> Any:
+async def call_mcp_tool(name: str, arguments: dict[str, Any], user: dict[str, Any], conn: sqlite3.Connection) -> Any:
     if name == "list_lists":
         preview_limit = mcp_arg_int(arguments, "preview_limit", default=6, minimum=0, maximum=50)
         return {"items": user_lists_with_items(conn, int(user["id"]), preview_limit)}
@@ -3579,6 +4027,27 @@ def call_mcp_tool(name: str, arguments: dict[str, Any], user: dict[str, Any], co
         list_id = mcp_arg_int(arguments, "list_id", minimum=1)
         item_id = mcp_arg_int(arguments, "item_id", minimum=1)
         return remove_list_item(list_id, item_id, user, conn)
+    if name == "set_media_preference":
+        media_id = mcp_arg_int(arguments, "media_id", minimum=1)
+        fields: dict[str, Any] = {}
+        if "rating" in arguments:
+            fields["rating"] = arguments.get("rating")
+        if "seen" in arguments:
+            fields["seen"] = mcp_arg_bool(arguments, "seen")
+        return update_media_preference_value(conn, int(user["id"]), media_id, MediaPreferenceRequest(**fields))
+    if name == "ai_recommend_movie":
+        exclude_ids = arguments.get("exclude_media_ids") or []
+        if not isinstance(exclude_ids, list):
+            raise ValueError("exclude_media_ids must be an array")
+        return await build_ai_recommendation(
+            conn,
+            user,
+            AiRecommendationRequest(
+                list_id=int(arguments["list_id"]) if arguments.get("list_id") is not None else None,
+                guidance=str(arguments["guidance"]) if arguments.get("guidance") is not None else None,
+                exclude_media_ids=[int(media_id) for media_id in exclude_ids],
+            ),
+        )
     if name == "list_movie_requests":
         require_admin(user)
         status = arguments.get("status")
@@ -3596,7 +4065,7 @@ def call_mcp_tool(name: str, arguments: dict[str, Any], user: dict[str, Any], co
     raise ValueError(f"Unknown tool: {name}")
 
 
-def handle_mcp_message(
+async def handle_mcp_message(
     message: Any,
     user: dict[str, Any],
     conn: sqlite3.Connection,
@@ -3635,10 +4104,12 @@ def handle_mcp_message(
                 raise ValueError("name is required")
             if not isinstance(arguments, dict):
                 raise ValueError("arguments must be an object")
-            return mcp_result(request_id, mcp_tool_response(call_mcp_tool(tool_name, arguments, user, conn)))
+            return mcp_result(request_id, mcp_tool_response(await call_mcp_tool(tool_name, arguments, user, conn)))
         return mcp_error(request_id, -32601, f"Method not found: {method}") if has_id else None
     except HTTPException as exc:
         return mcp_error(request_id, -32000, format_api_detail_for_mcp(exc.detail), mcp_http_error(exc)) if has_id else None
+    except ValidationError as exc:
+        return mcp_error(request_id, -32602, str(exc)) if has_id else None
     except ValueError as exc:
         return mcp_error(request_id, -32602, str(exc)) if has_id else None
 
@@ -3673,11 +4144,15 @@ async def mcp_endpoint(request: Request, user: User, conn: Db) -> Response:
     if isinstance(body, list):
         if not body:
             return JSONResponse(mcp_error(None, -32600, "Invalid request batch"), status_code=400)
-        responses = [response for item in body if (response := handle_mcp_message(item, user, conn)) is not None]
+        responses = []
+        for item in body:
+            response = await handle_mcp_message(item, user, conn)
+            if response is not None:
+                responses.append(response)
         if not responses:
             return Response(status_code=202)
         return JSONResponse(responses)
-    response = handle_mcp_message(body, user, conn)
+    response = await handle_mcp_message(body, user, conn)
     if response is None:
         return Response(status_code=202)
     return JSONResponse(response)

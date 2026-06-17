@@ -25,6 +25,11 @@ const state = {
   settings: null,
   apiTokens: [],
   apiTokenCreated: null,
+  aiRecommendation: {
+    listId: null,
+    item: null,
+    excludeIds: [],
+  },
   movieRequests: [],
   currentPlayback: null,
   selected: null,
@@ -496,6 +501,14 @@ function bindEvents() {
   el("close-list-dialog").addEventListener("click", () => el("list-dialog").close());
   el("list-create-form").addEventListener("submit", createListFromDialog);
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
+  el("close-ai-recommend-dialog").addEventListener("click", () => el("ai-recommend-dialog").close());
+  el("ai-recommend-refine").addEventListener("click", () => requestAiRecommendation(true));
+  el("ai-recommend-open").addEventListener("click", () => {
+    const item = state.aiRecommendation.item;
+    if (!item?.id) return;
+    el("ai-recommend-dialog").close();
+    openMediaItem(item);
+  });
   el("recommend-search").addEventListener("input", (event) => {
     state.recommendFriendQuery = event.target.value.trim();
     renderRecommendFriends();
@@ -507,6 +520,7 @@ function bindEvents() {
   el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
+  el("settings-save-taste").addEventListener("click", saveMovieTaste);
   el("api-token-form").addEventListener("submit", createApiToken);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
   document.addEventListener("visibilitychange", () => {
@@ -1529,17 +1543,21 @@ function renderListPageDetail(list) {
         <span>${escapeHtml(listKindLabel(list.kind))}</span>
         <h3>${escapeHtml(list.name)}</h3>
         <p>${escapeHtml(pluralize(list.item_count || 0, "item"))}</p>
-        ${canDelete ? `
-          <div class="collection-actions">
+        <div class="collection-actions">
+          <button type="button" data-action="ai-recommend-list" title="AI recommend">
+            <i data-lucide="sparkles"></i><span>AI recommend</span>
+          </button>
+          ${canDelete ? `
             <button type="button" class="danger-button" data-action="delete-list" title="Delete list">
               <i data-lucide="trash-2"></i><span>Delete</span>
             </button>
-          </div>
-        ` : ""}
+          ` : ""}
+        </div>
       </div>
     </div>
     <div class="member-list list-member-list"></div>
   `;
+  detail.querySelector('[data-action="ai-recommend-list"]').addEventListener("click", () => openAiRecommendDialog(list));
   if (canDelete) {
     detail.querySelector('[data-action="delete-list"]').addEventListener("click", () => deleteList(list));
   }
@@ -1578,6 +1596,69 @@ function listDetailRow(list, item) {
   });
   row.querySelector('[data-action="remove"]').addEventListener("click", () => removeListItem(list.id, item.id));
   return row;
+}
+
+function openAiRecommendDialog(list) {
+  state.aiRecommendation = {
+    listId: list?.id || null,
+    item: null,
+    excludeIds: [],
+  };
+  el("ai-recommend-title").textContent = "AI recommendation";
+  el("ai-recommend-subtitle").textContent = list?.name ? `Using ${list.name}` : "Using your watched movies";
+  el("ai-recommend-guidance").value = "";
+  el("ai-recommend-result").innerHTML = '<div class="muted-row">Looking through your library...</div>';
+  el("ai-recommend-status").textContent = "";
+  el("ai-recommend-open").disabled = true;
+  el("ai-recommend-dialog").showModal();
+  updateOverlayScrollLock();
+  requestAiRecommendation(false);
+}
+
+async function requestAiRecommendation(refine = false) {
+  const refineButton = el("ai-recommend-refine");
+  const openButton = el("ai-recommend-open");
+  refineButton.disabled = true;
+  openButton.disabled = true;
+  el("ai-recommend-status").textContent = refine ? "Refining..." : "Thinking...";
+  if (refine && state.aiRecommendation.item?.id) {
+    state.aiRecommendation.excludeIds = [...new Set([...state.aiRecommendation.excludeIds, state.aiRecommendation.item.id])];
+  }
+  try {
+    const result = await api("/api/ai/recommendations", {
+      method: "POST",
+      body: JSON.stringify({
+        list_id: state.aiRecommendation.listId,
+        guidance: el("ai-recommend-guidance").value.trim() || null,
+        exclude_media_ids: state.aiRecommendation.excludeIds,
+      }),
+    });
+    state.aiRecommendation.item = result.item;
+    renderAiRecommendation(result);
+    el("ai-recommend-status").textContent = result.source === "local_fallback" ? "AI fallback used" : "Recommendation ready";
+    openButton.disabled = !result.item?.id;
+  } catch (error) {
+    el("ai-recommend-result").innerHTML = `<div class="muted-row">${escapeHtml(error.message)}</div>`;
+    el("ai-recommend-status").textContent = "Could not recommend";
+  } finally {
+    refineButton.disabled = false;
+    icons();
+  }
+}
+
+function renderAiRecommendation(result) {
+  const item = result.item || {};
+  el("ai-recommend-result").innerHTML = `
+    <article class="ai-recommend-card">
+      <span class="list-preview-art">${item.id ? `<img src="/api/media/${item.id}/art" alt="" loading="lazy" onerror="this.remove();" />` : '<i data-lucide="film"></i>'}</span>
+      <span class="member-copy">
+        <strong>${escapeHtml(displayTitle(item) || "Library title")}</strong>
+        <small>${escapeHtml(metaLine(item))}</small>
+      </span>
+      <p>${escapeHtml(result.reason || "Recommended from your library.")}</p>
+      <small>${escapeHtml(result.question || "Does this title work, or should I adjust the recommendation?")}</small>
+    </article>
+  `;
 }
 
 async function removeListItem(listId, itemId) {
@@ -2325,6 +2406,8 @@ function renderSettings() {
   el("settings-username").textContent = state.user?.username || "Profile";
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
+  el("settings-ai-taste-row").classList.toggle("hidden", !state.settings?.ai_enabled);
+  el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
   el("settings-status").textContent = "";
   renderBrandMark();
   renderApiTokens();
@@ -2490,6 +2573,26 @@ async function clearAvatar() {
   } catch (error) {
     el("settings-status").textContent = error.message;
     el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
+  }
+}
+
+async function saveMovieTaste() {
+  const button = el("settings-save-taste");
+  button.disabled = true;
+  el("settings-status").textContent = "Saving...";
+  try {
+    state.settings = await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ movie_taste_description: el("settings-movie-taste").value }),
+    });
+    renderSettings();
+    el("settings-status").textContent = "Saved";
+    showToast("Movie taste saved");
+  } catch (error) {
+    el("settings-status").textContent = error.message;
+    showToast("Taste save failed", error.message, 8000);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -2996,6 +3099,7 @@ function mediaCard(item, onClick) {
     <div class="poster">
       ${posterMarkup(item)}
       ${progressMarkup(item)}
+      ${platformScoreBadge(item)}
       <button type="button" class="card-action recommend-action" title="Recommend" aria-label="Recommend ${escapeHtml(displayTitle(item))}">
         <i data-lucide="send"></i>
       </button>
@@ -3064,6 +3168,7 @@ function renderMediaDetail(item, progress, subtitles) {
       <div class="media-detail-facts">${movieFactLine(item).map((part) => `<span>${escapeHtml(part)}</span>`).join("")}</div>
       ${movieGenreLine(item) ? `<p class="media-detail-genres">${escapeHtml(movieGenreLine(item))}</p>` : ""}
       ${ratingBadges(item)}
+      ${userPreferenceControls(item, progress)}
       <div class="media-detail-actions">
         <button type="button" class="primary-play" data-action="play" data-tooltip="${escapeHtml(playTooltip)}"><i data-lucide="play"></i><span>${escapeHtml(playLabel)}</span></button>
         <button type="button" class="icon-button" data-action="list" data-tooltip="Manage lists" aria-label="Manage lists"><i data-lucide="bookmark"></i></button>
@@ -3081,6 +3186,29 @@ function renderMediaDetail(item, progress, subtitles) {
     el("media-detail-dialog").close();
     openPlayer(item.id);
   });
+  content.querySelector('[data-action="save-rating"]').addEventListener("click", async () => {
+    const value = content.querySelector('[data-field="user-rating"]').value;
+    const updated = await api(`/api/media/${item.id}/preference`, {
+      method: "PUT",
+      body: JSON.stringify({ rating: value ? Number(value) : null }),
+    });
+    item.user_rating = updated.user_rating;
+    item.user_seen = Boolean(updated.completed);
+    renderMediaDetail(item, updated, subtitles);
+    showToast("Rating saved");
+  });
+  content.querySelector('[data-action="toggle-seen"]').addEventListener("click", async () => {
+    const nextSeen = !Boolean(progress?.completed || item.user_seen);
+    const updated = await api(`/api/media/${item.id}/preference`, {
+      method: "PUT",
+      body: JSON.stringify({ seen: nextSeen }),
+    });
+    item.user_rating = updated.user_rating;
+    item.user_seen = Boolean(updated.completed);
+    item.seen_at = updated.seen_at;
+    renderMediaDetail(item, updated, subtitles);
+    showToast(nextSeen ? "Marked as seen" : "Marked as unseen");
+  });
   content.querySelector('[data-action="list"]').addEventListener("click", () => openListDialog(mediaListPayload(item)));
   content.querySelector('[data-action="recommend"]').addEventListener("click", () => openRecommendDialog(mediaRecommendationPayload(item)));
   content.querySelector('[data-action="watched"]').addEventListener("click", async () => {
@@ -3096,6 +3224,30 @@ function renderMediaDetail(item, progress, subtitles) {
     el("media-detail-dialog").close();
     await loadCurrentView();
   });
+  icons();
+}
+
+function userPreferenceControls(item, progress) {
+  const rating = progress?.user_rating ?? item.user_rating ?? "";
+  const seen = Boolean(progress?.completed || item.user_seen);
+  return `
+    <div class="user-preference-strip">
+      <label>
+        <span>Your score</span>
+        <select data-field="user-rating" aria-label="Your score">
+          <option value="">None</option>
+          ${Array.from({ length: 10 }, (_, index) => {
+            const value = index + 1;
+            return `<option value="${value}" ${Number(rating) === value ? "selected" : ""}>${value}</option>`;
+          }).join("")}
+        </select>
+      </label>
+      <button type="button" data-action="save-rating"><i data-lucide="star"></i><span>Save score</span></button>
+      <button type="button" class="${seen ? "active" : ""}" data-action="toggle-seen">
+        <i data-lucide="${seen ? "eye" : "eye-off"}"></i><span>${seen ? "Seen" : "Mark seen"}</span>
+      </button>
+    </div>
+  `;
 }
 
 function movieFactLine(item) {
@@ -3246,6 +3398,22 @@ function progressMarkup(item) {
   return `<span class="progress-bar"><span style="width:${percent.toFixed(1)}%"></span></span>`;
 }
 
+function platformScoreBadge(item) {
+  if (!["movie", "video"].includes(item.kind)) return "";
+  const score = platformScore(item);
+  if (!score) return "";
+  return `<span class="platform-score" title="Platform score"><i data-lucide="star"></i>${escapeHtml(score)}</span>`;
+}
+
+function platformScore(item) {
+  const ratings = normalizedRatings(item);
+  const rating = ratings.find((entry) => entry.percent != null) || ratings[0];
+  if (rating?.percent != null) return `${Math.round(Number(rating.percent))}%`;
+  if (rating?.value) return String(rating.value);
+  if (item.rating) return Number(item.rating).toFixed(1);
+  return "";
+}
+
 function displayTitle(item) {
   if (item.kind === "tv" && item.show_title) {
     return `${formatEpisodeCode(item)} ${item.episode_title || item.title}`.trim();
@@ -3266,7 +3434,7 @@ function metaLine(item) {
   } else {
     if (item.year) parts.push(item.year);
     if (item.content_rating) parts.push(item.content_rating);
-    if (item.rating) parts.push(`Rating ${Number(item.rating).toFixed(1)}`);
+    if (platformScore(item)) parts.push(`Platform ${platformScore(item)}`);
     if (item.genres?.length) parts.push(item.genres.slice(0, 2).join(", "));
     else if (item.tags?.length) parts.push(item.tags.slice(0, 2).join(", "));
   }

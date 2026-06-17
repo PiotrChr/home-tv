@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   show_activity INTEGER NOT NULL DEFAULT 0,
   avatar_path TEXT,
+  movie_taste_description TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -128,6 +129,8 @@ CREATE TABLE IF NOT EXISTS user_media_progress (
   position_seconds REAL NOT NULL DEFAULT 0,
   duration_seconds REAL,
   completed INTEGER NOT NULL DEFAULT 0,
+  user_rating INTEGER,
+  seen_at TEXT,
   play_count INTEGER NOT NULL DEFAULT 0,
   first_started_at TEXT NOT NULL,
   last_watched_at TEXT NOT NULL,
@@ -317,6 +320,12 @@ MEDIA_COLUMN_DEFINITIONS = {
 
 USER_SETTINGS_COLUMN_DEFINITIONS = {
     "avatar_path": "TEXT",
+    "movie_taste_description": "TEXT",
+}
+
+USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS = {
+    "user_rating": "INTEGER",
+    "seen_at": "TEXT",
 }
 
 
@@ -333,6 +342,7 @@ def init_db(settings: Settings) -> None:
         conn.executescript(SCHEMA)
         ensure_media_columns(conn)
         ensure_user_settings_columns(conn)
+        ensure_user_media_progress_columns(conn)
 
 
 def ensure_media_columns(conn: sqlite3.Connection) -> None:
@@ -350,6 +360,13 @@ def ensure_user_settings_columns(conn: sqlite3.Connection) -> None:
     for column, definition in USER_SETTINGS_COLUMN_DEFINITIONS.items():
         if column not in existing:
             conn.execute(f"ALTER TABLE user_settings ADD COLUMN {column} {definition}")
+
+
+def ensure_user_media_progress_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(user_media_progress)").fetchall()}
+    for column, definition in USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE user_media_progress ADD COLUMN {column} {definition}")
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

@@ -30,6 +30,8 @@ env:
   MUSICBRAINZ_BASE_URL: ${{ vars.MUSICBRAINZ_BASE_URL }}
   MUSICBRAINZ_USER_AGENT: ${{ vars.MUSICBRAINZ_USER_AGENT }}
   HOME_TV_ENABLE_DIRECT_DOWNLOADS: ${{ vars.HOME_TV_ENABLE_DIRECT_DOWNLOADS }}
+  AI_API_URL: ${{ vars.AI_API_URL }}
+  AI_API_MODEL: ${{ vars.AI_API_MODEL }}
   HOME_TV_CPU: ${{ vars.HOME_TV_CPU }}
   HOME_TV_MEMORY: ${{ vars.HOME_TV_MEMORY }}
   HOME_TV_VOLUME_DATA: ${{ vars.HOME_TV_VOLUME_DATA }}
@@ -132,6 +134,9 @@ jobs:
           OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+          AI_API_URL: ${{ vars.AI_API_URL }}
+          AI_API_TOKEN: ${{ secrets.AI_API_TOKEN || vars.AI_API_TOKEN }}
+          AI_API_MODEL: ${{ vars.AI_API_MODEL }}
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail

@@ -144,6 +144,9 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         HOME_TV_MUSICBRAINZ_ENABLED     = "${HOME_TV_MUSICBRAINZ_ENABLED}"
         MUSICBRAINZ_BASE_URL            = "${MUSICBRAINZ_BASE_URL}"
         MUSICBRAINZ_USER_AGENT          = "${MUSICBRAINZ_USER_AGENT}"
+        AI_API_URL                      = "${AI_API_URL}"
+        AI_API_TOKEN                    = "${AI_API_TOKEN}"
+        AI_API_MODEL                    = "${AI_API_MODEL}"
       }
 
       service {

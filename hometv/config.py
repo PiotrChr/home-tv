@@ -65,6 +65,9 @@ class Settings:
     musicbrainz_user_agent: str = os.getenv(
         "MUSICBRAINZ_USER_AGENT", "HomeTV/0.1.0 (self-hosted media server)"
     )
+    ai_api_url: str = os.getenv("AI_API_URL", "")
+    ai_api_token: str = os.getenv("AI_API_TOKEN", "")
+    ai_api_model: str = os.getenv("AI_API_MODEL", "")
 
     @property
     def db_path(self) -> Path:
@@ -106,6 +109,10 @@ class Settings:
     @property
     def direct_download_limit_bytes(self) -> int:
         return self.max_direct_download_gb * 1024 * 1024 * 1024
+
+    @property
+    def ai_enabled(self) -> bool:
+        return bool(self.ai_api_url.strip() and self.ai_api_token.strip() and self.ai_api_model.strip())
 
     def ensure_dirs(self) -> None:
         for path in [

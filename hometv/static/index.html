@@ -297,6 +297,14 @@
                 <small>Friends can see recently watched movies and episodes.</small>
               </span>
             </label>
+            <label id="settings-ai-taste-row" class="settings-field hidden">
+              <span>
+                <strong>Movie taste</strong>
+                <small>Used by AI recommendations to tune library picks.</small>
+              </span>
+              <textarea id="settings-movie-taste" maxlength="2000" placeholder="What you like, avoid, moods, pacing, favorite eras..."></textarea>
+              <button id="settings-save-taste" type="button"><i data-lucide="sparkles"></i><span>Save taste</span></button>
+            </label>
             <p id="settings-status" class="subtitle-search-state"></p>
           </section>
           <section class="dashboard-section settings-panel">
@@ -535,6 +543,28 @@
           <button id="send-recommendations" type="button"><i data-lucide="send"></i><span>Send</span></button>
         </div>
         <p id="recommend-dialog-status" class="subtitle-search-state"></p>
+      </div>
+    </dialog>
+
+    <dialog id="ai-recommend-dialog" class="list-dialog ai-recommend-dialog">
+      <div class="list-dialog-layout">
+        <div class="player-heading">
+          <div>
+            <h3 id="ai-recommend-title">AI recommendation</h3>
+            <p id="ai-recommend-subtitle"></p>
+          </div>
+          <button id="close-ai-recommend-dialog" class="icon-button" type="button" aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <div id="ai-recommend-result" class="ai-recommend-result"></div>
+        <label>
+          Guidance
+          <textarea id="ai-recommend-guidance" maxlength="1000" placeholder="More specific mood, genre, runtime, intensity..."></textarea>
+        </label>
+        <div class="dialog-footer-actions">
+          <span id="ai-recommend-status" class="muted"></span>
+          <button id="ai-recommend-refine" type="button"><i data-lucide="sparkles"></i><span>Refine</span></button>
+          <button id="ai-recommend-open" type="button" disabled><i data-lucide="external-link"></i><span>Open title</span></button>
+        </div>
       </div>
     </dialog>
 
