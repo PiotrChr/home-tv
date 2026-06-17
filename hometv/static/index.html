@@ -299,6 +299,22 @@
             </label>
             <p id="settings-status" class="subtitle-search-state"></p>
           </section>
+          <section class="dashboard-section settings-panel">
+            <div class="section-heading">
+              <div>
+                <h3>API access</h3>
+                <p class="section-subtitle">Use bearer tokens for scripts, Swagger, and MCP clients.</p>
+              </div>
+              <a class="docs-link" href="/api/docs" target="_blank" rel="noopener"><i data-lucide="book-open"></i><span>Swagger</span></a>
+            </div>
+            <form id="api-token-form" class="inline-create api-token-form">
+              <input id="api-token-name" placeholder="Token name" maxlength="80" aria-label="Token name" />
+              <button type="submit"><i data-lucide="key-round"></i><span>Create token</span></button>
+            </form>
+            <div id="api-token-created" class="api-token-created hidden"></div>
+            <div id="api-token-list" class="social-list api-token-list"></div>
+            <div id="api-token-empty" class="empty compact-empty hidden">No API tokens yet.</div>
+          </section>
         </section>
 
         <section id="movie-requests-view" class="metrics-view hidden">

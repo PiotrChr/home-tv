@@ -106,10 +106,25 @@ def test_movie_requests_can_be_created_and_marked_by_admin() -> None:
         assert listed["items"][0]["title"] == "Missing Movie"
         assert listed["items"][0]["user"]["username"] == "regular"
 
-        updated = admin.patch(f"/api/admin/movie-requests/{request_id}", json={"status": "added"})
+        missing_library = admin.patch(f"/api/admin/movie-requests/{request_id}", json={"status": "added"})
+        assert missing_library.status_code == 409
+        assert missing_library.json()["detail"]["code"] == "movie_not_in_library"
+        assert missing_library.json()["detail"]["requires_confirmation"] is True
+
+        handled = admin.patch(f"/api/admin/movie-requests/{request_id}", json={"status": "handled"})
+        assert handled.status_code == 200
+        assert handled.json()["request"]["status"] == "handled"
+        assert handled.json()["request"]["handled_by_user"]["username"] == "owner"
+
+        updated = admin.patch(f"/api/admin/movie-requests/{request_id}", json={"status": "added", "force": True})
         assert updated.status_code == 200
         assert updated.json()["request"]["status"] == "added"
         assert updated.json()["request"]["handled_by_user"]["username"] == "owner"
+
+        notifications = regular.get("/api/notifications").json()
+        assert notifications["unread_count"] >= 1
+        assert notifications["items"][0]["event_type"] == "movie_request_added"
+        assert notifications["items"][0]["metadata"]["movie_request_id"] == request_id
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

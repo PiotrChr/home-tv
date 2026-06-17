@@ -23,6 +23,8 @@ const state = {
   searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
+  apiTokens: [],
+  apiTokenCreated: null,
   movieRequests: [],
   currentPlayback: null,
   selected: null,
@@ -65,12 +67,18 @@ async function api(path, options = {}) {
   });
   if (!response.ok) {
     let detail = response.statusText;
+    let rawDetail = null;
     try {
-      detail = formatApiDetail((await response.json()).detail || detail);
+      const payload = await response.json();
+      rawDetail = payload.detail ?? null;
+      detail = formatApiDetail(rawDetail || detail);
     } catch (_) {
       // Ignore non-JSON error bodies.
     }
-    throw new Error(detail);
+    const error = new Error(detail);
+    error.status = response.status;
+    error.detail = rawDetail;
+    throw error;
   }
   return response.json();
 }
@@ -499,6 +507,7 @@ function bindEvents() {
   el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
+  el("api-token-form").addEventListener("submit", createApiToken);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") sendPlaybackBeacon("progress");
@@ -2289,7 +2298,9 @@ function profileActivityStatus(item) {
 
 async function loadSettings() {
   return withLoading("Loading settings", async () => {
-    state.settings = await api("/api/settings");
+    const [settings, tokens] = await Promise.all([api("/api/settings"), api("/api/tokens")]);
+    state.settings = settings;
+    state.apiTokens = tokens.items || [];
     renderSettings();
   });
 }
@@ -2302,7 +2313,118 @@ function renderSettings() {
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-status").textContent = "";
+  renderApiTokens();
   icons();
+}
+
+function renderApiTokens() {
+  const created = el("api-token-created");
+  if (state.apiTokenCreated?.token) {
+    created.classList.remove("hidden");
+    created.innerHTML = `
+      <div>
+        <strong>${escapeHtml(state.apiTokenCreated.name)}</strong>
+        <small>Copy this token now. It will not be shown again.</small>
+      </div>
+      <input readonly value="${escapeHtml(state.apiTokenCreated.token)}" aria-label="New API token" />
+      <button type="button" class="icon-button" data-action="copy-token" data-tooltip="Copy token" aria-label="Copy token"><i data-lucide="copy"></i></button>
+    `;
+    created.querySelector('[data-action="copy-token"]').addEventListener("click", () => copyText(state.apiTokenCreated.token, "API token copied"));
+  } else {
+    created.classList.add("hidden");
+    created.innerHTML = "";
+  }
+
+  const list = el("api-token-list");
+  list.innerHTML = "";
+  const tokens = state.apiTokens || [];
+  el("api-token-empty").classList.toggle("hidden", tokens.length > 0);
+  for (const token of tokens) {
+    const row = document.createElement("article");
+    row.className = `social-row api-token-row ${token.revoked ? "is-revoked" : ""}`;
+    row.innerHTML = `
+      <span class="social-avatar"><i data-lucide="${token.revoked ? "key-round" : "shield-check"}"></i></span>
+      <span class="social-copy">
+        <strong>${escapeHtml(token.name || "API token")}</strong>
+        <small>${escapeHtml(apiTokenLine(token))}</small>
+      </span>
+      <span class="request-status">${escapeHtml(token.revoked ? "Revoked" : "Active")}</span>
+      <span class="social-actions"></span>
+    `;
+    const actions = row.querySelector(".social-actions");
+    if (!token.revoked) {
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "icon-button danger-button";
+      revoke.dataset.tooltip = "Revoke token";
+      revoke.setAttribute("aria-label", `Revoke ${token.name || "API token"}`);
+      revoke.innerHTML = '<i data-lucide="trash-2"></i>';
+      revoke.addEventListener("click", () => revokeApiToken(token.id, revoke));
+      actions.appendChild(revoke);
+    }
+    list.appendChild(row);
+  }
+}
+
+function apiTokenLine(token) {
+  const parts = [`Prefix ${token.token_prefix || "hidden"}`];
+  if (token.last_used_at) parts.push(`last used ${formatDateTime(token.last_used_at)}`);
+  else parts.push("never used");
+  if (token.revoked_at) parts.push(`revoked ${formatDateTime(token.revoked_at)}`);
+  else if (token.created_at) parts.push(`created ${formatDateTime(token.created_at)}`);
+  return parts.join(" · ");
+}
+
+async function copyText(text, toastTitle = "Copied") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(toastTitle);
+  } catch (_) {
+    showToast("Copy failed", "Select the token and copy it manually.", 8000);
+  }
+}
+
+async function createApiToken(event) {
+  event.preventDefault();
+  const input = el("api-token-name");
+  const name = input.value.trim();
+  if (!name) {
+    showToast("Token name required", "Add a short name for this token.", 8000);
+    input.focus();
+    return;
+  }
+  const button = event.submitter || event.currentTarget.querySelector("button");
+  if (button) button.disabled = true;
+  try {
+    const created = await api("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    state.apiTokenCreated = { name: created.item?.name || name, token: created.token };
+    state.apiTokens = [created.item, ...state.apiTokens.filter((item) => item.id !== created.item.id)];
+    input.value = "";
+    renderApiTokens();
+    showToast("API token created", "Copy it before leaving settings.");
+  } catch (error) {
+    showToast("Token creation failed", error.message, 8000);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function revokeApiToken(id, button) {
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/tokens/${id}`, { method: "DELETE" });
+    state.apiTokenCreated = null;
+    const tokens = await api("/api/tokens");
+    state.apiTokens = tokens.items || [];
+    renderApiTokens();
+    showToast("API token revoked");
+  } catch (error) {
+    showToast("Revoke failed", error.message, 8000);
+    if (button) button.disabled = false;
+  }
 }
 
 async function uploadSelectedAvatar(event) {
@@ -2370,7 +2492,7 @@ function renderMovieRequests(data) {
   el("movie-requests-summary").innerHTML = `
     ${metricsSummaryCard("Pending", counts.pending || 0, "Needs review")}
     ${metricsSummaryCard("Added", counts.added || 0, "In library")}
-    ${metricsSummaryCard("Handled", counts.handled || 0, "Resolved")}
+    ${metricsSummaryCard("In progress", counts.handled || 0, "Being handled")}
   `;
   const container = el("movie-requests-list");
   const requests = data.items || [];
@@ -2401,7 +2523,7 @@ function renderMovieRequests(data) {
     }
     if (request.status === "pending") {
       actions.appendChild(movieRequestActionButton(request, "added", "library", "Added"));
-      actions.appendChild(movieRequestActionButton(request, "handled", "check", "Handled"));
+      actions.appendChild(movieRequestActionButton(request, "handled", "hand", "Handle"));
     } else {
       actions.appendChild(movieRequestActionButton(request, "pending", "rotate-ccw", "Reopen"));
     }
@@ -2430,7 +2552,7 @@ function movieRequestLine(request) {
 }
 
 function requestStatusLabel(status) {
-  return { pending: "Pending", handled: "Handled", added: "Added" }[status] || "Pending";
+  return { pending: "Pending", handled: "In progress", added: "Added" }[status] || "Pending";
 }
 
 function movieRequestActionButton(request, status, icon, label) {
@@ -2445,16 +2567,34 @@ function movieRequestActionButton(request, status, icon, label) {
 async function updateMovieRequestStatus(id, status, button) {
   if (button) button.disabled = true;
   try {
-    await api(`/api/admin/movie-requests/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    });
+    await patchMovieRequestStatus(id, status);
     showToast("Movie request updated", requestStatusLabel(status));
     await Promise.all([loadMovieRequests(), loadSidebarCounts()]);
   } catch (error) {
-    showToast("Update failed", error.message, 8000);
+    if (status === "added" && error.status === 409 && error.detail?.requires_confirmation) {
+      const message = `${error.detail.message || "This movie was not found in the library."} Mark it as added anyway?`;
+      if (window.confirm(message)) {
+        try {
+          await patchMovieRequestStatus(id, status, true);
+          showToast("Movie request updated", requestStatusLabel(status));
+          await Promise.all([loadMovieRequests(), loadSidebarCounts()]);
+          return;
+        } catch (forceError) {
+          showToast("Update failed", forceError.message, 8000);
+        }
+      }
+    } else {
+      showToast("Update failed", error.message, 8000);
+    }
     if (button) button.disabled = false;
   }
+}
+
+function patchMovieRequestStatus(id, status, force = false) {
+  return api(`/api/admin/movie-requests/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, force }),
+  });
 }
 
 async function loadAppMetrics() {

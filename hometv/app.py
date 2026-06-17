@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import mimetypes
+import secrets
 import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -14,7 +16,8 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -54,9 +57,11 @@ AVATAR_MIME_EXTENSIONS = {
     "image/gif": ".gif",
 }
 MOVIE_REQUEST_STATUSES = {"pending", "handled", "added"}
+MCP_PROTOCOL_VERSION = "2025-03-26"
 
-app = FastAPI(title="Home TV", version="0.1.0")
+app = FastAPI(title="Home TV", version="0.1.0", swagger_ui_parameters={"persistAuthorization": True})
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
+api_bearer = HTTPBearer(auto_error=False)
 
 scanner = MediaScanner(settings)
 subtitle_providers = SubtitleProviderManager(settings)
@@ -119,6 +124,10 @@ class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
 
 
+class ApiTokenCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
 class AvatarUploadRequest(BaseModel):
     data_url: str = Field(min_length=32, max_length=3_000_000)
 
@@ -134,6 +143,7 @@ class MovieRequestCreate(BaseModel):
 
 class MovieRequestStatusUpdate(BaseModel):
     status: str = Field(max_length=24)
+    force: bool = False
 
 
 class NotificationStatusRequest(BaseModel):
@@ -149,6 +159,7 @@ def db() -> sqlite3.Connection:
 
 
 Db = Annotated[sqlite3.Connection, Depends(db)]
+BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(api_bearer)]
 
 
 @app.on_event("startup")
@@ -161,13 +172,71 @@ def startup() -> None:
         conn.commit()
 
 
-def current_user(request: Request, conn: Db) -> dict[str, Any]:
-    token = request.cookies.get(SESSION_COOKIE)
-    if not token:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    payload = verify_session(token, settings.secret_key)
-    if not payload or not payload.get("uid"):
-        raise HTTPException(status_code=401, detail="Invalid session")
+def api_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def new_api_token() -> str:
+    return f"htv_{secrets.token_urlsafe(32)}"
+
+
+def api_token_from_request(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    if credentials and credentials.scheme.lower() == "bearer" and credentials.credentials:
+        return credentials.credentials.strip()
+    header = request.headers.get("x-home-tv-token", "").strip()
+    return header or None
+
+
+def authenticated_user_from_row(row: sqlite3.Row, auth_method: str, token_id: int | None = None) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    data["avatar_url"] = avatar_url_for(data.get("id"), data.get("avatar_path"), data.get("settings_updated_at"))
+    data.pop("avatar_path", None)
+    data.pop("settings_updated_at", None)
+    data["auth_method"] = auth_method
+    if token_id is not None:
+        data["api_token_id"] = token_id
+    return data
+
+
+def promote_configured_admin(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    if is_configured_admin(data.get("username")) and data.get("role") != "admin":
+        conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (data["id"],))
+        conn.commit()
+        data["role"] = "admin"
+
+
+def api_token_user(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
+    token_hash = api_token_hash(token)
+    row = conn.execute(
+        """
+        SELECT t.id AS api_token_id,
+               u.id,
+               u.username,
+               u.role,
+               u.created_at,
+               us.avatar_path,
+               us.updated_at AS settings_updated_at
+          FROM user_api_tokens t
+          JOIN users u ON u.id = t.user_id
+          LEFT JOIN user_settings us ON us.user_id = u.id
+         WHERE t.token_hash = ?
+           AND t.revoked_at IS NULL
+        """,
+        (token_hash,),
+    ).fetchone()
+    if not row:
+        return None
+    conn.execute("UPDATE user_api_tokens SET last_used_at = ? WHERE id = ?", (utcnow(), row["api_token_id"]))
+    conn.commit()
+    data = authenticated_user_from_row(row, "api_token", int(row["api_token_id"]))
+    promote_configured_admin(conn, data)
+    return data
+
+
+def session_user(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] | None:
     row = conn.execute(
         """
         SELECT u.id,
@@ -180,19 +249,32 @@ def current_user(request: Request, conn: Db) -> dict[str, Any]:
           LEFT JOIN user_settings us ON us.user_id = u.id
          WHERE u.id = ?
         """,
-        (payload["uid"],),
+        (user_id,),
     ).fetchone()
     if not row:
-        raise HTTPException(status_code=401, detail="Invalid session")
-    data = row_to_dict(row) or {}
-    if is_configured_admin(data.get("username")) and data.get("role") != "admin":
-        conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (data["id"],))
-        conn.commit()
-        data["role"] = "admin"
-    data["avatar_url"] = avatar_url_for(data.get("id"), data.get("avatar_path"), data.get("settings_updated_at"))
-    data.pop("avatar_path", None)
-    data.pop("settings_updated_at", None)
+        return None
+    data = authenticated_user_from_row(row, "session")
+    promote_configured_admin(conn, data)
     return data
+
+
+def current_user(request: Request, conn: Db, credentials: BearerCredentials) -> dict[str, Any]:
+    api_token = api_token_from_request(request, credentials)
+    if api_token:
+        user = api_token_user(conn, api_token)
+        if not user:
+            raise HTTPException(status_code=401, detail="Invalid API token")
+        return user
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    payload = verify_session(token, settings.secret_key)
+    if not payload or not payload.get("uid"):
+        raise HTTPException(status_code=401, detail="Invalid session")
+    user = session_user(conn, int(payload["uid"]))
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid session")
+    return user
 
 
 User = Annotated[dict[str, Any], Depends(current_user)]
@@ -354,6 +436,19 @@ def store_avatar(conn: sqlite3.Connection, user_id: int, mime_type: str, body: b
     )
     conn.commit()
     return conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def clean_token_name(name: str) -> str:
+    cleaned = " ".join(name.strip().split())
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Token name is required")
+    return cleaned[:80]
+
+
+def serialize_api_token(row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    data["revoked"] = bool(data.get("revoked_at"))
+    return data
 
 
 def serialize_notification(row: sqlite3.Row) -> dict[str, Any]:
@@ -1280,6 +1375,57 @@ def serialize_movie_request(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[
     return data
 
 
+def update_movie_request_status_value(
+    conn: sqlite3.Connection,
+    request_id: int,
+    status: str,
+    actor: dict[str, Any],
+    force: bool = False,
+) -> dict[str, Any]:
+    cleaned_status = status.strip().lower()
+    if cleaned_status not in MOVIE_REQUEST_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported movie request status")
+    row = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (request_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Movie request not found")
+    if cleaned_status == "added" and not movie_exists_in_library(conn, row["title"], row["year"]):
+        if not force:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "movie_not_in_library",
+                    "message": f"{row['title']} was not found in the library.",
+                    "requires_confirmation": True,
+                },
+            )
+    now = utcnow()
+    handled_by = None if cleaned_status == "pending" else int(actor["id"])
+    handled_at = None if cleaned_status == "pending" else now
+    conn.execute(
+        """
+        UPDATE movie_requests
+           SET status = ?,
+               handled_by_user_id = ?,
+               handled_at = ?,
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (cleaned_status, handled_by, handled_at, now, request_id),
+    )
+    if cleaned_status == "added" and row["status"] != "added" and row["user_id"]:
+        create_notification(
+            conn,
+            int(row["user_id"]),
+            "movie_request_added",
+            f"{row['title']} was added",
+            "Your movie request has been marked as added.",
+            {"movie_request_id": request_id, "title": row["title"], "year": row["year"]},
+        )
+    conn.commit()
+    updated = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (request_id,)).fetchone()
+    return serialize_movie_request(conn, updated)
+
+
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
@@ -1461,6 +1607,11 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/docs", include_in_schema=False)
+def api_docs() -> RedirectResponse:
+    return RedirectResponse(url="/docs")
+
+
 @app.post("/api/auth/register")
 def register(credentials: Credentials, response: Response, conn: Db) -> dict[str, Any]:
     count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
@@ -1525,6 +1676,56 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
         conn.commit()
     row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
     return serialize_user_settings(row)
+
+
+@app.get("/api/tokens")
+def list_api_tokens(user: User, conn: Db) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT id, name, token_prefix, created_at, last_used_at, revoked_at
+          FROM user_api_tokens
+         WHERE user_id = ?
+         ORDER BY revoked_at IS NOT NULL, created_at DESC, id DESC
+        """,
+        (int(user["id"]),),
+    ).fetchall()
+    return {"items": [serialize_api_token(row) for row in rows]}
+
+
+@app.post("/api/tokens")
+def create_api_token(payload: ApiTokenCreateRequest, user: User, conn: Db) -> dict[str, Any]:
+    token = new_api_token()
+    now = utcnow()
+    name = clean_token_name(payload.name)
+    cur = conn.execute(
+        """
+        INSERT INTO user_api_tokens (user_id, name, token_hash, token_prefix, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (int(user["id"]), name, api_token_hash(token), token[:12], now),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT id, name, token_prefix, created_at, last_used_at, revoked_at FROM user_api_tokens WHERE id = ?",
+        (cur.lastrowid,),
+    ).fetchone()
+    return {"token": token, "item": serialize_api_token(row)}
+
+
+@app.delete("/api/tokens/{token_id}")
+def revoke_api_token(token_id: int, user: User, conn: Db) -> dict[str, Any]:
+    cur = conn.execute(
+        """
+        UPDATE user_api_tokens
+           SET revoked_at = COALESCE(revoked_at, ?)
+         WHERE id = ? AND user_id = ?
+        """,
+        (utcnow(), token_id, int(user["id"])),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="API token not found")
+    conn.commit()
+    return {"status": "ok"}
 
 
 @app.put("/api/settings/avatar")
@@ -2268,27 +2469,7 @@ def update_movie_request(
     conn: Db,
 ) -> dict[str, Any]:
     require_admin(user)
-    status = payload.status.strip().lower()
-    if status not in MOVIE_REQUEST_STATUSES:
-        raise HTTPException(status_code=400, detail="Unsupported movie request status")
-    handled_at = None if status == "pending" else utcnow()
-    handled_by = None if status == "pending" else int(user["id"])
-    cur = conn.execute(
-        """
-        UPDATE movie_requests
-           SET status = ?,
-               handled_by_user_id = ?,
-               handled_at = ?,
-               updated_at = ?
-         WHERE id = ?
-        """,
-        (status, handled_by, handled_at, utcnow(), request_id),
-    )
-    if cur.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Movie request not found")
-    conn.commit()
-    row = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (request_id,)).fetchone()
-    return {"status": "ok", "request": serialize_movie_request(conn, row)}
+    return {"status": "ok", "request": update_movie_request_status_value(conn, request_id, payload.status, user, payload.force)}
 
 
 @app.get("/api/media")
@@ -3194,6 +3375,312 @@ def list_downloads(user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)
     rows = conn.execute("SELECT * FROM downloads ORDER BY created_at DESC LIMIT 100").fetchall()
     return {"items": rows_to_dicts(rows)}
+
+
+def mcp_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "list_lists",
+            "description": "List the authenticated user's Home TV lists with item previews.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preview_limit": {"type": "integer", "minimum": 0, "maximum": 50, "default": 6},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "get_list",
+            "description": "Read one of the authenticated user's lists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+                },
+                "required": ["list_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "create_list",
+            "description": "Create a custom Home TV list.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "kind": {"type": "string", "enum": sorted(USER_LIST_KINDS), "default": "custom"},
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "delete_list",
+            "description": "Delete one of the authenticated user's non-default lists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"list_id": {"type": "integer", "minimum": 1}},
+                "required": ["list_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "add_list_item",
+            "description": "Add a media item or series to a list.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer", "minimum": 1},
+                    "item_type": {"type": "string", "enum": ["media", "series"], "default": "media"},
+                    "media_id": {"type": "integer", "minimum": 1},
+                    "show_title": {"type": "string", "minLength": 1, "maxLength": 240},
+                },
+                "required": ["list_id", "item_type"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "remove_list_item",
+            "description": "Remove an item from a list.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer", "minimum": 1},
+                    "item_id": {"type": "integer", "minimum": 1},
+                },
+                "required": ["list_id", "item_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_movie_requests",
+            "description": "Admin-only: list movie requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": sorted(MOVIE_REQUEST_STATUSES)},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 250, "default": 100},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "update_movie_request",
+            "description": "Admin-only: mark a movie request as pending, in progress, or added.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "integer", "minimum": 1},
+                    "status": {"type": "string", "enum": sorted(MOVIE_REQUEST_STATUSES)},
+                    "force": {"type": "boolean", "default": False},
+                },
+                "required": ["request_id", "status"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def mcp_error(request_id: Any, code: int, message: str, data: Any | None = None) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+
+def mcp_result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def mcp_http_error(exc: HTTPException) -> dict[str, Any]:
+    return {"status": exc.status_code, "detail": exc.detail}
+
+
+def mcp_arg_int(
+    arguments: dict[str, Any],
+    name: str,
+    default: int | None = None,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    value = arguments.get(name, default)
+    if value is None:
+        raise ValueError(f"{name} is required")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer") from None
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    if maximum is not None and number > maximum:
+        raise ValueError(f"{name} must be at most {maximum}")
+    return number
+
+
+def mcp_arg_str(arguments: dict[str, Any], name: str, default: str | None = None) -> str:
+    value = arguments.get(name, default)
+    if value is None:
+        raise ValueError(f"{name} is required")
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{name} is required")
+    return text
+
+
+def mcp_arg_bool(arguments: dict[str, Any], name: str, default: bool = False) -> bool:
+    value = arguments.get(name, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def mcp_tool_response(payload: Any) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(payload, indent=2, sort_keys=True, default=str),
+            }
+        ],
+        "structuredContent": payload,
+    }
+
+
+def call_mcp_tool(name: str, arguments: dict[str, Any], user: dict[str, Any], conn: sqlite3.Connection) -> Any:
+    if name == "list_lists":
+        preview_limit = mcp_arg_int(arguments, "preview_limit", default=6, minimum=0, maximum=50)
+        return {"items": user_lists_with_items(conn, int(user["id"]), preview_limit)}
+    if name == "get_list":
+        list_id = mcp_arg_int(arguments, "list_id", minimum=1)
+        limit = mcp_arg_int(arguments, "limit", default=200, minimum=1, maximum=500)
+        return get_list(list_id, user, conn, limit=limit)
+    if name == "create_list":
+        payload = UserListRequest(name=mcp_arg_str(arguments, "name"), kind=str(arguments.get("kind") or "custom"))
+        return create_list(payload, user, conn)
+    if name == "delete_list":
+        list_id = mcp_arg_int(arguments, "list_id", minimum=1)
+        return delete_list(list_id, user, conn)
+    if name == "add_list_item":
+        list_id = mcp_arg_int(arguments, "list_id", minimum=1)
+        item_type = mcp_arg_str(arguments, "item_type", default="media").lower()
+        if item_type not in {"media", "series"}:
+            raise ValueError("item_type must be media or series")
+        payload = UserListItemRequest(
+            item_type=item_type,
+            media_id=mcp_arg_int(arguments, "media_id", minimum=1) if item_type == "media" else None,
+            show_title=mcp_arg_str(arguments, "show_title") if item_type == "series" else None,
+        )
+        return add_list_item(list_id, payload, user, conn)
+    if name == "remove_list_item":
+        list_id = mcp_arg_int(arguments, "list_id", minimum=1)
+        item_id = mcp_arg_int(arguments, "item_id", minimum=1)
+        return remove_list_item(list_id, item_id, user, conn)
+    if name == "list_movie_requests":
+        require_admin(user)
+        status = arguments.get("status")
+        limit = mcp_arg_int(arguments, "limit", default=100, minimum=1, maximum=250)
+        return list_movie_requests(user, conn, status=str(status) if status is not None else None, limit=limit)
+    if name == "update_movie_request":
+        require_admin(user)
+        request_id = mcp_arg_int(arguments, "request_id", minimum=1)
+        status = mcp_arg_str(arguments, "status")
+        force = mcp_arg_bool(arguments, "force")
+        return {
+            "status": "ok",
+            "request": update_movie_request_status_value(conn, request_id, status, user, force),
+        }
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def handle_mcp_message(
+    message: Any,
+    user: dict[str, Any],
+    conn: sqlite3.Connection,
+) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return mcp_error(None, -32600, "Invalid JSON-RPC request")
+    request_id = message.get("id")
+    has_id = "id" in message
+    method = message.get("method")
+    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return mcp_error(request_id, -32600, "Invalid JSON-RPC request") if has_id else None
+    params = message.get("params") or {}
+    if params and not isinstance(params, dict):
+        return mcp_error(request_id, -32602, "Invalid params") if has_id else None
+    try:
+        if method == "initialize":
+            return mcp_result(
+                request_id,
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "home-tv", "version": app.version},
+                    "instructions": "Use tools/call with a Home TV bearer token. Movie request tools require an admin user.",
+                },
+            )
+        if method in {"notifications/initialized", "initialized"}:
+            return mcp_result(request_id, {}) if has_id else None
+        if method == "ping":
+            return mcp_result(request_id, {})
+        if method == "tools/list":
+            return mcp_result(request_id, {"tools": mcp_tools()})
+        if method == "tools/call":
+            tool_name = params.get("name")
+            arguments = params.get("arguments") or {}
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                raise ValueError("name is required")
+            if not isinstance(arguments, dict):
+                raise ValueError("arguments must be an object")
+            return mcp_result(request_id, mcp_tool_response(call_mcp_tool(tool_name, arguments, user, conn)))
+        return mcp_error(request_id, -32601, f"Method not found: {method}") if has_id else None
+    except HTTPException as exc:
+        return mcp_error(request_id, -32000, format_api_detail_for_mcp(exc.detail), mcp_http_error(exc)) if has_id else None
+    except ValueError as exc:
+        return mcp_error(request_id, -32602, str(exc)) if has_id else None
+
+
+def format_api_detail_for_mcp(detail: Any) -> str:
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, dict):
+        for key in ("message", "detail", "error"):
+            value = detail.get(key)
+            if isinstance(value, str):
+                return value
+    return "Request failed"
+
+
+@app.get("/mcp")
+def mcp_info(user: User) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "transport": "streamable-http",
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "user": public_user(user),
+    }
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request, user: User, conn: Db) -> Response:
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse(mcp_error(None, -32700, "Parse error"), status_code=400)
+    if isinstance(body, list):
+        if not body:
+            return JSONResponse(mcp_error(None, -32600, "Invalid request batch"), status_code=400)
+        responses = [response for item in body if (response := handle_mcp_message(item, user, conn)) is not None]
+        if not responses:
+            return Response(status_code=202)
+        return JSONResponse(responses)
+    response = handle_mcp_message(body, user, conn)
+    if response is None:
+        return Response(status_code=202)
+    return JSONResponse(response)
 
 
 @app.get("/{full_path:path}", response_class=HTMLResponse)

@@ -1419,6 +1419,26 @@ nav {
   font-size: 13px;
 }
 
+.docs-link {
+  min-height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 10px;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.docs-link:hover,
+.docs-link:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
 .people-layout {
   display: grid;
   grid-template-columns: minmax(320px, 0.95fr) minmax(320px, 1.05fr);
@@ -1534,6 +1554,41 @@ nav {
 
 .hidden-file-input {
   display: none;
+}
+
+.api-token-form {
+  grid-template-columns: minmax(180px, 1fr) auto;
+}
+
+.api-token-created {
+  border: 1px solid rgba(92, 211, 157, 0.42);
+  border-radius: 8px;
+  background: rgba(92, 211, 157, 0.08);
+  padding: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 1.2fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.api-token-created strong,
+.api-token-created small {
+  display: block;
+}
+
+.api-token-created small {
+  color: var(--muted);
+  margin-top: 3px;
+}
+
+.api-token-created input {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.api-token-row.is-revoked {
+  opacity: 0.62;
 }
 
 .movie-requests-panel {
@@ -3461,6 +3516,15 @@ video {
   .inline-create,
   .list-create-form {
     grid-template-columns: 1fr;
+  }
+
+  .api-token-created {
+    grid-template-columns: 1fr auto;
+  }
+
+  .api-token-created > div,
+  .api-token-created input {
+    grid-column: 1 / -1;
   }
 
   .download-form,
