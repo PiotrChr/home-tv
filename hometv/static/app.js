@@ -4730,8 +4730,8 @@ function closeSubtitleDialog() {
 }
 
 function openSubtitleDialog() {
-  if (!state.selected || state.selected.kind === "music") return;
-  el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
+  if (state.selected?.kind === "music") return;
+  el("subtitle-dialog-subtitle").textContent = state.selected ? displayTitle(state.selected) : el("player-title").textContent;
   updateSubtitleSidebar();
   el("subtitle-dialog").classList.remove("hidden");
   updateOverlayScrollLock();

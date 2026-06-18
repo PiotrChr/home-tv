@@ -3291,7 +3291,7 @@ video {
 .subtitle-dialog {
   position: absolute;
   inset: 0;
-  z-index: 12;
+  z-index: 120;
   display: grid;
   place-items: center;
   padding: 16px;
