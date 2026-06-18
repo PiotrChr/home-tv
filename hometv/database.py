@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS user_lists (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   kind TEXT NOT NULL DEFAULT 'custom',
+  is_temporary INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(user_id, name)
@@ -330,6 +331,10 @@ USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS = {
     "seen_at": "TEXT",
 }
 
+USER_LIST_COLUMN_DEFINITIONS = {
+    "is_temporary": "INTEGER NOT NULL DEFAULT 0",
+}
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
@@ -345,6 +350,7 @@ def init_db(settings: Settings) -> None:
         ensure_media_columns(conn)
         ensure_user_settings_columns(conn)
         ensure_user_media_progress_columns(conn)
+        ensure_user_list_columns(conn)
 
 
 def ensure_media_columns(conn: sqlite3.Connection) -> None:
@@ -369,6 +375,13 @@ def ensure_user_media_progress_columns(conn: sqlite3.Connection) -> None:
     for column, definition in USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS.items():
         if column not in existing:
             conn.execute(f"ALTER TABLE user_media_progress ADD COLUMN {column} {definition}")
+
+
+def ensure_user_list_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(user_lists)").fetchall()}
+    for column, definition in USER_LIST_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE user_lists ADD COLUMN {column} {definition}")
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

@@ -31,6 +31,11 @@ const state = {
     item: null,
     excludeIds: [],
   },
+  aiList: {
+    mediaKind: "music",
+    temporary: true,
+    draft: null,
+  },
   movieRequests: [],
   currentPlayback: null,
   selected: null,
@@ -517,6 +522,13 @@ function bindEvents() {
   el("list-create-form").addEventListener("submit", createListFromDialog);
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
   el("close-ai-recommend-dialog").addEventListener("click", () => el("ai-recommend-dialog").close());
+  el("close-ai-list-dialog").addEventListener("click", () => el("ai-list-dialog").close());
+  el("ai-list-generate").addEventListener("click", () => requestAiListDraft());
+  el("ai-list-create").addEventListener("click", createAiListFromDraft);
+  el("ai-list-temporary").addEventListener("change", () => {
+    state.aiList.temporary = el("ai-list-temporary").checked;
+    updateAiListControls(false);
+  });
   el("open-subtitle-dialog").addEventListener("click", openSubtitleDialog);
   el("close-subtitle-dialog").addEventListener("click", closeSubtitleDialog);
   el("subtitle-dialog").addEventListener("click", (event) => {
@@ -1805,6 +1817,210 @@ function renderAiRecommendation(result) {
       <small>${escapeHtml(result.question || "Does this title work, or should I adjust the recommendation?")}</small>
     </article>
   `;
+}
+
+function aiListKindMeta(mediaKind = "music") {
+  if (mediaKind === "movie") {
+    return {
+      title: "AI movie list",
+      subtitle: "Describe a movie mood, theme, era, or marathon idea",
+      loadingDetail: "Reading your movie taste, watched titles, lists, and library movies.",
+    };
+  }
+  if (mediaKind === "series") {
+    return {
+      title: "AI series list",
+      subtitle: "Describe the kind of shows you want grouped together",
+      loadingDetail: "Reading your taste, watched titles, lists, and available series.",
+    };
+  }
+  return {
+    title: "AI music playlist",
+    subtitle: "Describe a mood, activity, genre, artist blend, or energy curve",
+    loadingDetail: "Reading your music taste, listening history, lists, and library tracks.",
+  };
+}
+
+function openAiListDialog(mediaKind = "music", options = {}) {
+  const meta = aiListKindMeta(mediaKind);
+  state.aiList = {
+    mediaKind,
+    temporary: options.temporary ?? mediaKind === "music",
+    draft: null,
+  };
+  el("ai-list-title").textContent = meta.title;
+  el("ai-list-subtitle").textContent = meta.subtitle;
+  el("ai-list-idea").value = "";
+  el("ai-list-status").textContent = "";
+  el("ai-list-temporary").checked = state.aiList.temporary;
+  el("ai-list-temporary-row").classList.toggle("hidden", mediaKind !== "music");
+  renderAiListEmpty();
+  updateAiListControls(false);
+  const dialog = el("ai-list-dialog");
+  if (!dialog.open) dialog.showModal();
+  updateOverlayScrollLock();
+  icons();
+  window.setTimeout(() => el("ai-list-idea").focus(), 80);
+}
+
+function updateAiListControls(isBusy = false) {
+  const hasDraft = Boolean(state.aiList.draft?.media_ids?.length);
+  const generateButton = el("ai-list-generate");
+  const createButton = el("ai-list-create");
+  generateButton.disabled = isBusy;
+  createButton.disabled = isBusy || !hasDraft;
+  el("ai-list-temporary").disabled = isBusy;
+  generateButton.querySelector("span").textContent = hasDraft ? "Refine" : "Generate";
+  createButton.querySelector("span").textContent = state.aiList.temporary ? "Use temporary" : "Create playlist";
+}
+
+function renderAiListEmpty() {
+  el("ai-list-result").innerHTML = `
+    <div class="ai-list-empty">
+      <i data-lucide="sparkles"></i>
+      <span>
+        <strong>Describe the list you want</strong>
+        <small>AI will draft an ordered list from titles already in your library.</small>
+      </span>
+    </div>
+  `;
+  icons();
+}
+
+function renderAiListLoading(title = "Building playlist", detail = "Reading your library and shaping a draft.") {
+  el("ai-list-result").innerHTML = `
+    <div class="ai-recommend-loading">
+      <span class="ai-recommend-loading-icon"><i data-lucide="loader-circle"></i></span>
+      <span>
+        <strong>${escapeHtml(title)}</strong>
+        <small>${escapeHtml(detail)}</small>
+      </span>
+      <span class="ai-recommend-loading-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+    </div>
+  `;
+  icons();
+}
+
+async function requestAiListDraft() {
+  const idea = el("ai-list-idea").value.trim();
+  if (!idea && !state.aiList.draft) {
+    el("ai-list-status").textContent = "Add an idea first";
+    el("ai-list-idea").focus();
+    return;
+  }
+  const meta = aiListKindMeta(state.aiList.mediaKind);
+  state.aiList.temporary = el("ai-list-temporary").checked;
+  updateAiListControls(true);
+  el("ai-list-status").textContent = state.aiList.draft ? "Refining..." : "Generating...";
+  renderAiListLoading(state.aiList.draft ? "Refining playlist" : "Building playlist", meta.loadingDetail);
+  try {
+    const result = await api("/api/ai/lists/draft", {
+      method: "POST",
+      body: JSON.stringify({
+        media_kind: state.aiList.mediaKind,
+        idea: idea || null,
+        guidance: state.aiList.draft ? idea || null : null,
+        temporary: state.aiList.temporary,
+        previous_media_ids: state.aiList.draft?.media_ids || [],
+      }),
+    });
+    state.aiList.draft = result;
+    renderAiListDraft(result);
+    el("ai-list-status").textContent = result.source === "local_fallback" ? "AI fallback used" : "Draft ready";
+  } catch (error) {
+    state.aiList.draft = null;
+    renderAiListError(error);
+    el("ai-list-status").textContent = error.status === 503 ? "AI unavailable" : "Could not create list";
+  } finally {
+    updateAiListControls(false);
+    icons();
+  }
+}
+
+function renderAiListDraft(draft) {
+  const items = draft.items || [];
+  const aiError = draft.source === "local_fallback" && draft.ai_error ? String(draft.ai_error) : "";
+  el("ai-list-result").innerHTML = `
+    <article class="ai-list-draft">
+      <div class="ai-list-draft-heading">
+        <span class="ai-list-draft-icon"><i data-lucide="${draft.media_kind === "music" ? "headphones" : "list"}"></i></span>
+        <span>
+          <strong>${escapeHtml(draft.name || "AI playlist")}</strong>
+          <small>${escapeHtml(draft.description || `${items.length} selected`)}</small>
+        </span>
+        ${draft.temporary ? '<span class="ai-list-badge">Temporary</span>' : ""}
+      </div>
+      ${aiError ? `
+        <div class="ai-recommend-warning">
+          <i data-lucide="triangle-alert"></i>
+          <span>
+            <strong>AI request failed</strong>
+            <small>${escapeHtml(aiError)}</small>
+          </span>
+        </div>
+      ` : ""}
+      <div class="ai-list-items">
+        ${items.map((item, index) => `
+          <div class="ai-list-item">
+            <span>${index + 1}</span>
+            <span class="list-preview-art">${item.id ? `<img src="/api/media/${item.id}/art" alt="" loading="lazy" onerror="this.remove();" />` : '<i data-lucide="disc-3"></i>'}</span>
+            <span>
+              <strong>${escapeHtml(displayTitle(item) || "Library item")}</strong>
+              <small>${escapeHtml(metaLine(item))}</small>
+            </span>
+          </div>
+        `).join("")}
+      </div>
+    </article>
+  `;
+}
+
+function renderAiListError(error) {
+  const message = error?.message || "Could not create a list.";
+  const hint = error?.status === 503
+    ? "Check AI_API_URL, AI_API_KEY, and AI_API_MODEL in the deployment environment."
+    : "Try a narrower idea or generate again.";
+  el("ai-list-result").innerHTML = `
+    <div class="ai-recommend-warning">
+      <i data-lucide="triangle-alert"></i>
+      <span>
+        <strong>AI list creation failed</strong>
+        <small>${escapeHtml(message)}</small>
+        <small>${escapeHtml(hint)}</small>
+      </span>
+    </div>
+  `;
+}
+
+async function createAiListFromDraft() {
+  const draft = state.aiList.draft;
+  if (!draft?.media_ids?.length) return;
+  state.aiList.temporary = el("ai-list-temporary").checked;
+  updateAiListControls(true);
+  el("ai-list-status").textContent = "Creating playlist...";
+  try {
+    const list = await api("/api/ai/lists/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        name: draft.name || "AI playlist",
+        media_kind: state.aiList.mediaKind,
+        media_ids: draft.media_ids,
+        temporary: state.aiList.temporary,
+      }),
+    });
+    showToast(list.is_temporary ? "Temporary playlist ready" : "Playlist created", `${list.name} · ${pluralize(list.item_count || 0, "item")}`);
+    el("ai-list-dialog").close();
+    await loadSidebarCounts();
+    await loadNotifications({ silent: true });
+    if (state.view === "library" && state.kind === "music") await loadMusicAlbums();
+    else if (state.view === "lists") await loadListsPage();
+    else await loadLists();
+  } catch (error) {
+    el("ai-list-status").textContent = "Could not create playlist";
+    showToast("Playlist creation failed", error.message, 8000);
+  } finally {
+    updateAiListControls(false);
+  }
 }
 
 async function removeListItem(listId, itemId) {
@@ -3182,14 +3398,20 @@ function renderMusicPlaylists(playlists) {
   section.innerHTML = `
     <div class="section-heading list-heading">
       <h3>Playlists</h3>
-      <form id="music-playlist-form" class="inline-create">
-        <input id="music-playlist-name" placeholder="New playlist" maxlength="80" aria-label="New playlist name" />
-        <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
-      </form>
+      <div class="playlist-toolbar">
+        <form id="music-playlist-form" class="inline-create music-playlist-create">
+          <input id="music-playlist-name" placeholder="New playlist" maxlength="80" aria-label="New playlist name" />
+          <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
+        </form>
+        <button id="music-ai-playlist" type="button" class="icon-button ai-list-open-button" title="AI playlist" aria-label="Create AI playlist">
+          <i data-lucide="sparkles"></i>
+        </button>
+      </div>
     </div>
     <div class="playlist-grid"></div>
   `;
   section.querySelector("#music-playlist-form").addEventListener("submit", createMusicPlaylist);
+  section.querySelector("#music-ai-playlist").addEventListener("click", () => openAiListDialog("music", { temporary: true }));
   const grid = section.querySelector(".playlist-grid");
   for (const playlist of playlists) {
     grid.appendChild(playlistCard(playlist));
@@ -3202,7 +3424,7 @@ function renderMusicPlaylists(playlists) {
 
 function playlistCard(playlist) {
   const card = document.createElement("article");
-  card.className = "playlist-card";
+  card.className = `playlist-card${playlist.is_temporary ? " temporary-playlist" : ""}`;
   card.tabIndex = 0;
   card.setAttribute("role", "button");
   const canDelete = !isDefaultList(playlist);
@@ -3210,7 +3432,7 @@ function playlistCard(playlist) {
     <span class="playlist-icon"><i data-lucide="${listIcon(playlist)}"></i></span>
     <span class="playlist-copy">
       <strong>${escapeHtml(playlist.name)}</strong>
-      <small>${escapeHtml(pluralize(playlist.item_count || 0, "track"))}</small>
+      <small>${playlist.is_temporary ? '<span class="playlist-temp-label">Temporary</span>' : ""}<span>${escapeHtml(pluralize(playlist.item_count || 0, "track"))}</span></small>
     </span>
     <span class="playlist-actions">
       <button type="button" class="icon-button" data-action="play" title="Play playlist" aria-label="Play ${escapeHtml(playlist.name)}"><i data-lucide="play"></i></button>

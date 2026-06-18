@@ -617,6 +617,35 @@
       </div>
     </dialog>
 
+    <dialog id="ai-list-dialog" class="list-dialog ai-recommend-dialog ai-list-dialog">
+      <div class="list-dialog-layout">
+        <div class="player-heading">
+          <div>
+            <h3 id="ai-list-title">AI playlist</h3>
+            <p id="ai-list-subtitle"></p>
+          </div>
+          <button id="close-ai-list-dialog" class="icon-button" type="button" aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <label>
+          Idea
+          <textarea id="ai-list-idea" maxlength="1000" placeholder="Late night jazz, high energy coding, weird 70s sci-fi mood..."></textarea>
+        </label>
+        <label id="ai-list-temporary-row" class="toggle-row ai-list-temporary-row">
+          <input id="ai-list-temporary" type="checkbox" />
+          <span>
+            <strong>Temporary playlist</strong>
+            <small>Replace the current temporary music playlist when approved.</small>
+          </span>
+        </label>
+        <div id="ai-list-result" class="ai-recommend-result ai-list-result"></div>
+        <div class="dialog-footer-actions ai-recommend-actions">
+          <span id="ai-list-status" class="muted"></span>
+          <button id="ai-list-generate" type="button"><i data-lucide="sparkles"></i><span>Generate</span></button>
+          <button id="ai-list-create" type="button" disabled><i data-lucide="check"></i><span>Create playlist</span></button>
+        </div>
+      </div>
+    </dialog>
+
     <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <script src="/assets/app.js"></script>

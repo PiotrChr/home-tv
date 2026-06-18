@@ -329,6 +329,79 @@ def test_ai_recommendation_can_scope_to_music_taste(monkeypatch) -> None:
         conn.close()
 
 
+def test_ai_list_draft_creates_single_temporary_music_playlist(monkeypatch) -> None:
+    conn = memory_db()
+    first_track = add_track(conn, "Rain Window", "Night Group", "Quiet Rooms", 2024)
+    second_track = add_track(conn, "Low Lamps", "Night Group", "Quiet Rooms", 2024)
+    replacement_track = add_track(conn, "Late Train", "Signal Ensemble", "After Hours", 2023)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        payload = json.loads(messages[1]["content"])
+        assert payload["media_kind"] == "music"
+        assert payload["temporary_playlist"] is True
+        assert "rainy night" in payload["user_idea"]
+        assert "low-light instrumentals" in payload["taste_description"]
+        assert any("Rain Window" in item for item in payload["candidate_titles"])
+        return {
+            "name": "Rainy Night",
+            "description": "Low-light tracks from the local library.",
+            "media_ids": [first_track, second_track],
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "list-ai", "password": "correct horse battery staple"}).status_code == 200
+        assert client.patch("/api/settings", json={"music_taste_description": "low-light instrumentals"}).status_code == 200
+
+        draft_response = client.post(
+            "/api/ai/lists/draft",
+            json={"media_kind": "music", "idea": "rainy night", "temporary": True},
+        )
+        assert draft_response.status_code == 200
+        draft = draft_response.json()
+        assert draft["media_kind"] == "music"
+        assert draft["temporary"] is True
+        assert draft["media_ids"] == [first_track, second_track]
+        assert [item["id"] for item in draft["items"]] == [first_track, second_track]
+
+        created_response = client.post(
+            "/api/ai/lists/commit",
+            json={"name": draft["name"], "media_kind": "music", "media_ids": draft["media_ids"], "temporary": True},
+        )
+        assert created_response.status_code == 200
+        created = created_response.json()
+        assert created["name"] == "Temporary AI playlist"
+        assert created["kind"] == "listening"
+        assert created["is_temporary"] is True
+        assert [item["media"]["id"] for item in created["items"]] == [first_track, second_track]
+
+        replacement = client.post(
+            "/api/ai/lists/commit",
+            json={
+                "name": "Replacement",
+                "media_kind": "music",
+                "media_ids": [replacement_track],
+                "temporary": True,
+            },
+        ).json()
+        lists = client.get("/api/lists").json()["items"]
+        temporary_lists = [item for item in lists if item["is_temporary"]]
+        assert len(temporary_lists) == 1
+        assert temporary_lists[0]["id"] == replacement["id"]
+        assert temporary_lists[0]["items"][0]["media"]["id"] == replacement_track
+        assert all(item["id"] != created["id"] for item in lists)
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_ai_recommendation_reports_missing_ai_configuration() -> None:
     conn = memory_db()
     original_ai = set_ai_settings(False)

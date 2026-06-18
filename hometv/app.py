@@ -160,6 +160,22 @@ class AiRecommendationRequest(BaseModel):
     exclude_media_ids: list[int] = Field(default_factory=list, max_length=50)
 
 
+class AiListDraftRequest(BaseModel):
+    media_kind: str = Field(default="music", max_length=24)
+    idea: str | None = Field(default=None, max_length=1000)
+    guidance: str | None = Field(default=None, max_length=1000)
+    temporary: bool = False
+    previous_media_ids: list[int] = Field(default_factory=list, max_length=100)
+    exclude_media_ids: list[int] = Field(default_factory=list, max_length=100)
+
+
+class AiListCommitRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    media_kind: str = Field(default="music", max_length=24)
+    media_ids: list[int] = Field(min_length=1, max_length=100)
+    temporary: bool = False
+
+
 class NotificationStatusRequest(BaseModel):
     read: bool = True
 
@@ -583,6 +599,7 @@ def user_list_rows(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
                     WHEN 'listening' THEN 1
                     ELSE 2
                   END,
+                  CASE WHEN l.is_temporary = 1 THEN 0 ELSE 1 END,
                   lower(l.name)
         """,
         (user_id,),
@@ -1184,6 +1201,7 @@ def serialize_user_list(
 ) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     data["item_count"] = int(data.get("item_count") or 0)
+    data["is_temporary"] = bool(data.get("is_temporary"))
     if preview_limit is not None:
         data["items"] = list_items(conn, int(data["id"]), preview_limit)
     return data
@@ -1892,6 +1910,320 @@ async def build_ai_recommendation(
     }
 
 
+def ai_list_kind_for_media_kind(media_kind: str) -> str:
+    return "listening" if media_kind == "music" else "watching"
+
+
+def ai_list_label(media_kind: str) -> str:
+    return {"movie": "movie list", "series": "series list", "music": "music playlist"}[media_kind]
+
+
+def ai_list_item_target(media_kind: str) -> str:
+    return {"movie": "movies", "series": "series", "music": "tracks"}[media_kind]
+
+
+def ai_list_item_singular(media_kind: str) -> str:
+    return {"movie": "movie", "series": "series", "music": "track"}[media_kind]
+
+
+def compact_list_name(value: str | None, fallback: str) -> str:
+    cleaned = " ".join(str(value or "").strip().split())
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:80]
+
+
+def unique_user_list_name(conn: sqlite3.Connection, user_id: int, name: str) -> str:
+    base = compact_list_name(name, "AI list")
+    existing = {
+        str(row["name"]).lower()
+        for row in conn.execute("SELECT name FROM user_lists WHERE user_id = ?", (user_id,)).fetchall()
+    }
+    if base.lower() not in existing:
+        return base
+    for index in range(2, 100):
+        suffix = f" {index}"
+        candidate = f"{base[: 80 - len(suffix)]}{suffix}"
+        if candidate.lower() not in existing:
+            return candidate
+    return f"{base[:74]} {secrets.token_hex(2)}"
+
+
+def media_rows_by_ids(
+    conn: sqlite3.Connection,
+    user_id: int,
+    media_kind: str,
+    media_ids: list[int],
+) -> list[dict[str, Any]]:
+    clean_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in media_ids:
+        try:
+            media_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if media_id > 0 and media_id not in seen:
+            clean_ids.append(media_id)
+            seen.add(media_id)
+    if not clean_ids:
+        return []
+    placeholders = ", ".join("?" for _ in clean_ids)
+    if media_kind == "music":
+        kind_filter = "kind = 'music'"
+    elif media_kind == "series":
+        kind_filter = "kind = 'tv' AND show_title IS NOT NULL AND show_title != ''"
+    else:
+        kind_filter = "kind IN ('movie', 'video')"
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+         WHERE id IN ({placeholders})
+           AND {kind_filter}
+           AND duplicate_of_id IS NULL
+        """,
+        clean_ids,
+    ).fetchall()
+    by_id = {int(row["id"]): media_item_to_dict(row) or {} for row in rows}
+    ordered = [by_id[media_id] for media_id in clean_ids if media_id in by_id]
+    return annotate_media_items_with_user_state(conn, user_id, ordered)
+
+
+def build_ai_list_prompt(
+    media_kind: str,
+    taste: str,
+    watched: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    idea: str | None,
+    guidance: str | None,
+    previous_items: list[dict[str, Any]],
+    temporary: bool,
+) -> list[dict[str, str]]:
+    target_count = "12 to 30" if media_kind == "music" else "6 to 14"
+    user_text = {
+        "media_kind": media_kind,
+        "list_type": ai_list_label(media_kind),
+        "temporary_playlist": temporary,
+        "user_idea": idea or "",
+        "refinement_guidance": guidance or "",
+        "taste_description": taste or "No explicit taste description provided.",
+        "watched_titles": [ai_media_line(item) for item in watched[:40]],
+        "previous_draft": [ai_media_line(item) for item in previous_items[:40]],
+        "candidate_titles": [ai_media_line(item) for item in candidates],
+    }
+    return [
+        {
+            "role": "system",
+            "content": (
+                f"Create one {ai_list_label(media_kind)} using only Home TV library candidates. "
+                f"Choose {target_count} {ai_list_item_target(media_kind)} unless the idea clearly needs fewer. "
+                "For music, order tracks like a listenable playlist. For movie and series lists, order by fit. "
+                "Use only media_id values from candidate_titles. Respond only as compact JSON with keys "
+                "name, description, and media_ids. name must be at most 60 characters. media_ids must be "
+                "an array of integers in the desired order."
+            ),
+        },
+        {"role": "user", "content": json.dumps(user_text, ensure_ascii=False)},
+    ]
+
+
+def local_ai_list_payload(
+    candidates: list[dict[str, Any]],
+    media_kind: str,
+    idea: str | None,
+    temporary: bool,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    if not candidates:
+        raise HTTPException(status_code=404, detail=f"No eligible {ai_list_item_target(media_kind)} found in the library")
+    limit = 18 if media_kind == "music" else 10
+    selected = candidates[:limit]
+    if temporary and media_kind == "music":
+        fallback_name = "Temporary AI playlist"
+    else:
+        fallback_name = f"AI {ai_list_label(media_kind)}"
+    idea_name = compact_list_name(idea, fallback_name)
+    name = fallback_name if temporary and media_kind == "music" else f"AI: {idea_name}"[:80]
+    return {
+        "name": name,
+        "description": reason or "AI could not return a valid list, so this draft uses the strongest local matches.",
+        "media_ids": [int(item["id"]) for item in selected if item.get("id")],
+    }
+
+
+def ai_list_from_payload(
+    payload: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    media_kind: str,
+    idea: str | None,
+    temporary: bool,
+) -> dict[str, Any]:
+    by_id = {int(item["id"]): item for item in candidates if item.get("id")}
+    selected_ids: list[int] = []
+    seen: set[int] = set()
+
+    raw_ids = payload.get("media_ids") or payload.get("mediaIds") or []
+    if isinstance(raw_ids, list):
+        for raw_id in raw_ids:
+            try:
+                media_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if media_id in by_id and media_id not in seen:
+                selected_ids.append(media_id)
+                seen.add(media_id)
+
+    if not selected_ids and isinstance(payload.get("items"), list):
+        for raw_item in payload["items"]:
+            if not isinstance(raw_item, dict):
+                continue
+            try:
+                media_id = int(raw_item.get("media_id") or raw_item.get("id"))
+            except (TypeError, ValueError):
+                media_id = 0
+            if media_id in by_id and media_id not in seen:
+                selected_ids.append(media_id)
+                seen.add(media_id)
+
+    if not selected_ids:
+        raise ValueError("AI did not choose eligible library titles")
+
+    fallback_name = "Temporary AI playlist" if temporary and media_kind == "music" else f"AI {ai_list_label(media_kind)}"
+    return {
+        "name": compact_list_name(payload.get("name"), compact_list_name(idea, fallback_name)),
+        "description": str(payload.get("description") or "Created from your idea and library context.").strip(),
+        "media_ids": selected_ids[:60],
+    }
+
+
+async def build_ai_list_draft(
+    conn: sqlite3.Connection,
+    user: dict[str, Any],
+    payload: AiListDraftRequest,
+) -> dict[str, Any]:
+    if not settings.ai_enabled:
+        raise HTTPException(status_code=503, detail=ai_configuration_error())
+    media_kind = normalize_ai_media_kind(payload.media_kind)
+    temporary = bool(payload.temporary and media_kind == "music")
+    user_id = int(user["id"])
+    settings_row = ensure_user_settings(conn, user_id)
+    settings_data = row_to_dict(settings_row) or {}
+    taste = (settings_data.get("music_taste_description") if media_kind == "music" else settings_data.get("movie_taste_description")) or ""
+    watched, watched_ids = watched_media_context(conn, user_id, media_kind)
+    explicit_excludes = {int(media_id) for media_id in payload.exclude_media_ids if media_id}
+    candidates = ai_candidate_media(conn, user_id, media_kind, watched_ids | explicit_excludes, limit=140)
+    if not candidates:
+        candidates = ai_candidate_media(conn, user_id, media_kind, explicit_excludes, limit=140)
+    previous_items = media_rows_by_ids(conn, user_id, media_kind, payload.previous_media_ids)
+    ai_error = None
+    source = "ai"
+    try:
+        ai_payload = await request_ai_recommendation(
+            build_ai_list_prompt(
+                media_kind,
+                taste,
+                watched,
+                candidates,
+                payload.idea,
+                payload.guidance,
+                previous_items,
+                temporary,
+            )
+        )
+        draft = ai_list_from_payload(ai_payload, candidates, media_kind, payload.idea, temporary)
+    except Exception as exc:  # noqa: BLE001
+        ai_error = str(exc)
+        source = "local_fallback"
+        draft = local_ai_list_payload(candidates, media_kind, payload.idea, temporary)
+    items = media_rows_by_ids(conn, user_id, media_kind, draft["media_ids"])
+    media_ids = [int(item["id"]) for item in items if item.get("id")]
+    if not media_ids:
+        raise HTTPException(status_code=404, detail=f"No eligible {ai_list_item_target(media_kind)} found in the library")
+    return {
+        "name": draft["name"],
+        "description": draft["description"],
+        "media_kind": media_kind,
+        "temporary": temporary,
+        "media_ids": media_ids,
+        "items": items,
+        "source": source,
+        "ai_error": ai_error,
+    }
+
+
+def commit_ai_list(
+    conn: sqlite3.Connection,
+    user: dict[str, Any],
+    payload: AiListCommitRequest,
+) -> dict[str, Any]:
+    media_kind = normalize_ai_media_kind(payload.media_kind)
+    temporary = bool(payload.temporary and media_kind == "music")
+    if payload.temporary and media_kind != "music":
+        raise HTTPException(status_code=400, detail="Temporary playlists are only supported for music")
+    user_id = int(user["id"])
+    ensure_default_user_lists(conn, user_id)
+    items = media_rows_by_ids(conn, user_id, media_kind, payload.media_ids)
+    if not items:
+        raise HTTPException(status_code=400, detail="No eligible library items were selected")
+    kind = ai_list_kind_for_media_kind(media_kind)
+    name = "Temporary AI playlist" if temporary else unique_user_list_name(conn, user_id, payload.name)
+    now = utcnow()
+    if temporary:
+        conn.execute(
+            "DELETE FROM user_lists WHERE user_id = ? AND kind = 'listening' AND is_temporary = 1",
+            (user_id,),
+        )
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO user_lists (user_id, name, kind, is_temporary, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, name, kind, 1 if temporary else 0, now, now),
+        )
+    except sqlite3.IntegrityError:
+        if temporary:
+            cur = conn.execute(
+                """
+                INSERT INTO user_lists (user_id, name, kind, is_temporary, created_at, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?)
+                """,
+                (user_id, unique_user_list_name(conn, user_id, name), kind, now, now),
+            )
+        else:
+            raise HTTPException(status_code=409, detail="List already exists") from None
+    list_id = int(cur.lastrowid)
+    base_time = datetime.now(timezone.utc)
+    ordered_ids = [int(item["id"]) for item in items if item.get("id")]
+    for index, media_id in enumerate(ordered_ids):
+        created_at = (base_time + timedelta(microseconds=len(ordered_ids) - index)).isoformat()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_list_items (list_id, item_type, media_id, created_at)
+            VALUES (?, 'media', ?, ?)
+            """,
+            (list_id, media_id, created_at),
+        )
+    conn.execute("UPDATE user_lists SET updated_at = ? WHERE id = ?", (utcnow(), list_id))
+    create_notification(
+        conn,
+        user_id,
+        "list_created",
+        f"Created {name}",
+        f"{pluralize_for_notification(len(ordered_ids), ai_list_item_singular(media_kind))} from AI",
+        {"list_id": list_id, "list_kind": kind, "temporary": temporary},
+    )
+    conn.commit()
+    row = get_user_list(conn, user_id, list_id)
+    return serialize_user_list(conn, row, preview_limit=50)
+
+
+def pluralize_for_notification(count: int, word: str) -> str:
+    if word == "series":
+        return f"{count} series"
+    return f"{count} {word if count == 1 else word + 's'}"
+
+
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
@@ -2203,6 +2535,16 @@ def revoke_api_token(token_id: int, user: User, conn: Db) -> dict[str, Any]:
 @app.post("/api/ai/recommendations")
 async def ai_recommendation(payload: AiRecommendationRequest, user: User, conn: Db) -> dict[str, Any]:
     return await build_ai_recommendation(conn, user, payload)
+
+
+@app.post("/api/ai/lists/draft")
+async def ai_list_draft(payload: AiListDraftRequest, user: User, conn: Db) -> dict[str, Any]:
+    return await build_ai_list_draft(conn, user, payload)
+
+
+@app.post("/api/ai/lists/commit")
+def ai_list_commit(payload: AiListCommitRequest, user: User, conn: Db) -> dict[str, Any]:
+    return commit_ai_list(conn, user, payload)
 
 
 @app.put("/api/settings/avatar")
