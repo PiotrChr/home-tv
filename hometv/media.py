@@ -85,6 +85,26 @@ MUSIC_RELEASE_NOISE_RE = re.compile(
     r")\b",
     flags=re.I,
 )
+MUSIC_TECHNICAL_NOISE_RE = re.compile(
+    r"\b("
+    r"flac|mp3|m4a|aac|ogg|opus|wav|lossless|hi[-\s]?res|"
+    r"pmedia|qobuz|tidal|deezer|bandcamp|beatport|rutracker|torrent|"
+    r"web(?:rip|[-\s]?dl)?|bluray|x264|x265|h264|h265|"
+    r"\d{1,3}\s*[-\s]?bit(?:\s*[-\s]?\d+(?:[.\s]\d+)?\s*khz)?|"
+    r"\d+(?:[.\s]\d+)?\s*khz|\d{3,4}\s*kbps"
+    r")\b",
+    flags=re.I,
+)
+MUSIC_TRAILING_TECHNICAL_SUFFIX_RE = re.compile(
+    r"\s*(?:[-–|]\s*)?("
+    r"flac|mp3|m4a|aac|ogg|opus|wav|lossless|hi[-\s]?res|"
+    r"pmedia|qobuz|tidal|deezer|bandcamp|beatport|rutracker|torrent|"
+    r"\d{1,3}\s*[-\s]?bit(?:\s*[-\s]?\d+(?:[.\s]\d+)?\s*khz)?|"
+    r"\d+(?:[.\s]\d+)?\s*khz|\d{3,4}\s*kbps"
+    r")\s*$",
+    flags=re.I,
+)
+MUSIC_TRAILING_DECORATION_RE = re.compile(r"[\s\-–_]*(?:[★☆⭐✭✮✯✰]+|️)+\s*$")
 TRAILING_UPLOADER_RE = re.compile(r"\s+\b[a-z][a-z0-9]*\d{2,}[a-z0-9]*\b\s*$", flags=re.I)
 TITLE_SMALL_WORDS = {
     "a",
@@ -275,15 +295,42 @@ def music_track_order(item: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def has_music_release_noise(value: str | None) -> bool:
-    return bool(value and MUSIC_RELEASE_NOISE_RE.search(value))
+    return bool(value and (MUSIC_RELEASE_NOISE_RE.search(value) or has_music_technical_noise(value)))
 
 
-def strip_noisy_brackets(value: str) -> str:
+def has_music_technical_noise(value: str | None) -> bool:
+    return bool(value and MUSIC_TECHNICAL_NOISE_RE.search(value))
+
+
+def strip_noisy_brackets(value: str, *, technical_only: bool = False) -> str:
     def replace(match: re.Match[str]) -> str:
         content = match.group(1)
-        return " " if has_music_release_noise(content) else match.group(0)
+        is_noise = has_music_technical_noise(content) if technical_only else has_music_release_noise(content)
+        return " " if is_noise else match.group(0)
 
     return re.sub(r"[\[(]([^\])]+)[\])]", replace, value)
+
+
+def strip_music_release_suffixes(value: str) -> str:
+    cleaned = value
+    while True:
+        next_value = MUSIC_TRAILING_DECORATION_RE.sub("", cleaned)
+        next_value = MUSIC_TRAILING_TECHNICAL_SUFFIX_RE.sub("", next_value)
+        next_value = collapse_whitespace(next_value)
+        if next_value == cleaned:
+            return cleaned
+        cleaned = next_value
+
+
+def strip_trailing_music_years(value: str) -> tuple[str, int | None]:
+    text = value
+    year = None
+    while True:
+        match = re.search(r"\s*[\[(]\s*(19\d{2}|20\d{2})\s*[\])]\s*$", text)
+        if not match:
+            return collapse_whitespace(text), year
+        year = int(match.group(1))
+        text = text[: match.start()]
 
 
 def clean_music_release_text(value: str | None, *, strip_discography: bool = True) -> str | None:
@@ -297,6 +344,7 @@ def clean_music_release_text(value: str | None, *, strip_discography: bool = Tru
         cleaned = re.sub(r"\b(?:discograph|dyscograph)(?:y|ies)\b\s*(?:\d{4}\s*[-–]\s*\d{4})?", " ", cleaned, flags=re.I)
     if noisy:
         cleaned = TRAILING_UPLOADER_RE.sub("", cleaned)
+    cleaned = strip_music_release_suffixes(cleaned)
     cleaned = collapse_whitespace(cleaned)
     return cleaned or None
 
@@ -315,7 +363,15 @@ def clean_music_folder_title(value: str | None) -> str | None:
     cleaned = re.sub(r"[._]+", " ", str(value))
     if has_music_release_noise(cleaned):
         cleaned = TRAILING_UPLOADER_RE.sub("", cleaned)
+    cleaned = strip_noisy_brackets(cleaned, technical_only=True)
+    cleaned = strip_music_release_suffixes(cleaned)
     cleaned = collapse_whitespace(cleaned)
+    if not music_release_date_match(cleaned) and " - " in cleaned:
+        left, right = cleaned.split(" - ", 1)
+        if sanitize_music_artist(left):
+            right_album, _ = sanitize_music_album(right)
+            if right_album:
+                cleaned = right_album
     return restore_music_initialisms(cleaned) if cleaned else None
 
 
@@ -343,6 +399,8 @@ def sanitize_music_album(value: str | None) -> tuple[str | None, int | None]:
     if match:
         year = int(match.group(1))
         text = collapse_whitespace(match.group(2))
+    text, trailing_year = strip_trailing_music_years(text)
+    year = year or trailing_year
     text = restore_music_initialisms(text)
     return text or None, year
 
@@ -417,6 +475,13 @@ def bad_music_album(value: str | None) -> bool:
     )
 
 
+def clear_media_field(item: dict[str, Any], field: str) -> None:
+    clear_fields = set(item.get("_clear_fields") or [])
+    clear_fields.add(field)
+    item["_clear_fields"] = sorted(clear_fields)
+    item[field] = None
+
+
 def repair_music_metadata_from_path(item: dict[str, Any]) -> dict[str, Any]:
     path_meta = music_metadata_from_path(item.get("path"))
     if path_meta.get("artist") and bad_music_artist(item.get("artist")):
@@ -428,6 +493,8 @@ def repair_music_metadata_from_path(item: dict[str, Any]) -> dict[str, Any]:
     folder_title = path_meta.get("folder_title")
     if folder_title and folder_title != item.get("album"):
         item["parent_title"] = folder_title
+    elif item.get("parent_title"):
+        clear_media_field(item, "parent_title")
     if path_meta.get("artist"):
         item["grandparent_title"] = path_meta["artist"]
     return item

@@ -93,6 +93,54 @@ def test_parse_media_file_sanitizes_music_album_edition_noise() -> None:
     assert item["year"] == 1987
 
 
+def test_parse_media_file_strips_music_quality_source_suffixes() -> None:
+    item = parse_media_file(
+        Path(
+            "/data/music/Tony Bennett & Bill Evans - The Tony Bennett Bill Evans Album "
+            "(2023) (2023) [16Bit-44.1kHz] FLAC [PMEDIA] ⭐/01 - Young And Foolish.flac"
+        ),
+        "Music",
+        "music",
+    )
+    assert item["artist"] == "Tony Bennett & Bill Evans"
+    assert item["album"] == "The Tony Bennett Bill Evans Album"
+    assert item["year"] == 2023
+    assert item["title"] == "Young And Foolish"
+    assert "parent_title" not in item
+
+
+def test_rescan_clears_stale_music_folder_hint_after_cleanup() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = (
+        "/data/music/Tony Bennett & Bill Evans - The Tony Bennett Bill Evans Album "
+        "(2023) (2023) [16Bit-44.1kHz] FLAC [PMEDIA] ⭐/01 - Young And Foolish.flac"
+    )
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Young And Foolish",
+            "sort_title": "old",
+            "kind": "music",
+            "library": "Music",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 100,
+            "artist": "Tony Bennett & Bill Evans",
+            "album": "The Tony Bennett Bill Evans Album (2023) (2023) FLAC [PMEDIA] ⭐",
+            "parent_title": "Tony Bennett & Bill Evans - The Tony Bennett Bill Evans Album (2023) (2023) [16Bit-44.1kHz] FLAC [PMEDIA] ⭐",
+            "source": "scan",
+        },
+    )
+    upsert_media(conn, parse_media_file(Path(path), "Music", "music"))
+    repair_catalog_metadata(conn)
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["album"] == "The Tony Bennett Bill Evans Album"
+    assert media["parent_title"] is None
+
+
 def test_parse_media_file_uses_album_folder_above_disc_folder() -> None:
     item = parse_media_file(
         Path("/downloads/Guns N' Roses - Discography 1987-2008 [FLAC]/1999 - Live Era '87-'93 (Japan)/CD1/01 - Nightrain.flac"),
