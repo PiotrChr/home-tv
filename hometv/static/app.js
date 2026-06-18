@@ -314,7 +314,14 @@ function hideTooltip() {
 function updateOverlayScrollLock() {
   const hasDialog = Boolean(document.querySelector("dialog[open]"));
   const hasPanel = [el("notification-panel"), el("global-search-panel")].some((node) => node && !node.classList.contains("hidden"));
-  document.body.classList.toggle("overlay-scroll-lock", hasDialog || hasPanel);
+  const shouldLock = hasDialog || hasPanel;
+  if (shouldLock) {
+    const scrollbarWidth = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+    document.body.style.setProperty("--overlay-scrollbar-width", `${scrollbarWidth}px`);
+  } else {
+    document.body.style.removeProperty("--overlay-scrollbar-width");
+  }
+  document.body.classList.toggle("overlay-scroll-lock", shouldLock);
 }
 
 async function withLoading(label, task) {
@@ -1644,6 +1651,7 @@ async function requestAiRecommendation(refine = false) {
 
 function renderAiRecommendation(result) {
   const item = result.item || {};
+  const aiError = result.source === "local_fallback" && result.ai_error ? String(result.ai_error) : "";
   el("ai-recommend-result").innerHTML = `
     <article class="ai-recommend-card">
       <span class="list-preview-art">${item.id ? `<img src="/api/media/${item.id}/art" alt="" loading="lazy" onerror="this.remove();" />` : '<i data-lucide="film"></i>'}</span>
@@ -1651,6 +1659,15 @@ function renderAiRecommendation(result) {
         <strong>${escapeHtml(displayTitle(item) || "Library title")}</strong>
         <small>${escapeHtml(metaLine(item))}</small>
       </span>
+      ${aiError ? `
+        <div class="ai-recommend-warning">
+          <i data-lucide="triangle-alert"></i>
+          <span>
+            <strong>AI request failed</strong>
+            <small>${escapeHtml(aiError)}</small>
+          </span>
+        </div>
+      ` : ""}
       <p>${escapeHtml(result.reason || "Recommended from your library.")}</p>
       <small>${escapeHtml(result.question || "Does this title work, or should I adjust the recommendation?")}</small>
     </article>
