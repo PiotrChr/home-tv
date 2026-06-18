@@ -480,11 +480,42 @@
         <aside class="details-panel">
           <div id="metadata-panel" class="metadata-panel"></div>
           <div id="music-queue-panel" class="music-queue-panel hidden"></div>
-          <div class="subtitle-heading">
-            <h4>Subtitles</h4>
+          <div id="subtitle-sidebar" class="subtitle-sidebar">
+            <div>
+              <h4>Subtitles</h4>
+              <span id="subtitle-current">No subtitle selected</span>
+            </div>
+            <button id="open-subtitle-dialog" type="button"><i data-lucide="captions"></i><span>Subtitles</span></button>
+          </div>
+        </aside>
+      </div>
+    </dialog>
+
+    <dialog id="subtitle-dialog" class="list-dialog subtitle-dialog">
+      <div class="list-dialog-layout subtitle-dialog-layout">
+        <div class="player-heading">
+          <div>
+            <h3>Subtitles</h3>
+            <p id="subtitle-dialog-subtitle"></p>
+          </div>
+          <button id="close-subtitle-dialog" class="icon-button" type="button" aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <section class="subtitle-dialog-section">
+          <div class="subtitle-section-heading">
+            <div>
+              <h4>Downloaded</h4>
+              <span id="subtitle-current-dialog">No subtitle selected</span>
+            </div>
             <span id="subtitle-provider-status"></span>
           </div>
           <div id="subtitle-list"></div>
+        </section>
+        <section class="subtitle-dialog-section">
+          <div class="subtitle-section-heading">
+            <div>
+              <h4>Find subtitles</h4>
+            </div>
+          </div>
           <form id="subtitle-search" class="subtitle-search-form">
             <label>
               Languages
@@ -494,7 +525,7 @@
           </form>
           <div id="subtitle-search-state" class="subtitle-search-state"></div>
           <div id="subtitle-results"></div>
-        </aside>
+        </section>
       </div>
     </dialog>
 

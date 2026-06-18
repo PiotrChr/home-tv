@@ -512,6 +512,11 @@ function bindEvents() {
   el("list-create-form").addEventListener("submit", createListFromDialog);
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
   el("close-ai-recommend-dialog").addEventListener("click", () => el("ai-recommend-dialog").close());
+  el("open-subtitle-dialog").addEventListener("click", openSubtitleDialog);
+  el("close-subtitle-dialog").addEventListener("click", () => el("subtitle-dialog").close());
+  el("subtitle-dialog").addEventListener("click", (event) => {
+    if (event.target === el("subtitle-dialog")) el("subtitle-dialog").close();
+  });
   el("ai-recommend-next").addEventListener("click", () => requestAiRecommendation({
     excludeCurrent: true,
     statusLabel: "Finding next...",
@@ -4142,11 +4147,13 @@ async function openPlayer(id, options = {}) {
   el("player-meta").textContent = metaLine(item);
   el("bar-title").textContent = displayTitle(item);
   el("bar-meta").textContent = metaLine(item);
+  el("subtitle-dialog-subtitle").textContent = displayTitle(item);
   renderAudioStage(item);
   el("subtitle-languages").value = "en,pl";
   el("subtitle-results").innerHTML = "";
   el("subtitle-search-state").textContent = "";
   el("subtitle-provider-status").textContent = "";
+  updateSubtitleSidebar();
   el("video-player").classList.toggle("hidden", item.kind === "music");
   el("audio-player").classList.toggle("hidden", item.kind !== "music");
   el("hls-play").classList.toggle("hidden", item.kind === "music");
@@ -4703,15 +4710,18 @@ function updateFullscreenButton() {
 }
 
 function toggleSubtitleTools(visible) {
-  [
-    document.querySelector(".subtitle-heading"),
-    el("subtitle-list"),
-    el("subtitle-search"),
-    el("subtitle-search-state"),
-    el("subtitle-results"),
-  ].forEach((node) => {
-    if (node) node.classList.toggle("hidden", !visible);
-  });
+  const sidebar = el("subtitle-sidebar");
+  if (sidebar) sidebar.classList.toggle("hidden", !visible);
+  if (!visible && el("subtitle-dialog")?.open) el("subtitle-dialog").close();
+}
+
+function openSubtitleDialog() {
+  if (!state.selected || state.selected.kind === "music") return;
+  el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
+  updateSubtitleSidebar();
+  if (!el("subtitle-dialog").open) el("subtitle-dialog").showModal();
+  updateOverlayScrollLock();
+  icons();
 }
 
 function resetMusicQueueSearch() {
@@ -4916,6 +4926,7 @@ async function renderSubtitles() {
     el("subtitle-results").innerHTML = "";
     el("subtitle-search-state").textContent = "";
     state.selectedSubtitleId = null;
+    updateSubtitleSidebar();
     return;
   }
   const data = await api(`/api/media/${state.selected.id}/subtitles`);
@@ -4925,6 +4936,7 @@ async function renderSubtitles() {
   if (!data.items.length) {
     state.selectedSubtitleId = null;
     list.innerHTML = '<div class="subtitle-row muted-row"><span>No local subtitles</span></div>';
+    updateSubtitleSidebar();
     return;
   }
   if (!subtitleExists(state.selectedSubtitleId, data.items)) {
@@ -4952,7 +4964,31 @@ async function renderSubtitles() {
     });
     list.appendChild(row);
   }
+  updateSubtitleSidebar();
   icons();
+}
+
+function currentSubtitle() {
+  const subtitles = state.selected?.subtitles || [];
+  return subtitles.find((subtitle) => String(subtitle.id) === String(state.selectedSubtitleId || "")) || null;
+}
+
+function subtitleSummaryText() {
+  if (!state.selected || state.selected.kind === "music") return "No subtitle selected";
+  const subtitle = currentSubtitle();
+  if (subtitle) {
+    const detail = [subtitle.source, subtitle.format].filter(Boolean).join(" · ");
+    return detail ? `${subtitle.label} · ${detail}` : subtitle.label;
+  }
+  return (state.selected.subtitles || []).length ? "No subtitle selected" : "No downloaded subtitles";
+}
+
+function updateSubtitleSidebar() {
+  const text = subtitleSummaryText();
+  const sidebarCurrent = el("subtitle-current");
+  const dialogCurrent = el("subtitle-current-dialog");
+  if (sidebarCurrent) sidebarCurrent.textContent = text;
+  if (dialogCurrent) dialogCurrent.textContent = text;
 }
 
 function subtitleExists(subtitleId, subtitles) {
@@ -4982,6 +5018,7 @@ function updateSubtitleSelectionUi() {
       button.innerHTML = `<i data-lucide="${active ? "check" : "captions"}"></i>`;
     }
   }
+  updateSubtitleSidebar();
   icons();
 }
 
@@ -5021,6 +5058,7 @@ function selectSubtitle(subtitleId) {
   state.selectedSubtitleId = subtitleId;
   syncSubtitleTrackModes(video);
   updateSubtitleSelectionUi();
+  updateSubtitleSidebar();
 }
 
 async function searchSubtitles(event) {
@@ -5124,6 +5162,7 @@ function revealSubtitleResults(container) {
   requestAnimationFrame(() => {
     const scrollers = [
       container.closest(".details-panel"),
+      container.closest(".subtitle-dialog-layout"),
       container.closest("dialog"),
     ].filter(Boolean);
     for (const scroller of scrollers) {
@@ -5246,6 +5285,7 @@ async function closePlayer() {
   restorePlayerElements();
   el("audio-stage").innerHTML = "";
   el("audio-stage").classList.add("hidden");
+  if (el("subtitle-dialog").open) el("subtitle-dialog").close();
   if (el("player-dialog").open) el("player-dialog").close();
   state.playerOpen = false;
   state.playerMinimized = false;
@@ -5262,6 +5302,7 @@ async function closePlayer() {
   resetMusicQueueSearch();
   renderMusicPlayerControls();
   updateCustomPlayerBar();
+  updateSubtitleSidebar();
   toggleSubtitleTools(true);
   renderResumeSurfaces(null);
   if (state.view === "dashboard") loadDashboard();
