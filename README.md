@@ -92,9 +92,10 @@ request admin tools require an admin token.
 
 Users can score movies from 1-10 and mark titles as seen from the movie detail
 view or through `PUT /api/media/{media_id}/preference`. When AI is configured,
-the settings page also exposes a movie taste description field. List pages show
-an AI recommendation button that asks the configured OpenAI-compatible model for
-a library title using the user's taste, watched movies, and active list context.
+the settings page exposes movie/series and music taste description fields.
+Movie, series, and music sections show scoped AI recommendation buttons that ask
+the configured OpenAI-compatible model for a library title using the user's
+taste, watched or listened history, lists, and section-specific candidates.
 
 ## Useful environment
 
@@ -130,4 +131,5 @@ a library title using the user's taste, watched movies, and active list context.
   show, season, and episode number can be matched.
 - `AI_API_URL`, `AI_API_KEY`, `AI_API_MODEL`: optional OpenAI-compatible chat
   completion endpoint, bearer key, and model name. When all three are set,
-  Home TV enables movie taste settings and AI movie recommendations.
+  Home TV enables taste settings and AI recommendations for movies, series, and
+  music.

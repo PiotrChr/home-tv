@@ -27,6 +27,7 @@ const state = {
   apiTokenCreated: null,
   aiRecommendation: {
     listId: null,
+    mediaKind: "movie",
     item: null,
     excludeIds: [],
   },
@@ -1635,16 +1636,43 @@ function listDetailRow(list, item) {
   return row;
 }
 
-function openAiRecommendDialog() {
+function aiRecommendationKindMeta(mediaKind = "movie") {
+  if (mediaKind === "music") {
+    return {
+      title: "AI music recommendation",
+      subtitle: "Using music taste, listening history, lists, and available tracks",
+      tileText: "Music only",
+      loadingDetail: "Reading your music taste, listening history, lists, and library tracks.",
+    };
+  }
+  if (mediaKind === "series") {
+    return {
+      title: "AI series recommendation",
+      subtitle: "Using movie taste, watched titles, lists, and available series",
+      tileText: "Series only",
+      loadingDetail: "Reading your taste, watched titles, lists, and available series.",
+    };
+  }
+  return {
+    title: "AI movie recommendation",
+    subtitle: "Using movie taste, watched titles, lists, and available movies",
+    tileText: "Movies only",
+    loadingDetail: "Reading your taste, watched titles, lists, and available movies.",
+  };
+}
+
+function openAiRecommendDialog(mediaKind = "movie") {
+  const meta = aiRecommendationKindMeta(mediaKind);
   state.aiRecommendation = {
     listId: null,
+    mediaKind,
     item: null,
     excludeIds: [],
   };
-  el("ai-recommend-title").textContent = "AI recommendation";
-  el("ai-recommend-subtitle").textContent = "Using watched titles, ratings, lists, and the available library";
+  el("ai-recommend-title").textContent = meta.title;
+  el("ai-recommend-subtitle").textContent = meta.subtitle;
   el("ai-recommend-guidance").value = "";
-  renderAiRecommendationLoading();
+  renderAiRecommendationLoading("Looking for a recommendation", meta.loadingDetail);
   el("ai-recommend-status").textContent = "";
   updateAiRecommendationControls(true);
   el("ai-recommend-dialog").showModal();
@@ -1678,11 +1706,12 @@ function renderAiRecommendationLoading(
 }
 
 async function requestAiRecommendation(options = {}) {
+  const meta = aiRecommendationKindMeta(state.aiRecommendation.mediaKind);
   const {
     excludeCurrent = false,
     statusLabel = "Thinking...",
     loadingTitle = "Looking for a recommendation",
-    loadingDetail = "Reading your watched titles, ratings, lists, and library candidates.",
+    loadingDetail = meta.loadingDetail,
   } = options;
   updateAiRecommendationControls(true);
   el("ai-recommend-status").textContent = statusLabel;
@@ -1695,6 +1724,7 @@ async function requestAiRecommendation(options = {}) {
       method: "POST",
       body: JSON.stringify({
         list_id: state.aiRecommendation.listId,
+        media_kind: state.aiRecommendation.mediaKind,
         guidance: el("ai-recommend-guidance").value.trim() || null,
         exclude_media_ids: state.aiRecommendation.excludeIds,
       }),
@@ -2524,6 +2554,7 @@ function renderSettings() {
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-ai-taste-row").classList.toggle("hidden", !state.settings?.ai_enabled);
   el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
+  el("settings-music-taste").value = state.settings?.music_taste_description || "";
   el("settings-status").textContent = "";
   renderBrandMark();
   renderApiTokens();
@@ -2699,11 +2730,14 @@ async function saveMovieTaste() {
   try {
     state.settings = await api("/api/settings", {
       method: "PATCH",
-      body: JSON.stringify({ movie_taste_description: el("settings-movie-taste").value }),
+      body: JSON.stringify({
+        movie_taste_description: el("settings-movie-taste").value,
+        music_taste_description: el("settings-music-taste").value,
+      }),
     });
     renderSettings();
     el("settings-status").textContent = "Saved";
-    showToast("Movie taste saved");
+    showToast("Taste saved");
   } catch (error) {
     el("settings-status").textContent = error.message;
     showToast("Taste save failed", error.message, 8000);
@@ -3104,7 +3138,7 @@ function renderActiveFilters() {
 function renderMediaList(gridId, emptyId, items) {
   const grid = el(gridId);
   grid.innerHTML = "";
-  grid.appendChild(aiRecommendTile());
+  grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
   el(emptyId).classList.toggle("hidden", items.length > 0);
   for (const item of items) {
     grid.appendChild(mediaCard(item, () => openMediaItem(item)));
@@ -3115,7 +3149,7 @@ function renderMediaList(gridId, emptyId, items) {
 function renderAlbumList(gridId, emptyId, albums) {
   const grid = el(gridId);
   grid.innerHTML = "";
-  grid.appendChild(aiRecommendTile({ album: true }));
+  grid.appendChild(aiRecommendTile({ album: true, mediaKind: "music" }));
   el(emptyId).classList.toggle("hidden", albums.length > 0);
   for (const album of albums) {
     grid.appendChild(albumCard(album));
@@ -3124,7 +3158,9 @@ function renderAlbumList(gridId, emptyId, albums) {
 }
 
 function aiRecommendTile(options = {}) {
-  const card = interactiveCard(() => openAiRecommendDialog());
+  const mediaKind = options.mediaKind || "movie";
+  const meta = aiRecommendationKindMeta(mediaKind);
+  const card = interactiveCard(() => openAiRecommendDialog(mediaKind));
   card.classList.add("ai-recommend-tile");
   if (options.album) card.classList.add("album-card");
   card.setAttribute("aria-label", "Get an AI recommendation");
@@ -3134,7 +3170,7 @@ function aiRecommendTile(options = {}) {
     </div>
     <div class="card-copy">
       <strong>AI recommend</strong>
-      <span>From everything available</span>
+      <span>${escapeHtml(meta.tileText)}</span>
     </div>
   `;
   return card;
@@ -3871,7 +3907,7 @@ async function loadSeries() {
     const data = await api(`/api/series?${params}`);
     const grid = el("series-grid");
     grid.innerHTML = "";
-    grid.appendChild(aiRecommendTile());
+    grid.appendChild(aiRecommendTile({ mediaKind: "series" }));
     el("series-empty").classList.toggle("hidden", data.items.length > 0);
     el("series-detail").classList.add("hidden");
     el("series-view").classList.remove("has-detail");
@@ -4734,6 +4770,8 @@ function openSubtitleDialog() {
   el("subtitle-dialog-subtitle").textContent = state.selected ? displayTitle(state.selected) : el("player-title").textContent;
   updateSubtitleSidebar();
   el("subtitle-dialog").classList.remove("hidden");
+  el("subtitle-dialog").querySelector(".subtitle-dialog-shell")?.scrollTo({ top: 0 });
+  el("subtitle-dialog").querySelector(".subtitle-dialog-layout")?.scrollTo({ top: 0 });
   updateOverlayScrollLock();
   el("close-subtitle-dialog").focus({ preventScroll: true });
   icons();
@@ -5177,6 +5215,7 @@ function revealSubtitleResults(container) {
   requestAnimationFrame(() => {
     const scrollers = [
       container.closest(".details-panel"),
+      container.closest(".subtitle-dialog-shell"),
       container.closest(".subtitle-dialog-layout"),
       container.closest("dialog"),
     ].filter(Boolean);

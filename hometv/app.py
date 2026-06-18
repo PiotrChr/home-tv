@@ -128,6 +128,7 @@ class MediaTagsRequest(BaseModel):
 class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
     movie_taste_description: str | None = Field(default=None, max_length=2000)
+    music_taste_description: str | None = Field(default=None, max_length=2000)
 
 
 class ApiTokenCreateRequest(BaseModel):
@@ -154,6 +155,7 @@ class MovieRequestStatusUpdate(BaseModel):
 
 class AiRecommendationRequest(BaseModel):
     list_id: int | None = None
+    media_kind: str = Field(default="movie", max_length=24)
     guidance: str | None = Field(default=None, max_length=1000)
     exclude_media_ids: list[int] = Field(default_factory=list, max_length=50)
 
@@ -395,6 +397,7 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
         "show_activity": bool(data.get("show_activity")),
         "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
         "movie_taste_description": data.get("movie_taste_description") or "",
+        "music_taste_description": data.get("music_taste_description") or "",
         "ai_enabled": settings.ai_enabled,
         "updated_at": data.get("updated_at"),
     }
@@ -1526,33 +1529,91 @@ def media_platform_score(item: dict[str, Any]) -> float:
     return 0.0
 
 
+def normalize_ai_media_kind(value: str | None) -> str:
+    cleaned = (value or "movie").strip().lower()
+    if cleaned in {"movie", "movies", "video", "videos"}:
+        return "movie"
+    if cleaned in {"series", "show", "shows", "tv", "episode", "episodes"}:
+        return "series"
+    if cleaned in {"music", "track", "tracks", "album", "albums"}:
+        return "music"
+    raise HTTPException(status_code=400, detail="Unsupported AI recommendation section")
+
+
+def ai_candidate_media(
+    conn: sqlite3.Connection,
+    user_id: int,
+    media_kind: str,
+    excluded_ids: set[int],
+    limit: int = 80,
+) -> list[dict[str, Any]]:
+    if media_kind == "movie":
+        where = "kind IN ('movie', 'video') AND duplicate_of_id IS NULL"
+        order = "COALESCE(rating, audience_rating, 0) DESC, COALESCE(year, 0) DESC, sort_title"
+    elif media_kind == "music":
+        where = "kind = 'music' AND duplicate_of_id IS NULL"
+        order = "COALESCE(year, 0) DESC, COALESCE(album, ''), COALESCE(track, 9999), sort_title"
+    else:
+        where = "kind = 'tv' AND show_title IS NOT NULL AND show_title != '' AND duplicate_of_id IS NULL"
+        order = "COALESCE(rating, audience_rating, 0) DESC, COALESCE(year, 0) DESC, show_title, COALESCE(season_number, 0), COALESCE(episode_number, 0)"
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+         WHERE {where}
+         ORDER BY {order}
+         LIMIT 400
+        """
+    ).fetchall()
+    raw_items = [media_item_to_dict(row) or {} for row in rows]
+    if media_kind == "series":
+        seen_shows: set[str] = set()
+        items = []
+        for item in raw_items:
+            show = str(item.get("show_title") or "").strip().lower()
+            if not show or show in seen_shows:
+                continue
+            seen_shows.add(show)
+            items.append(item)
+    else:
+        items = raw_items
+    filtered = [item for item in items if item.get("id") and int(item["id"]) not in excluded_ids]
+    filtered.sort(
+        key=lambda item: (
+            media_platform_score(item),
+            int(item.get("year") or 0),
+            str(item.get("show_title") or item.get("album") or ""),
+            str(item.get("title") or ""),
+        ),
+        reverse=True,
+    )
+    return annotate_media_items_with_user_state(conn, user_id, filtered[:limit])
+
+
 def ai_candidate_movies(
     conn: sqlite3.Connection,
     user_id: int,
     excluded_ids: set[int],
     limit: int = 80,
 ) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT *
-          FROM media
-         WHERE kind IN ('movie', 'video')
-           AND duplicate_of_id IS NULL
-         ORDER BY COALESCE(rating, audience_rating, 0) DESC,
-                  COALESCE(year, 0) DESC,
-                  sort_title
-         LIMIT 400
-        """
-    ).fetchall()
-    items = [media_item_to_dict(row) or {} for row in rows]
-    filtered = [item for item in items if item.get("id") and int(item["id"]) not in excluded_ids]
-    filtered.sort(key=lambda item: (media_platform_score(item), int(item.get("year") or 0), str(item.get("title") or "")), reverse=True)
-    return annotate_media_items_with_user_state(conn, user_id, filtered[:limit])
+    return ai_candidate_media(conn, user_id, "movie", excluded_ids, limit)
 
 
-def watched_movie_context(conn: sqlite3.Connection, user_id: int, limit: int = 40) -> tuple[list[dict[str, Any]], set[int]]:
+def watched_media_context(
+    conn: sqlite3.Connection,
+    user_id: int,
+    media_kind: str,
+    limit: int = 40,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    if media_kind == "music":
+        kinds = ("music",)
+    elif media_kind == "series":
+        kinds = ("movie", "video", "tv")
+    else:
+        kinds = ("movie", "video")
+    placeholders = ", ".join("?" for _ in kinds)
     rows = conn.execute(
-        """
+        f"""
         SELECT m.*,
                p.user_rating,
                p.seen_at,
@@ -1562,16 +1623,20 @@ def watched_movie_context(conn: sqlite3.Connection, user_id: int, limit: int = 4
           JOIN media m ON m.id = p.media_id
          WHERE p.user_id = ?
            AND p.completed = 1
-           AND m.kind IN ('movie', 'video')
+           AND m.kind IN ({placeholders})
            AND m.duplicate_of_id IS NULL
          ORDER BY COALESCE(p.user_rating, 0) DESC,
                   p.last_watched_at DESC
          LIMIT ?
         """,
-        (user_id, limit),
+        (user_id, *kinds, limit),
     ).fetchall()
     items = [media_item_to_dict(row) or {} for row in rows]
     return items, {int(item["id"]) for item in items if item.get("id")}
+
+
+def watched_movie_context(conn: sqlite3.Connection, user_id: int, limit: int = 40) -> tuple[list[dict[str, Any]], set[int]]:
+    return watched_media_context(conn, user_id, "movie", limit)
 
 
 def list_context_items(
@@ -1609,7 +1674,7 @@ def list_context_items(
             (user_id, limit),
         ).fetchall()
         items = [serialize_list_item(conn, row) for row in rows]
-        media_ids = {int(item["media"]["id"]) for item in items if item.get("media", {}).get("id")}
+        media_ids = {int(item["media"]["id"]) for item in items if (item.get("media") or {}).get("id")}
         list_info = {"name": "All lists", "item_count": len(items)} if items else None
         return list_info, items, media_ids
     list_row = get_user_list(conn, user_id, list_id)
@@ -1623,14 +1688,21 @@ def list_context_items(
         (list_id, limit),
     ).fetchall()
     items = [serialize_list_item(conn, row) for row in rows]
-    media_ids = {int(item["media"]["id"]) for item in items if item.get("media", {}).get("id")}
+    media_ids = {int(item["media"]["id"]) for item in items if (item.get("media") or {}).get("id")}
     return serialize_user_list(conn, list_row, preview_limit=0), items, media_ids
 
 
 def ai_media_line(item: dict[str, Any]) -> str:
-    bits = [f"#{item.get('id')}", str(item.get("title") or "Untitled")]
+    title = str(item.get("title") or "Untitled")
+    if item.get("kind") == "tv" and item.get("show_title"):
+        title = f"{item.get('show_title')} - {item.get('episode_title') or title}"
+    elif item.get("kind") == "music":
+        title = " - ".join(part for part in [item.get("artist"), item.get("album"), item.get("title")] if part) or title
+    bits = [f"#{item.get('id')}", title]
     if item.get("year"):
         bits.append(str(item["year"]))
+    if item.get("kind"):
+        bits.append(str(item["kind"]))
     labels = item.get("genres") or item.get("tags") or []
     if labels:
         bits.append(", ".join(labels[:4]))
@@ -1643,6 +1715,7 @@ def ai_media_line(item: dict[str, Any]) -> str:
 
 
 def build_ai_recommendation_prompt(
+    media_kind: str,
     taste: str,
     watched: list[dict[str, Any]],
     list_info: dict[str, Any] | None,
@@ -1658,18 +1731,22 @@ def build_ai_recommendation_prompt(
         elif item.get("series"):
             list_lines.append(f"{prefix}Series | {item['series'].get('show_title')}")
     user_text = {
+        "media_kind": media_kind,
         "taste_description": taste or "No explicit taste description provided.",
         "additional_guidance": guidance or "",
         "active_list": list_info.get("name") if list_info else None,
         "watched_movies": [ai_media_line(item) for item in watched[:40]],
+        "watched_titles": [ai_media_line(item) for item in watched[:40]],
         "list_items": list_lines,
         "candidate_movies": [ai_media_line(item) for item in candidates],
+        "candidate_titles": [ai_media_line(item) for item in candidates],
     }
+    label = {"movie": "movie", "series": "series", "music": "music track"}[media_kind]
     return [
         {
             "role": "system",
             "content": (
-                "You recommend one movie that already exists in the Home TV library. "
+                f"You recommend one {label} that already exists in the Home TV library. "
                 "Choose exactly one candidate by media_id. Respond only as compact JSON with keys "
                 "media_id, title, reason, and question. The question should ask whether the title is ok "
                 "and invite more guidance for a better recommendation."
@@ -1729,9 +1806,10 @@ def ai_configuration_error() -> str:
     return "AI recommendations are not configured."
 
 
-def local_recommendation_payload(candidates: list[dict[str, Any]], reason: str | None = None) -> dict[str, Any]:
+def local_recommendation_payload(candidates: list[dict[str, Any]], reason: str | None = None, media_kind: str = "movie") -> dict[str, Any]:
     if not candidates:
-        raise HTTPException(status_code=404, detail="No eligible movies found in the library")
+        label = {"movie": "movies", "series": "series", "music": "music tracks"}.get(media_kind, "titles")
+        raise HTTPException(status_code=404, detail=f"No eligible {label} found in the library")
     item = max(candidates, key=lambda candidate: (media_platform_score(candidate), int(candidate.get("year") or 0)))
     return {
         "media_id": int(item["id"]),
@@ -1774,28 +1852,34 @@ async def build_ai_recommendation(
 ) -> dict[str, Any]:
     if not settings.ai_enabled:
         raise HTTPException(status_code=503, detail=ai_configuration_error())
+    media_kind = normalize_ai_media_kind(payload.media_kind)
     user_id = int(user["id"])
     settings_row = ensure_user_settings(conn, user_id)
-    taste = row_to_dict(settings_row).get("movie_taste_description") or ""
-    watched, watched_ids = watched_movie_context(conn, user_id)
+    settings_data = row_to_dict(settings_row) or {}
+    taste = (settings_data.get("music_taste_description") if media_kind == "music" else settings_data.get("movie_taste_description")) or ""
+    watched, watched_ids = watched_media_context(conn, user_id, media_kind)
     list_info, list_items, list_media_ids = list_context_items(conn, user_id, payload.list_id)
     explicit_excludes = {int(media_id) for media_id in payload.exclude_media_ids if media_id}
     active_list_excludes = list_media_ids if payload.list_id is not None else set()
     excluded = watched_ids | active_list_excludes | explicit_excludes
-    candidates = ai_candidate_movies(conn, user_id, excluded)
+    candidates = ai_candidate_media(conn, user_id, media_kind, excluded)
     if not candidates:
-        candidates = ai_candidate_movies(conn, user_id, active_list_excludes | explicit_excludes)
+        candidates = ai_candidate_media(conn, user_id, media_kind, active_list_excludes | explicit_excludes)
     ai_error = None
     source = "ai"
     try:
         ai_payload = await request_ai_recommendation(
-            build_ai_recommendation_prompt(taste, watched, list_info, list_items, candidates, payload.guidance)
+            build_ai_recommendation_prompt(media_kind, taste, watched, list_info, list_items, candidates, payload.guidance)
         )
         recommendation = recommendation_from_ai_payload(ai_payload, candidates)
     except Exception as exc:  # noqa: BLE001
         ai_error = str(exc)
         source = "local_fallback"
-        recommendation = local_recommendation_payload(candidates, "AI could not return a valid library title, so this is a local fallback.")
+        recommendation = local_recommendation_payload(
+            candidates,
+            "AI could not return a valid library title, so this is a local fallback.",
+            media_kind,
+        )
     item = get_media(int(recommendation["media_id"]), user, conn)
     return {
         "item": item,
@@ -1804,6 +1888,7 @@ async def build_ai_recommendation(
         "source": source,
         "ai_error": ai_error,
         "list": list_info,
+        "media_kind": media_kind,
     }
 
 
@@ -2053,6 +2138,9 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     if payload.movie_taste_description is not None:
         updates.append("movie_taste_description = ?")
         values.append(payload.movie_taste_description.strip()[:2000])
+    if payload.music_taste_description is not None:
+        updates.append("music_taste_description = ?")
+        values.append(payload.music_taste_description.strip()[:2000])
     if updates:
         updates.append("updated_at = ?")
         values.extend([utcnow(), user_id])

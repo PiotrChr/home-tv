@@ -39,6 +39,56 @@ def add_movie(conn, title: str, year: int, rating: float = 8.0) -> int:
     return media_id
 
 
+def add_episode(conn, show: str, episode: str, year: int, rating: float = 8.0) -> int:
+    media_id = upsert_media(
+        conn,
+        {
+            "path": f"/tv/{show.lower().replace(' ', '-')}/{episode.lower().replace(' ', '-')}.mkv",
+            "title": episode,
+            "sort_title": episode.lower(),
+            "kind": "tv",
+            "library": "Series",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "year": year,
+            "rating": rating,
+            "genres": ["Drama"],
+            "show_title": show,
+            "season_number": 1,
+            "episode_number": 1,
+            "episode_title": episode,
+            "summary": f"{show} {episode} summary",
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    return media_id
+
+
+def add_track(conn, title: str, artist: str, album: str, year: int) -> int:
+    media_id = upsert_media(
+        conn,
+        {
+            "path": f"/music/{artist.lower().replace(' ', '-')}/{album.lower().replace(' ', '-')}/{title.lower().replace(' ', '-')}.flac",
+            "title": title,
+            "sort_title": title.lower(),
+            "kind": "music",
+            "library": "Music",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 10,
+            "year": year,
+            "artist": artist,
+            "album": album,
+            "track": 1,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    return media_id
+
+
 def set_ai_settings(enabled: bool = True) -> tuple[str, str, str]:
     original = (
         app_module.settings.ai_api_url,
@@ -186,6 +236,93 @@ def test_ai_recommendation_without_list_reads_all_lists_without_excluding_them(m
         body = recommendation.json()
         assert body["item"]["id"] == candidate_id
         assert body["source"] == "ai"
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_ai_recommendation_can_scope_to_series_from_movie_taste(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Movie Signal", 2020, rating=8.5)
+    episode_id = add_episode(conn, "Recommended Show", "Pilot", 2024, rating=9.4)
+    add_movie(conn, "Movie Candidate", 2025, rating=9.9)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        payload = json.loads(messages[1]["content"])
+        assert payload["media_kind"] == "series"
+        assert "patient mystery shows" in payload["taste_description"]
+        assert any("Movie Signal" in item for item in payload["watched_titles"])
+        assert any("Recommended Show" in item for item in payload["candidate_titles"])
+        assert all("Movie Candidate" not in item for item in payload["candidate_titles"])
+        return {
+            "media_id": episode_id,
+            "title": "Recommended Show",
+            "reason": "Series-specific pick.",
+            "question": "Start this show?",
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "series-ai", "password": "correct horse battery staple"}).status_code == 200
+        assert client.patch("/api/settings", json={"movie_taste_description": "patient mystery shows"}).status_code == 200
+        assert client.put(f"/api/media/{movie_id}/preference", json={"rating": 9, "seen": True}).status_code == 200
+
+        recommendation = client.post("/api/ai/recommendations", json={"media_kind": "series"})
+        assert recommendation.status_code == 200
+        body = recommendation.json()
+        assert body["media_kind"] == "series"
+        assert body["item"]["id"] == episode_id
+        assert body["item"]["kind"] == "tv"
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_ai_recommendation_can_scope_to_music_taste(monkeypatch) -> None:
+    conn = memory_db()
+    track_id = add_track(conn, "Recommended Track", "Example Artist", "Example Album", 2024)
+    add_movie(conn, "Movie Candidate", 2025, rating=9.9)
+    original_ai = set_ai_settings(True)
+
+    async def fake_request(messages: list[dict[str, str]]) -> dict[str, Any]:
+        payload = json.loads(messages[1]["content"])
+        assert payload["media_kind"] == "music"
+        assert "noisy ambient records" in payload["taste_description"]
+        assert any("Recommended Track" in item for item in payload["candidate_titles"])
+        assert all("Movie Candidate" not in item for item in payload["candidate_titles"])
+        return {
+            "media_id": track_id,
+            "title": "Recommended Track",
+            "reason": "Music-specific pick.",
+            "question": "Play this track?",
+        }
+
+    def override_db():
+        yield conn
+
+    monkeypatch.setattr(app_module, "request_ai_recommendation", fake_request)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "music-ai", "password": "correct horse battery staple"}).status_code == 200
+        settings = client.patch("/api/settings", json={"music_taste_description": "noisy ambient records"})
+        assert settings.status_code == 200
+        assert settings.json()["music_taste_description"] == "noisy ambient records"
+
+        recommendation = client.post("/api/ai/recommendations", json={"media_kind": "music"})
+        assert recommendation.status_code == 200
+        body = recommendation.json()
+        assert body["media_kind"] == "music"
+        assert body["item"]["id"] == track_id
+        assert body["item"]["kind"] == "music"
     finally:
         restore_ai_settings(original_ai)
         app_module.app.dependency_overrides.clear()

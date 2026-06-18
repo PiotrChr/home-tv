@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
   show_activity INTEGER NOT NULL DEFAULT 0,
   avatar_path TEXT,
   movie_taste_description TEXT,
+  music_taste_description TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -321,6 +322,7 @@ MEDIA_COLUMN_DEFINITIONS = {
 USER_SETTINGS_COLUMN_DEFINITIONS = {
     "avatar_path": "TEXT",
     "movie_taste_description": "TEXT",
+    "music_taste_description": "TEXT",
 }
 
 USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS = {
