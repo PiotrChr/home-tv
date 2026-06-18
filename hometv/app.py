@@ -3787,9 +3787,10 @@ async def download_subtitle(
     safe_id = "".join(ch for ch in str(payload.file_id) if ch.isalnum() or ch in {"-", "_"})[-48:] or "download"
     subtitle_path = target_dir / f"{media_id}.{safe_lang or 'und'}.{payload.provider}.{safe_id}.{subtitle.extension}"
     subtitle_path.write_bytes(subtitle.body)
-    upsert_subtitle(conn, media_id, subtitle_path, source=payload.provider, language=safe_lang or "und")
+    subtitle_id = upsert_subtitle(conn, media_id, subtitle_path, source=payload.provider, language=safe_lang or "und")
     conn.commit()
-    return {"status": "ok", "path": str(subtitle_path)}
+    saved = conn.execute("SELECT * FROM subtitles WHERE id = ?", (subtitle_id,)).fetchone()
+    return {"status": "ok", "path": str(subtitle_path), "subtitle": row_to_dict(saved)}
 
 
 @app.post("/api/media/{media_id}/hls/start")

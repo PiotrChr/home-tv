@@ -989,7 +989,7 @@ def detect_subtitle_language(path: Path) -> str:
 
 def upsert_subtitle(
     conn: sqlite3.Connection, media_id: int, path: Path, source: str = "local", language: str | None = None
-) -> None:
+) -> int:
     lang = language or detect_subtitle_language(path)
     label = f"{lang.upper()} - {source}" if lang != "und" else source.title()
     conn.execute(
@@ -1004,6 +1004,8 @@ def upsert_subtitle(
         """,
         (media_id, str(path), lang, label, path.suffix.lower().lstrip("."), source, utcnow()),
     )
+    row = conn.execute("SELECT id FROM subtitles WHERE media_id = ? AND path = ?", (media_id, str(path))).fetchone()
+    return int(row["id"])
 
 
 def discover_subtitles(conn: sqlite3.Connection, media_id: int, media_path: Path, settings: Settings) -> int:

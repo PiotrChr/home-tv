@@ -6,7 +6,15 @@ from fastapi.testclient import TestClient
 from hometv import app as app_module
 from hometv.config import Settings
 from hometv.database import SCHEMA, init_db
-from hometv.media import MediaScanner, clean_title, mark_duplicate_media, parse_media_file, repair_catalog_metadata, upsert_media
+from hometv.media import (
+    MediaScanner,
+    clean_title,
+    mark_duplicate_media,
+    parse_media_file,
+    repair_catalog_metadata,
+    upsert_media,
+    upsert_subtitle,
+)
 from hometv.subtitles import subtitle_body, srt_to_vtt
 
 
@@ -175,6 +183,34 @@ def test_subtitle_body_decodes_polish_cp1250(tmp_path: Path) -> None:
     assert media_type == "text/vtt; charset=utf-8"
     assert "Zawsze będę twoją matką." in body
     assert "�" not in body
+
+
+def test_upsert_subtitle_returns_saved_row_id(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/example.mkv",
+            "title": "Example",
+            "sort_title": "example",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 1024,
+            "source": "scan",
+        },
+    )
+    subtitle = tmp_path / "example.en.srt"
+    subtitle.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+
+    subtitle_id = upsert_subtitle(conn, media_id, subtitle, source="opensubtitles", language="en")
+
+    row = conn.execute("SELECT * FROM subtitles WHERE id = ?", (subtitle_id,)).fetchone()
+    assert row["media_id"] == media_id
+    assert row["label"] == "EN - opensubtitles"
 
 
 def test_scanner_catalogs_media_and_sidecar_subtitle(tmp_path: Path) -> None:

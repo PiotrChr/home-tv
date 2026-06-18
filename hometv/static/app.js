@@ -4985,6 +4985,15 @@ function updateSubtitleSelectionUi() {
   icons();
 }
 
+function syncSubtitleTrackModes(video = el("video-player")) {
+  const selectedId = String(state.selectedSubtitleId || "");
+  [...video.querySelectorAll("track")].forEach((trackEl) => {
+    const active = selectedId && trackEl.dataset.subtitleId === selectedId;
+    trackEl.default = active;
+    if (trackEl.track) trackEl.track.mode = active ? "showing" : "disabled";
+  });
+}
+
 function attachTracks(video) {
   [...video.querySelectorAll("track")].forEach((track) => track.remove());
   const subtitles = state.selected.subtitles || [];
@@ -4998,26 +5007,19 @@ function attachTracks(video) {
     track.label = subtitle.label;
     track.srclang = subtitle.language;
     track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content`;
+    track.dataset.subtitleId = String(subtitle.id);
     track.default = String(subtitle.id) === String(state.selectedSubtitleId);
-    track.addEventListener("load", () => {
-      if (String(subtitle.id) === String(state.selectedSubtitleId) && track.track) track.track.mode = "showing";
-    });
+    track.addEventListener("load", () => syncSubtitleTrackModes(video));
     video.appendChild(track);
   });
+  window.requestAnimationFrame(() => syncSubtitleTrackModes(video));
   updateSubtitleSelectionUi();
 }
 
 function selectSubtitle(subtitleId) {
   const video = el("video-player");
   state.selectedSubtitleId = subtitleId;
-  [...video.textTracks].forEach((track) => {
-    track.mode = "disabled";
-  });
-  [...video.querySelectorAll("track")].forEach((trackEl) => {
-    if (trackEl.src.includes(`/subtitles/${subtitleId}/content`) && trackEl.track) {
-      trackEl.track.mode = "showing";
-    }
-  });
+  syncSubtitleTrackModes(video);
   updateSubtitleSelectionUi();
 }
 
@@ -5090,15 +5092,18 @@ async function searchSubtitles(event) {
       button.innerHTML = '<i data-lucide="loader-circle"></i>';
       icons();
       try {
-        await api(`/api/media/${state.selected.id}/subtitles/download`, {
+        const saved = await api(`/api/media/${state.selected.id}/subtitles/download`, {
           method: "POST",
           body: JSON.stringify(result),
         });
+        const subtitleId = saved.subtitle?.id || null;
+        if (subtitleId) state.selectedSubtitleId = subtitleId;
         button.innerHTML = '<i data-lucide="check"></i>';
         button.title = "Saved";
         button.setAttribute("aria-label", "Subtitle saved");
         await renderSubtitles();
         attachTracks(el("video-player"));
+        if (subtitleId) selectSubtitle(subtitleId);
       } catch (error) {
         button.disabled = false;
         button.innerHTML = '<i data-lucide="download"></i>';
