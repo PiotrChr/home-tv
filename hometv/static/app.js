@@ -371,9 +371,24 @@ function showToast(title, detail = "", timeoutMs = 5200) {
   `;
   const remove = () => toast.remove();
   toast.querySelector("button").addEventListener("click", remove);
+  const update = (nextTitle, nextDetail = "") => {
+    toast.querySelector("strong").textContent = nextTitle;
+    const body = toast.querySelector("span");
+    let small = toast.querySelector("small");
+    if (nextDetail) {
+      if (!small) {
+        small = document.createElement("small");
+        body.appendChild(small);
+      }
+      small.textContent = nextDetail;
+    } else if (small) {
+      small.remove();
+    }
+  };
   stack.prepend(toast);
-  window.setTimeout(remove, timeoutMs);
+  if (timeoutMs > 0) window.setTimeout(remove, timeoutMs);
   icons();
+  return { element: toast, update, remove };
 }
 
 async function boot() {
@@ -5459,6 +5474,7 @@ function revealWithinScroller(scroller, target) {
 
 async function runLibraryJob(path, label) {
   const scanButton = el("scan");
+  const progressToast = showToast("Scanning libraries", "Queued scan", 0);
   const restoreScanButton = () => {
     if (!scanButton) return;
     scanButton.disabled = false;
@@ -5474,17 +5490,62 @@ async function runLibraryJob(path, label) {
   }
   return withLoading("Scanning libraries", async () => {
     try {
-      const result = await api(path, { method: "POST" });
+      const started = await api(`${path}?background=true`, { method: "POST" });
+      const result = started.job_id ? await pollLibraryJob(started.job_id, progressToast) : started;
       const summary = libraryJobSummary(result);
-      showToast(label, summary);
+      progressToast?.update(label, summary);
+      window.setTimeout(() => progressToast?.remove(), 8000);
       await loadSidebarCounts();
       await loadCurrentView();
     } catch (error) {
-      showToast(`${label} failed`, error.message, 8000);
+      progressToast?.update(`${label} failed`, error.message);
+      window.setTimeout(() => progressToast?.remove(), 10000);
     } finally {
       restoreScanButton();
     }
   });
+}
+
+async function pollLibraryJob(jobId, progressToast) {
+  while (true) {
+    await sleep(900);
+    const job = await api(`/api/libraries/scan/jobs/${encodeURIComponent(jobId)}`);
+    progressToast?.update(scanProgressTitle(job), scanProgressDetail(job));
+    if (job.status === "complete") return job.result || { status: "ok" };
+    if (job.status === "error") throw new Error(job.error || job.detail || "Scan failed");
+  }
+}
+
+function scanProgressTitle(job) {
+  if (job.status === "queued") return "Scan queued";
+  if (job.status === "complete") return "Scan complete";
+  if (job.status === "error") return "Scan failed";
+  return scanStepLabel(job.step);
+}
+
+function scanStepLabel(step) {
+  return {
+    starting: "Starting scan",
+    pruning: "Cleaning catalog",
+    discovering: "Finding media",
+    cataloging: "Cataloging media",
+    repairing: "Repairing metadata",
+    episodes: "Fetching episode names",
+    artwork: "Updating artwork",
+    deduplicating: "Finding duplicates",
+    cataloged: "Catalog scan complete",
+    ai_labels: "Cleaning labels with AI",
+    complete: "Scan complete",
+  }[step] || "Scanning libraries";
+}
+
+function scanProgressDetail(job) {
+  const parts = [];
+  if (job.detail) parts.push(job.detail);
+  if (Number(job.total) > 0 && Number(job.current) > 0) {
+    parts.push(`${Math.min(Number(job.current), Number(job.total))}/${Number(job.total)}`);
+  }
+  return parts.join(" · ");
 }
 
 function libraryJobSummary(result) {
@@ -5497,6 +5558,8 @@ function libraryJobSummary(result) {
   if (Number(result.episode_titles || 0) > 0) parts.push(`${pluralize(result.episode_titles, "episode title")} scraped`);
   if (Number(result.artwork || 0) > 0) parts.push(`${pluralize(result.artwork, "art item")} copied`);
   if (Number(result.repairs || 0) > 0) parts.push(`${pluralize(result.repairs, "catalog fix")} applied`);
+  if (Number(result.ai_labels || 0) > 0) parts.push(`${pluralize(result.ai_labels, "AI label")} cleaned`);
+  if (Number(result.ai_label_errors || 0) > 0) parts.push(`${pluralize(result.ai_label_errors, "AI label batch")} failed`);
   if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);
   if (Number(result.duplicates || 0) > 0) parts.push(`${pluralize(result.duplicates, "duplicate")} hidden`);
   if (result.error) parts.push(result.error);
@@ -5666,6 +5729,10 @@ function formatRuntime(seconds) {
   if (hours && minutes) return `${hours}hr ${minutes}min`;
   if (hours) return `${hours}hr`;
   return `${minutes}min`;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function debounce(fn, ms) {

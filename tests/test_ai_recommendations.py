@@ -402,6 +402,60 @@ def test_ai_list_draft_creates_single_temporary_music_playlist(monkeypatch) -> N
         conn.close()
 
 
+def test_ai_label_cleanup_updates_dirty_scan_labels(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "The Matrix 1999 1080p BluRay x264 PMEDIA", 1999)
+    track_id = add_track(
+        conn,
+        "01 - Young And Foolish",
+        "Tony Bennett & Bill Evans",
+        "The Tony Bennett Bill Evans Album (2023) (2023) FLAC [PMEDIA] ⭐",
+        2023,
+    )
+    conn.execute(
+        "UPDATE media SET parent_title = ? WHERE id = ?",
+        (
+            "Tony Bennett & Bill Evans - The Tony Bennett Bill Evans Album (2023) (2023) [16Bit-44.1kHz] FLAC [PMEDIA] ⭐",
+            track_id,
+        ),
+    )
+    conn.commit()
+    original_ai = set_ai_settings(True)
+
+    def fake_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+        ids = {item["id"] for item in items}
+        assert movie_id in ids
+        assert track_id in ids
+        return {
+            "items": [
+                {"id": movie_id, "title": "The Matrix", "year": 1999},
+                {
+                    "id": track_id,
+                    "artist": "Tony Bennett & Bill Evans",
+                    "album": "The Tony Bennett Bill Evans Album",
+                    "title": "Young And Foolish",
+                    "track": 1,
+                    "year": 2023,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        assert result["ai_labels"] == 2
+        movie = conn.execute("SELECT * FROM media WHERE id = ?", (movie_id,)).fetchone()
+        track = conn.execute("SELECT * FROM media WHERE id = ?", (track_id,)).fetchone()
+        assert movie["title"] == "The Matrix"
+        assert movie["sort_title"] == "matrix"
+        assert track["album"] == "The Tony Bennett Bill Evans Album"
+        assert track["title"] == "Young And Foolish"
+        assert track["parent_title"] is None
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_recommendation_reports_missing_ai_configuration() -> None:
     conn = memory_db()
     original_ai = set_ai_settings(False)

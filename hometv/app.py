@@ -4,14 +4,17 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import inspect
 import json
 import mimetypes
+import re
 import secrets
 import sqlite3
+import threading
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 from urllib.parse import quote
 
 import httpx
@@ -34,6 +37,7 @@ from .media import (
     media_item_to_dict,
     media_rows_to_dicts,
     music_disc_number_from_path,
+    music_sort_title,
     music_track_order,
     normalize_sort_title,
     probe_media,
@@ -66,6 +70,19 @@ api_bearer = HTTPBearer(auto_error=False)
 scanner = MediaScanner(settings)
 subtitle_providers = SubtitleProviderManager(settings)
 hls = HlsManager(settings)
+SCAN_JOBS: dict[str, dict[str, Any]] = {}
+SCAN_JOB_LOCK = threading.Lock()
+AI_LABEL_BATCH_SIZE = 24
+AI_LABEL_DIRTY_RE = re.compile(
+    r"\b("
+    r"1080p|720p|2160p|4k|bluray|webrip|web[-\s]?dl|x264|x265|h264|h265|"
+    r"flac|mp3|m4a|aac|ogg|opus|wav|lossless|hi[-\s]?res|"
+    r"pmedia|qobuz|tidal|deezer|bandcamp|rutracker|torrent|rarbg|yify|"
+    r"\d{1,3}\s*[-\s]?bit|\d+(?:[.\s]\d+)?\s*khz|\d{3,4}\s*kbps|"
+    r"proper|repack|internal|remux|hdr|dv|hevc"
+    r")\b|[★☆⭐✭✮✯✰]",
+    flags=re.I,
+)
 
 
 class Credentials(BaseModel):
@@ -2224,6 +2241,237 @@ def pluralize_for_notification(count: int, word: str) -> str:
     return f"{count} {word if count == 1 else word + 's'}"
 
 
+def ai_label_candidate(item: dict[str, Any]) -> bool:
+    if item.get("kind") not in {"movie", "video", "tv", "music"}:
+        return False
+    if item.get("metadata_source") == "plex":
+        return False
+    path = Path(str(item.get("path") or ""))
+    text = " ".join(
+        str(part or "")
+        for part in [
+            path.name,
+            path.parent.name,
+            item.get("title"),
+            item.get("show_title"),
+            item.get("episode_title"),
+            item.get("artist"),
+            item.get("album"),
+            item.get("parent_title"),
+            item.get("grandparent_title"),
+        ]
+    )
+    if AI_LABEL_DIRTY_RE.search(text):
+        return True
+    if item.get("kind") == "music" and item.get("parent_title") and item.get("album"):
+        parent_key = re.sub(r"[^a-z0-9]+", " ", str(item["parent_title"]).lower()).strip()
+        album_key = re.sub(r"[^a-z0-9]+", " ", str(item["album"]).lower()).strip()
+        return bool(album_key and (album_key in parent_key or parent_key in album_key) and parent_key != album_key)
+    return False
+
+
+def ai_label_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind IN ('movie', 'video', 'tv', 'music')
+           AND duplicate_of_id IS NULL
+         ORDER BY kind, id
+        """
+    ).fetchall()
+    return [item for item in media_rows_to_dicts(rows) if ai_label_candidate(item)]
+
+
+def ai_label_input(item: dict[str, Any]) -> dict[str, Any]:
+    path = Path(str(item.get("path") or ""))
+    parent_parts = list(path.parts[-5:-1]) if path.parts else []
+    return {
+        "id": item.get("id"),
+        "kind": item.get("kind"),
+        "path_tail": "/".join(parent_parts + [path.name]) if path.name else item.get("path"),
+        "filename": path.name,
+        "current": {
+            "title": item.get("title"),
+            "year": item.get("year"),
+            "show_title": item.get("show_title"),
+            "season_number": item.get("season_number"),
+            "episode_number": item.get("episode_number"),
+            "episode_title": item.get("episode_title"),
+            "artist": item.get("artist"),
+            "album": item.get("album"),
+            "track": item.get("track"),
+            "parent_title": item.get("parent_title"),
+            "grandparent_title": item.get("grandparent_title"),
+        },
+    }
+
+
+def build_ai_label_prompt(items: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "Clean Home TV media labels from filenames and paths. Return only compact JSON with key items. "
+                "items must be an array, one object per input id. Do not invent unavailable media. "
+                "Remove release-group, codec, resolution, source, quality, uploader, and decorative tags. "
+                "Keep official-looking capitalization. Use null for unknown optional fields. "
+                "For movies return id, title, year. For TV return id, show_title, season_number, episode_number, "
+                "episode_title, year. For music return id, artist, album, title, track, year. "
+                "If the current label is already clean, return the same value."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps({"items": [ai_label_input(item) for item in items]}, ensure_ascii=False),
+        },
+    ]
+
+
+def request_ai_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+    async def request() -> dict[str, Any]:
+        return await request_ai_recommendation(build_ai_label_prompt(items))
+
+    return asyncio.run(request())
+
+
+def clean_ai_label_text(value: Any, max_length: int = 240) -> str | None:
+    if value is None:
+        return None
+    text = " ".join(str(value).strip().split())
+    if not text:
+        return None
+    text = re.sub(r"\s+\.(mkv|mp4|m4v|avi|webm|mp3|flac|m4a|aac|ogg|opus|wav)$", "", text, flags=re.I)
+    return text[:max_length] or None
+
+
+def clean_ai_int(value: Any, minimum: int | None = None, maximum: int | None = None) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
+
+
+def ai_label_items_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    items = payload.get("items")
+    if not isinstance(items, list):
+        raise ValueError("AI label response did not include an items array")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], update: dict[str, Any]) -> bool:
+    media_id = current.get("id")
+    try:
+        media_id = int(media_id)
+    except (TypeError, ValueError):
+        return False
+    kind = str(current.get("kind") or "")
+    changes: dict[str, Any] = {}
+
+    if kind == "music":
+        for field in ["title", "artist", "album"]:
+            text = clean_ai_label_text(update.get(field))
+            if text and text != current.get(field):
+                changes[field] = text
+        track = clean_ai_int(update.get("track"), 1, 999)
+        if track is not None and track != current.get("track"):
+            changes["track"] = track
+        year = clean_ai_int(update.get("year"), 1800, 2100)
+        if year is not None and year != current.get("year"):
+            changes["year"] = year
+        album_for_hint = changes.get("album") or current.get("album")
+        if album_for_hint and current.get("parent_title"):
+            parent_key = re.sub(r"[^a-z0-9]+", " ", str(current.get("parent_title") or "").lower()).strip()
+            album_key = re.sub(r"[^a-z0-9]+", " ", str(album_for_hint).lower()).strip()
+            if album_key and (album_key in parent_key or parent_key in album_key):
+                changes["parent_title"] = None
+        next_item = {**current, **changes}
+        if changes:
+            changes["sort_title"] = music_sort_title(next_item)
+    elif kind == "tv":
+        for field in ["show_title", "episode_title"]:
+            text = clean_ai_label_text(update.get(field))
+            if text and text != current.get(field):
+                changes[field] = text
+        season = clean_ai_int(update.get("season_number"), 0, 999)
+        episode = clean_ai_int(update.get("episode_number"), 0, 9999)
+        year = clean_ai_int(update.get("year"), 1800, 2100)
+        if season is not None and season != current.get("season_number"):
+            changes["season_number"] = season
+        if episode is not None and episode != current.get("episode_number"):
+            changes["episode_number"] = episode
+        if year is not None and year != current.get("year"):
+            changes["year"] = year
+        if "episode_title" in changes and changes["episode_title"] != current.get("title"):
+            changes["title"] = changes["episode_title"]
+        next_item = {**current, **changes}
+        if changes:
+            title = next_item.get("episode_title") or next_item.get("title") or ""
+            show = next_item.get("show_title") or ""
+            season_number = clean_ai_int(next_item.get("season_number"), 0, 999) or 0
+            episode_number = clean_ai_int(next_item.get("episode_number"), 0, 9999) or 0
+            changes["sort_title"] = normalize_sort_title(f"{show} {season_number:02d} {episode_number:03d} {title}")
+    else:
+        title = clean_ai_label_text(update.get("title"))
+        if title and title != current.get("title"):
+            changes["title"] = title
+        year = clean_ai_int(update.get("year"), 1800, 2100)
+        if year is not None and year != current.get("year"):
+            changes["year"] = year
+        if "title" in changes:
+            changes["sort_title"] = normalize_sort_title(changes["title"])
+
+    if not changes:
+        return False
+    assignments = [f"{column} = ?" for column in changes]
+    values = [changes[column] for column in changes]
+    assignments.append("updated_at = ?")
+    values.extend([utcnow(), media_id])
+    conn.execute(f"UPDATE media SET {', '.join(assignments)} WHERE id = ?", values)
+    return True
+
+
+def run_ai_label_cleanup(
+    conn: sqlite3.Connection,
+    progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+) -> dict[str, Any]:
+    if not settings.ai_enabled:
+        if progress:
+            progress("ai_labels", "AI label cleanup skipped; AI is not configured", None, None)
+        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+    candidates = ai_label_candidates(conn)
+    if not candidates:
+        if progress:
+            progress("ai_labels", "No noisy labels found for AI cleanup", 0, 0)
+        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+    updated = 0
+    errors = 0
+    batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
+    for batch_index, batch in enumerate(batches, start=1):
+        if progress:
+            progress("ai_labels", f"Cleaning labels with AI batch {batch_index}/{len(batches)}", batch_index, len(batches))
+        by_id = {int(item["id"]): item for item in batch if item.get("id")}
+        try:
+            payload = request_ai_label_batch(batch)
+            for label_item in ai_label_items_from_payload(payload):
+                media_id = clean_ai_int(label_item.get("id"))
+                if media_id is None or media_id not in by_id:
+                    continue
+                if apply_ai_label_update(conn, by_id[media_id], label_item):
+                    updated += 1
+        except Exception:  # noqa: BLE001
+            errors += 1
+    conn.commit()
+    return {"ai_labels": updated, "ai_label_batches": len(batches), "ai_label_errors": errors}
+
+
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
@@ -3151,11 +3399,23 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
     }
 
 
-@app.post("/api/libraries/scan")
-def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
-    require_admin(user)
+def scanner_scan(conn: sqlite3.Connection, progress: Callable[[str, str | None, int | None, int | None], None] | None = None) -> dict[str, int]:
+    if "progress" in inspect.signature(scanner.scan).parameters:
+        return scanner.scan(conn, progress=progress)
+    return scanner.scan(conn)
+
+
+def run_library_scan(
+    conn: sqlite3.Connection,
+    progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+) -> dict[str, Any]:
     started_at = utcnow()
-    result = scanner.scan(conn)
+    if progress:
+        progress("starting", "Starting library scan", None, None)
+    result: dict[str, Any] = dict(scanner_scan(conn, progress=progress))
+    if progress:
+        progress("ai_labels", "Preparing AI label cleanup", None, None)
+    result.update(run_ai_label_cleanup(conn, progress=progress))
     result["new_movies"] = int(
         conn.execute(
             """
@@ -3170,7 +3430,80 @@ def scan_libraries(user: User, conn: Db) -> dict[str, Any]:
         or 0
     )
     conn.commit()
+    if progress:
+        progress("complete", "Scan complete", None, None)
+    return result
+
+
+def scan_job_update(job_id: str, **updates: Any) -> None:
+    with SCAN_JOB_LOCK:
+        job = SCAN_JOBS.get(job_id)
+        if not job:
+            return
+        job.update(updates)
+        job["updated_at"] = utcnow()
+
+
+def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
+    def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
+        scan_job_update(
+            job_id,
+            step=step,
+            detail=detail or "",
+            current=current,
+            total=total,
+            status="running",
+        )
+
+    return progress
+
+
+def run_scan_job(job_id: str) -> None:
+    try:
+        with connect(settings.db_path) as scan_conn:
+            result = run_library_scan(scan_conn, progress=scan_job_progress(job_id))
+        scan_job_update(job_id, status="complete", step="complete", detail="Scan complete", result={"status": "ok", **result})
+    except Exception as exc:  # noqa: BLE001
+        scan_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
+
+
+@app.post("/api/libraries/scan")
+def scan_libraries(
+    user: User,
+    conn: Db,
+    background_tasks: BackgroundTasks,
+    background: bool = Query(False),
+) -> dict[str, Any]:
+    require_admin(user)
+    if background:
+        job_id = secrets.token_urlsafe(12)
+        with SCAN_JOB_LOCK:
+            SCAN_JOBS[job_id] = {
+                "id": job_id,
+                "status": "queued",
+                "step": "queued",
+                "detail": "Queued library scan",
+                "current": None,
+                "total": None,
+                "created_at": utcnow(),
+                "updated_at": utcnow(),
+                "result": None,
+                "error": None,
+            }
+        background_tasks.add_task(run_scan_job, job_id)
+        return {"status": "running", "job_id": job_id}
+    result = run_library_scan(conn)
     return {"status": "ok", **result}
+
+
+@app.get("/api/libraries/scan/jobs/{job_id}")
+def scan_job_status(job_id: str, user: User) -> dict[str, Any]:
+    require_admin(user)
+    with SCAN_JOB_LOCK:
+        job = dict(SCAN_JOBS.get(job_id) or {})
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan job not found")
+    return job
 
 
 @app.post("/api/libraries/plex-import")

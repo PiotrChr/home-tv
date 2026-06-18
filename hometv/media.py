@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,7 @@ MEDIA_OPTIONAL_COLUMNS = [
     "grandparent_title",
     "art_path",
 ]
+ScanProgressCallback = Callable[[str, str | None, int | None, int | None], None]
 MUSIC_RELEASE_NOISE_RE = re.compile(
     r"\b("
     r"discograph(?:y|ies)|dyscograph(?:y|ies)|flac|mp3|m4a|aac|ogg|opus|wav|lossless|"
@@ -1096,40 +1098,57 @@ class MediaScanner:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    def scan(self, conn: sqlite3.Connection) -> dict[str, int]:
+    def scan(self, conn: sqlite3.Connection, progress: ScanProgressCallback | None = None) -> dict[str, int]:
+        def report(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
+            if progress:
+                progress(step, detail, current, total)
+
         scanned = 0
         subtitles = 0
+        report("pruning", "Removing ignored catalog entries")
         pruned = prune_ignored_media(conn)
+        media_paths: list[tuple[str, str, Path]] = []
+        report("discovering", "Finding media files")
         for library, default_kind, root in self.settings.libraries:
             if not root.exists():
                 continue
+            report("discovering", f"Reading {library}")
             for dirpath, _, filenames in os.walk(root):
                 for filename in filenames:
                     path = Path(dirpath) / filename
                     if not supported_media(path):
                         continue
-                    item = parse_media_file(path, library, default_kind)
-                    if self.settings.probe_on_scan:
-                        item.update(probe_media(path))
-                    media_id = upsert_media(conn, item)
-                    if item["kind"] == "music":
-                        current = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
-                        if current and current["art_path"]:
-                            art_path = None
-                        else:
-                            art_path = discover_music_art(media_id, path, self.settings)
-                        if art_path:
-                            conn.execute(
-                                "UPDATE media SET art_path = COALESCE(art_path, ?), updated_at = ? WHERE id = ?",
-                                (art_path, utcnow(), media_id),
-                            )
-                    subtitles += discover_subtitles(conn, media_id, path, self.settings)
-                    scanned += 1
+                    media_paths.append((library, default_kind, path))
+        total = len(media_paths)
+        for index, (library, default_kind, path) in enumerate(media_paths, start=1):
+            report("cataloging", f"{library}: {path.name}", index, total)
+            item = parse_media_file(path, library, default_kind)
+            if self.settings.probe_on_scan:
+                item.update(probe_media(path))
+            media_id = upsert_media(conn, item)
+            if item["kind"] == "music":
+                current = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
+                if current and current["art_path"]:
+                    art_path = None
+                else:
+                    art_path = discover_music_art(media_id, path, self.settings)
+                if art_path:
+                    conn.execute(
+                        "UPDATE media SET art_path = COALESCE(art_path, ?), updated_at = ? WHERE id = ?",
+                        (art_path, utcnow(), media_id),
+                    )
+            subtitles += discover_subtitles(conn, media_id, path, self.settings)
+            scanned += 1
+        report("repairing", "Repairing catalog metadata")
         repairs = repair_catalog_metadata(conn, self.settings)
+        report("episodes", "Looking up episode names")
         episode_titles = enrich_tv_episode_metadata(conn, self.settings)
+        report("artwork", "Propagating album artwork")
         propagate_music_album_art(conn)
+        report("deduplicating", "Finding duplicate movies")
         duplicates = mark_duplicate_media(conn)
         conn.commit()
+        report("cataloged", "Catalog scan complete", total, total)
         return {
             "media": scanned,
             "subtitles": subtitles,

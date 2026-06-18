@@ -286,9 +286,16 @@ def test_scanner_catalogs_media_and_sidecar_subtitle(tmp_path: Path) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    result = MediaScanner(settings).scan(conn)
+    progress_steps: list[str] = []
+    result = MediaScanner(settings).scan(
+        conn,
+        progress=lambda step, _detail, _current, _total: progress_steps.append(step),
+    )
     assert result["media"] == 1
     assert result["subtitles"] == 1
+    assert "discovering" in progress_steps
+    assert "cataloging" in progress_steps
+    assert progress_steps[-1] == "cataloged"
     media = conn.execute("SELECT * FROM media").fetchone()
     assert media["title"] == "Example Movie"
     assert media["year"] == 2020
