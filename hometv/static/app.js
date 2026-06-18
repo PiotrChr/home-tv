@@ -46,6 +46,9 @@ const state = {
   startFreshPlayback: false,
   seekingPlayback: false,
   fullscreenControlsTimer: null,
+  playerStageHover: false,
+  playerStageClickTimer: null,
+  selectedSubtitleId: null,
   musicQueueSearchQuery: "",
   musicQueueSearchResults: [],
   musicQueueSearchStatus: "",
@@ -509,12 +512,24 @@ function bindEvents() {
   el("list-create-form").addEventListener("submit", createListFromDialog);
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
   el("close-ai-recommend-dialog").addEventListener("click", () => el("ai-recommend-dialog").close());
-  el("ai-recommend-refine").addEventListener("click", () => requestAiRecommendation(true));
+  el("ai-recommend-next").addEventListener("click", () => requestAiRecommendation({
+    excludeCurrent: true,
+    statusLabel: "Finding next...",
+    loadingTitle: "Looking for the next recommendation",
+    loadingDetail: "Skipping this title and reading the rest of your library.",
+  }));
+  el("ai-recommend-watched").addEventListener("click", markAiRecommendationWatched);
+  el("ai-recommend-refine").addEventListener("click", () => requestAiRecommendation({
+    excludeCurrent: true,
+    statusLabel: "Refining...",
+    loadingTitle: "Refining recommendation",
+    loadingDetail: "Using your guidance to find a better match.",
+  }));
   el("ai-recommend-open").addEventListener("click", () => {
     const item = state.aiRecommendation.item;
     if (!item?.id) return;
     el("ai-recommend-dialog").close();
-    openMediaItem(item);
+    openPlayer(item.id);
   });
   el("recommend-search").addEventListener("input", (event) => {
     state.recommendFriendQuery = event.target.value.trim();
@@ -538,6 +553,14 @@ function bindEvents() {
     playerMain.addEventListener("pointermove", handleFullscreenActivity);
     playerMain.addEventListener("pointerdown", handleFullscreenActivity);
   }
+  el("player-stage").addEventListener("pointerenter", () => {
+    if (state.selected?.kind !== "music") state.playerStageHover = true;
+  });
+  el("player-stage").addEventListener("pointerleave", () => {
+    state.playerStageHover = false;
+  });
+  el("player-stage").addEventListener("click", handlePlayerStageClick);
+  el("player-stage").addEventListener("dblclick", handlePlayerStageDoubleClick);
   document.addEventListener("keydown", handleFullscreenActivity);
   document.addEventListener("keydown", handlePlaybackKeyboard, true);
   document.addEventListener("keyup", suppressPlaybackKeyboardDefault, true);
@@ -606,11 +629,13 @@ function showAuth() {
   closeGlobalSearchPanel();
   closeNotificationPanel();
   setAuthMode("login");
+  el("boot").classList.add("hidden");
   el("auth").classList.remove("hidden");
   el("app").classList.add("hidden");
 }
 
 function showApp() {
+  el("boot").classList.add("hidden");
   el("auth").classList.add("hidden");
   el("app").classList.remove("hidden");
   el("signed-in").textContent = [state.user?.username, state.user?.role === "admin" ? "admin" : ""].filter(Boolean).join(" · ");
@@ -1610,21 +1635,50 @@ function openAiRecommendDialog() {
   el("ai-recommend-title").textContent = "AI recommendation";
   el("ai-recommend-subtitle").textContent = "Using watched titles, ratings, lists, and the available library";
   el("ai-recommend-guidance").value = "";
-  el("ai-recommend-result").innerHTML = '<div class="muted-row">Reading everything available...</div>';
+  renderAiRecommendationLoading();
   el("ai-recommend-status").textContent = "";
-  el("ai-recommend-open").disabled = true;
+  updateAiRecommendationControls(true);
   el("ai-recommend-dialog").showModal();
   updateOverlayScrollLock();
-  requestAiRecommendation(false);
+  requestAiRecommendation();
 }
 
-async function requestAiRecommendation(refine = false) {
-  const refineButton = el("ai-recommend-refine");
-  const openButton = el("ai-recommend-open");
-  refineButton.disabled = true;
-  openButton.disabled = true;
-  el("ai-recommend-status").textContent = refine ? "Refining..." : "Thinking...";
-  if (refine && state.aiRecommendation.item?.id) {
+function updateAiRecommendationControls(isBusy = false) {
+  const hasItem = Boolean(state.aiRecommendation.item?.id);
+  el("ai-recommend-refine").disabled = isBusy;
+  el("ai-recommend-next").disabled = isBusy || !hasItem;
+  el("ai-recommend-watched").disabled = isBusy || !hasItem;
+  el("ai-recommend-open").disabled = isBusy || !hasItem;
+}
+
+function renderAiRecommendationLoading(
+  title = "Looking for a recommendation",
+  detail = "Reading your watched titles, ratings, lists, and library candidates.",
+) {
+  el("ai-recommend-result").innerHTML = `
+    <div class="ai-recommend-loading">
+      <span class="ai-recommend-loading-icon"><i data-lucide="loader-circle"></i></span>
+      <span>
+        <strong>${escapeHtml(title)}</strong>
+        <small>${escapeHtml(detail)}</small>
+      </span>
+      <span class="ai-recommend-loading-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+    </div>
+  `;
+  icons();
+}
+
+async function requestAiRecommendation(options = {}) {
+  const {
+    excludeCurrent = false,
+    statusLabel = "Thinking...",
+    loadingTitle = "Looking for a recommendation",
+    loadingDetail = "Reading your watched titles, ratings, lists, and library candidates.",
+  } = options;
+  updateAiRecommendationControls(true);
+  el("ai-recommend-status").textContent = statusLabel;
+  renderAiRecommendationLoading(loadingTitle, loadingDetail);
+  if (excludeCurrent && state.aiRecommendation.item?.id) {
     state.aiRecommendation.excludeIds = [...new Set([...state.aiRecommendation.excludeIds, state.aiRecommendation.item.id])];
   }
   try {
@@ -1639,13 +1693,36 @@ async function requestAiRecommendation(refine = false) {
     state.aiRecommendation.item = result.item;
     renderAiRecommendation(result);
     el("ai-recommend-status").textContent = result.source === "local_fallback" ? "AI fallback used" : "Recommendation ready";
-    openButton.disabled = !result.item?.id;
   } catch (error) {
+    state.aiRecommendation.item = null;
     renderAiRecommendationError(error);
     el("ai-recommend-status").textContent = error.status === 503 ? "AI unavailable" : "Could not recommend";
   } finally {
-    refineButton.disabled = false;
+    updateAiRecommendationControls(false);
     icons();
+  }
+}
+
+async function markAiRecommendationWatched() {
+  const item = state.aiRecommendation.item;
+  if (!item?.id) return;
+  updateAiRecommendationControls(true);
+  el("ai-recommend-status").textContent = "Marking watched...";
+  try {
+    await api(`/api/media/${item.id}/preference`, {
+      method: "PUT",
+      body: JSON.stringify({ seen: true }),
+    });
+    state.aiRecommendation.excludeIds = [...new Set([...state.aiRecommendation.excludeIds, item.id])];
+    await requestAiRecommendation({
+      statusLabel: "Finding next...",
+      loadingTitle: "Finding another recommendation",
+      loadingDetail: "Marked as watched. Looking for the next title.",
+    });
+  } catch (error) {
+    el("ai-recommend-status").textContent = "Could not mark watched";
+    showToast("Could not mark watched", error.message);
+    updateAiRecommendationControls(false);
   }
 }
 
@@ -4041,6 +4118,9 @@ async function openPlayer(id, options = {}) {
   state.playerMinimized = false;
   state.closingPlayer = false;
   state.startFreshPlayback = Boolean(options.startFresh);
+  state.playerStageHover = false;
+  state.selectedSubtitleId = null;
+  clearPlayerStageClickTimer();
   if (item.kind === "music") {
     const existingIndex = state.musicQueue.items.findIndex((track) => track.id === item.id);
     if (options.preserveMusicQueue && existingIndex >= 0) {
@@ -4317,6 +4397,8 @@ function minimizePlayer() {
   if (!state.playerOpen || state.playerMinimized || !state.selected) return;
   const player = currentPlayerElement();
   if (!player) return;
+  state.playerStageHover = false;
+  clearPlayerStageClickTimer();
   const stage = el("mini-player-stage");
   stage.innerHTML = "";
   stage.appendChild(player);
@@ -4456,7 +4538,12 @@ function isEditableTextTarget(target) {
 
 function shouldIgnorePlaybackShortcut(event) {
   if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey) return true;
+  if (!isPlaybackShortcutActive()) return true;
   return isEditableTextTarget(event.target);
+}
+
+function isPlaybackShortcutActive() {
+  return !state.playerMinimized && state.selected?.kind !== "music" && (isPlayerFullscreen() || state.playerStageHover);
 }
 
 function isPlaybackShortcutKey(event) {
@@ -4500,11 +4587,33 @@ function suppressPlaybackKeyboardDefault(event) {
 
 function handlePlaybackWheel(event) {
   if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey || isEditableTextTarget(event.target)) return;
-  if (!(event.target instanceof Element)) return;
-  const overPlayer = event.target.closest("#player-dialog, #mini-player") || isPlayerFullscreen();
-  if (!overPlayer) return;
+  if (!isPlaybackShortcutActive()) return;
   event.preventDefault();
   adjustPlayerVolume(event.deltaY < 0 ? 0.04 : -0.04);
+}
+
+function clearPlayerStageClickTimer() {
+  if (!state.playerStageClickTimer) return;
+  window.clearTimeout(state.playerStageClickTimer);
+  state.playerStageClickTimer = null;
+}
+
+function handlePlayerStageClick(event) {
+  if (state.selected?.kind === "music" || !(event.target instanceof Element)) return;
+  if (event.target.closest("button, input, select, textarea, a")) return;
+  if (event.detail !== 1) return;
+  clearPlayerStageClickTimer();
+  state.playerStageClickTimer = window.setTimeout(() => {
+    state.playerStageClickTimer = null;
+    toggleCurrentPlayback();
+  }, 220);
+}
+
+function handlePlayerStageDoubleClick(event) {
+  if (state.selected?.kind === "music") return;
+  event.preventDefault();
+  clearPlayerStageClickTimer();
+  togglePlayerFullscreen();
 }
 
 function adjustPlayerVolume(delta) {
@@ -4806,6 +4915,7 @@ async function renderSubtitles() {
     el("subtitle-list").innerHTML = "";
     el("subtitle-results").innerHTML = "";
     el("subtitle-search-state").textContent = "";
+    state.selectedSubtitleId = null;
     return;
   }
   const data = await api(`/api/media/${state.selected.id}/subtitles`);
@@ -4813,18 +4923,29 @@ async function renderSubtitles() {
   const list = el("subtitle-list");
   list.innerHTML = "";
   if (!data.items.length) {
+    state.selectedSubtitleId = null;
     list.innerHTML = '<div class="subtitle-row muted-row"><span>No local subtitles</span></div>';
     return;
   }
+  if (!subtitleExists(state.selectedSubtitleId, data.items)) {
+    state.selectedSubtitleId = defaultSubtitleId(data.items);
+  }
   for (const subtitle of data.items) {
+    const active = String(subtitle.id) === String(state.selectedSubtitleId);
     const row = document.createElement("div");
-    row.className = "subtitle-row";
+    row.className = `subtitle-row ${active ? "active" : ""}`;
+    row.dataset.subtitleId = String(subtitle.id);
     row.innerHTML = `
       <div>
         <strong>${escapeHtml(subtitle.label)}</strong>
-        <small>${escapeHtml(subtitle.source)} · ${escapeHtml(subtitle.format)}</small>
+        <small>
+          <span>${escapeHtml(subtitle.source)} · ${escapeHtml(subtitle.format)}</span>
+          <span class="subtitle-status">${active ? "Selected" : ""}</span>
+        </small>
       </div>
-      <button type="button" class="icon-button" title="Use subtitle"><i data-lucide="captions"></i></button>
+      <button type="button" class="icon-button" title="${active ? "Selected subtitle" : "Use subtitle"}" aria-label="${active ? "Selected subtitle" : "Use subtitle"}">
+        <i data-lucide="${active ? "check" : "captions"}"></i>
+      </button>
     `;
     row.querySelector("button").addEventListener("click", () => {
       selectSubtitle(subtitle.id);
@@ -4834,25 +4955,61 @@ async function renderSubtitles() {
   icons();
 }
 
+function subtitleExists(subtitleId, subtitles) {
+  if (!subtitleId) return false;
+  return subtitles.some((subtitle) => String(subtitle.id) === String(subtitleId));
+}
+
+function subtitleCanAttach(subtitle) {
+  return ["srt", "vtt"].includes(String(subtitle?.format || "").toLowerCase());
+}
+
+function defaultSubtitleId(subtitles) {
+  return subtitles.find(subtitleCanAttach)?.id || null;
+}
+
+function updateSubtitleSelectionUi() {
+  const rows = [...el("subtitle-list").querySelectorAll(".subtitle-row[data-subtitle-id]")];
+  for (const row of rows) {
+    const active = row.dataset.subtitleId === String(state.selectedSubtitleId || "");
+    row.classList.toggle("active", active);
+    const status = row.querySelector(".subtitle-status");
+    if (status) status.textContent = active ? "Selected" : "";
+    const button = row.querySelector("button");
+    if (button) {
+      button.title = active ? "Selected subtitle" : "Use subtitle";
+      button.setAttribute("aria-label", button.title);
+      button.innerHTML = `<i data-lucide="${active ? "check" : "captions"}"></i>`;
+    }
+  }
+  icons();
+}
+
 function attachTracks(video) {
   [...video.querySelectorAll("track")].forEach((track) => track.remove());
-  (state.selected.subtitles || []).forEach((subtitle, index) => {
-    if (!["srt", "vtt"].includes(String(subtitle.format).toLowerCase())) return;
+  const subtitles = state.selected.subtitles || [];
+  if (!subtitleExists(state.selectedSubtitleId, subtitles)) {
+    state.selectedSubtitleId = defaultSubtitleId(subtitles);
+  }
+  subtitles.forEach((subtitle) => {
+    if (!subtitleCanAttach(subtitle)) return;
     const track = document.createElement("track");
     track.kind = "subtitles";
     track.label = subtitle.label;
     track.srclang = subtitle.language;
     track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content`;
-    track.default = index === 0;
+    track.default = String(subtitle.id) === String(state.selectedSubtitleId);
     track.addEventListener("load", () => {
-      if (index === 0 && track.track) track.track.mode = "showing";
+      if (String(subtitle.id) === String(state.selectedSubtitleId) && track.track) track.track.mode = "showing";
     });
     video.appendChild(track);
   });
+  updateSubtitleSelectionUi();
 }
 
 function selectSubtitle(subtitleId) {
   const video = el("video-player");
+  state.selectedSubtitleId = subtitleId;
   [...video.textTracks].forEach((track) => {
     track.mode = "disabled";
   });
@@ -4861,6 +5018,7 @@ function selectSubtitle(subtitleId) {
       trackEl.track.mode = "showing";
     }
   });
+  updateSubtitleSelectionUi();
 }
 
 async function searchSubtitles(event) {
@@ -5086,6 +5244,9 @@ async function closePlayer() {
   if (el("player-dialog").open) el("player-dialog").close();
   state.playerOpen = false;
   state.playerMinimized = false;
+  state.playerStageHover = false;
+  state.selectedSubtitleId = null;
+  clearPlayerStageClickTimer();
   state.selected = null;
   state.selectedProgress = null;
   state.playbackStarted = false;

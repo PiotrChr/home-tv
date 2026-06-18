@@ -113,6 +113,34 @@ label {
   display: none !important;
 }
 
+.boot-view {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.boot-panel {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.boot-mark {
+  width: 42px;
+  height: 42px;
+  border: 1px solid rgba(82, 183, 136, 0.42);
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: rgba(82, 183, 136, 0.08);
+  animation: recommendPulse 1.2s ease-in-out infinite;
+}
+
 .auth-view {
   min-height: 100vh;
   display: grid;
@@ -1696,6 +1724,85 @@ nav {
   min-height: 92px;
 }
 
+.ai-recommend-loading {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 18px;
+  border: 1px solid rgba(82, 183, 136, 0.35);
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(82, 183, 136, 0.08), rgba(242, 184, 75, 0.05));
+}
+
+.ai-recommend-loading-icon {
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(82, 183, 136, 0.38);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(82, 183, 136, 0.08);
+}
+
+.ai-recommend-loading-icon svg {
+  width: 24px;
+  height: 24px;
+  color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
+.ai-recommend-loading strong,
+.ai-recommend-loading small {
+  display: block;
+}
+
+.ai-recommend-loading strong {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.ai-recommend-loading small {
+  margin-top: 4px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.ai-recommend-loading-dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.ai-recommend-loading-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-2);
+  animation: recommendPulse 1s ease-in-out infinite;
+}
+
+.ai-recommend-loading-dots span:nth-child(2) {
+  animation-delay: 0.14s;
+}
+
+.ai-recommend-loading-dots span:nth-child(3) {
+  animation-delay: 0.28s;
+}
+
+@keyframes recommendPulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
 .ai-recommend-card {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
@@ -1753,6 +1860,15 @@ nav {
 .ai-recommend-card > small {
   color: var(--accent-2);
   font-weight: 800;
+}
+
+.ai-recommend-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ai-recommend-actions .muted {
+  margin-right: auto;
 }
 
 .movie-requests-panel {
@@ -2584,6 +2700,7 @@ nav {
   overflow: hidden;
   display: grid;
   place-items: stretch;
+  cursor: pointer;
 }
 
 .player-dialog.music-player-active .player-stage,
@@ -3199,6 +3316,11 @@ video {
   border-radius: 6px;
 }
 
+.subtitle-row.active {
+  border-color: rgba(82, 183, 136, 0.78);
+  background: rgba(82, 183, 136, 0.08);
+}
+
 .subtitle-row .icon-button {
   width: 34px;
   min-height: 34px;
@@ -3214,6 +3336,15 @@ video {
 .subtitle-row small {
   color: var(--muted);
   margin-top: 2px;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.subtitle-status {
+  color: var(--accent);
+  font-weight: 800;
 }
 
 .muted-row {

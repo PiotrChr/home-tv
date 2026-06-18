@@ -7,7 +7,14 @@
     <link rel="stylesheet" href="/assets/styles.css" />
   </head>
   <body>
-    <main id="auth" class="auth-view">
+    <main id="boot" class="boot-view" aria-label="Loading Home TV">
+      <div class="boot-panel">
+        <span class="boot-mark">HT</span>
+        <span>Loading Home TV</span>
+      </div>
+    </main>
+
+    <main id="auth" class="auth-view hidden">
       <section class="auth-panel">
         <div>
           <p class="eyebrow">Home TV</p>
@@ -560,10 +567,12 @@
           Guidance
           <textarea id="ai-recommend-guidance" maxlength="1000" placeholder="More specific mood, genre, runtime, intensity..."></textarea>
         </label>
-        <div class="dialog-footer-actions">
+        <div class="dialog-footer-actions ai-recommend-actions">
           <span id="ai-recommend-status" class="muted"></span>
+          <button id="ai-recommend-next" type="button" disabled><i data-lucide="skip-forward"></i><span>Next</span></button>
+          <button id="ai-recommend-watched" type="button" disabled><i data-lucide="eye"></i><span>Watched</span></button>
           <button id="ai-recommend-refine" type="button"><i data-lucide="sparkles"></i><span>Refine</span></button>
-          <button id="ai-recommend-open" type="button" disabled><i data-lucide="external-link"></i><span>Open title</span></button>
+          <button id="ai-recommend-open" type="button" disabled><i data-lucide="play"></i><span>Play</span></button>
         </div>
       </div>
     </dialog>
