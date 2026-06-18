@@ -480,6 +480,10 @@ function bindEvents() {
   });
   el("player-dialog").addEventListener("cancel", (event) => {
     event.preventDefault();
+    if (isSubtitleDialogOpen()) {
+      closeSubtitleDialog();
+      return;
+    }
     closePlayer();
   });
   el("player-dialog").addEventListener("click", (event) => {
@@ -513,9 +517,9 @@ function bindEvents() {
   el("close-recommend-dialog").addEventListener("click", () => el("recommend-dialog").close());
   el("close-ai-recommend-dialog").addEventListener("click", () => el("ai-recommend-dialog").close());
   el("open-subtitle-dialog").addEventListener("click", openSubtitleDialog);
-  el("close-subtitle-dialog").addEventListener("click", () => el("subtitle-dialog").close());
+  el("close-subtitle-dialog").addEventListener("click", closeSubtitleDialog);
   el("subtitle-dialog").addEventListener("click", (event) => {
-    if (event.target === el("subtitle-dialog")) el("subtitle-dialog").close();
+    if (event.target === el("subtitle-dialog")) closeSubtitleDialog();
   });
   el("ai-recommend-next").addEventListener("click", () => requestAiRecommendation({
     excludeCurrent: true,
@@ -4545,6 +4549,7 @@ function isEditableTextTarget(target) {
 
 function shouldIgnorePlaybackShortcut(event) {
   if (!state.playerOpen || event.metaKey || event.ctrlKey || event.altKey) return true;
+  if (isSubtitleDialogOpen()) return true;
   if (!isPlaybackShortcutActive()) return true;
   return isEditableTextTarget(event.target);
 }
@@ -4712,15 +4717,25 @@ function updateFullscreenButton() {
 function toggleSubtitleTools(visible) {
   const sidebar = el("subtitle-sidebar");
   if (sidebar) sidebar.classList.toggle("hidden", !visible);
-  if (!visible && el("subtitle-dialog")?.open) el("subtitle-dialog").close();
+  if (!visible) closeSubtitleDialog();
+}
+
+function isSubtitleDialogOpen() {
+  const dialog = el("subtitle-dialog");
+  return Boolean(dialog && !dialog.classList.contains("hidden"));
+}
+
+function closeSubtitleDialog() {
+  el("subtitle-dialog")?.classList.add("hidden");
 }
 
 function openSubtitleDialog() {
   if (!state.selected || state.selected.kind === "music") return;
   el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
   updateSubtitleSidebar();
-  if (!el("subtitle-dialog").open) el("subtitle-dialog").showModal();
+  el("subtitle-dialog").classList.remove("hidden");
   updateOverlayScrollLock();
+  el("close-subtitle-dialog").focus({ preventScroll: true });
   icons();
 }
 
@@ -5285,7 +5300,7 @@ async function closePlayer() {
   restorePlayerElements();
   el("audio-stage").innerHTML = "";
   el("audio-stage").classList.add("hidden");
-  if (el("subtitle-dialog").open) el("subtitle-dialog").close();
+  closeSubtitleDialog();
   if (el("player-dialog").open) el("player-dialog").close();
   state.playerOpen = false;
   state.playerMinimized = false;

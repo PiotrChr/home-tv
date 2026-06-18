@@ -2383,6 +2383,7 @@ nav {
 }
 
 .player-dialog {
+  position: relative;
   width: min(1180px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
   border: 1px solid var(--line);
@@ -3196,36 +3197,86 @@ video {
 }
 
 .subtitle-sidebar {
+  display: block;
+}
+
+.subtitle-sidebar-button {
+  width: 100%;
+  min-height: 58px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: 36px minmax(0, 1fr) 18px;
   gap: 10px;
   align-items: center;
+  justify-content: stretch;
   padding: 10px;
   border: 1px solid rgba(63, 79, 85, 0.72);
   border-radius: 8px;
-  background: #14191b;
+  background: linear-gradient(180deg, #171e20, #121719);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  text-align: left;
 }
 
-.subtitle-sidebar > div {
+.subtitle-sidebar-button:hover,
+.subtitle-sidebar-button:focus-visible {
+  border-color: rgba(82, 183, 136, 0.76);
+  background: #17231f;
+}
+
+.subtitle-sidebar-icon {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(82, 183, 136, 0.28);
+  border-radius: 8px;
+  background: rgba(82, 183, 136, 0.1);
+  color: var(--accent);
+}
+
+.subtitle-sidebar-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.subtitle-sidebar-copy {
   min-width: 0;
 }
 
-.subtitle-sidebar h4,
-.subtitle-section-heading h4 {
-  margin: 0;
+.subtitle-sidebar-copy strong,
+.subtitle-sidebar-copy small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.subtitle-sidebar span,
+.subtitle-sidebar-copy strong {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.15;
+}
+
+.subtitle-sidebar-copy small,
 .subtitle-section-heading span {
   display: block;
   min-width: 0;
-  margin-top: 3px;
+  margin-top: 4px;
   overflow: hidden;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.subtitle-sidebar-button > svg {
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+
+.subtitle-section-heading h4 {
+  margin: 0;
 }
 
 .subtitle-search-state {
@@ -3237,19 +3288,30 @@ video {
   line-height: 1.35;
 }
 
-.subtitle-sidebar button {
-  min-height: 36px;
-  padding: 0 10px;
+.subtitle-dialog {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(2px);
 }
 
-.subtitle-dialog {
-  width: min(760px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
+.subtitle-dialog-shell {
+  width: min(760px, 100%);
+  max-height: calc(100dvh - 64px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #101314;
+  color: var(--text);
+  box-shadow: 0 22px 70px rgba(0, 0, 0, 0.44);
   overflow: hidden;
 }
 
 .subtitle-dialog-layout {
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 64px);
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -3933,12 +3995,15 @@ video {
   }
 
   .subtitle-dialog {
-    width: calc(100vw - 16px);
-    max-height: calc(100dvh - 16px);
+    padding: 8px;
+  }
+
+  .subtitle-dialog-shell {
+    max-height: calc(100dvh - 32px);
   }
 
   .subtitle-dialog-layout {
-    max-height: calc(100dvh - 16px);
+    max-height: calc(100dvh - 32px);
   }
 
   .player-dialog.music-player-active {
