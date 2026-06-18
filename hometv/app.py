@@ -1699,7 +1699,7 @@ async def request_ai_recommendation(messages: list[dict[str, str]]) -> dict[str,
         response = await client.post(
             ai_chat_completions_url(),
             headers={
-                "Authorization": f"Bearer {settings.ai_api_token.strip()}",
+                "Authorization": f"Bearer {settings.ai_api_key.strip()}",
                 "Content-Type": "application/json",
             },
             json={
@@ -1714,6 +1714,19 @@ async def request_ai_recommendation(messages: list[dict[str, str]]) -> dict[str,
     if not isinstance(content, str) or not content.strip():
         raise ValueError("AI response was empty")
     return parse_ai_json(content)
+
+
+def ai_configuration_error() -> str:
+    missing = []
+    if not settings.ai_api_url.strip():
+        missing.append("AI_API_URL")
+    if not settings.ai_api_key.strip():
+        missing.append("AI_API_KEY")
+    if not settings.ai_api_model.strip():
+        missing.append("AI_API_MODEL")
+    if missing:
+        return f"AI recommendations are not configured. Missing: {', '.join(missing)}."
+    return "AI recommendations are not configured."
 
 
 def local_recommendation_payload(candidates: list[dict[str, Any]], reason: str | None = None) -> dict[str, Any]:
@@ -1760,7 +1773,7 @@ async def build_ai_recommendation(
     payload: AiRecommendationRequest,
 ) -> dict[str, Any]:
     if not settings.ai_enabled:
-        raise HTTPException(status_code=503, detail="AI recommendations are not configured")
+        raise HTTPException(status_code=503, detail=ai_configuration_error())
     user_id = int(user["id"])
     settings_row = ensure_user_settings(conn, user_id)
     taste = row_to_dict(settings_row).get("movie_taste_description") or ""

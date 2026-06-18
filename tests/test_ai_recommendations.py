@@ -42,18 +42,18 @@ def add_movie(conn, title: str, year: int, rating: float = 8.0) -> int:
 def set_ai_settings(enabled: bool = True) -> tuple[str, str, str]:
     original = (
         app_module.settings.ai_api_url,
-        app_module.settings.ai_api_token,
+        app_module.settings.ai_api_key,
         app_module.settings.ai_api_model,
     )
     object.__setattr__(app_module.settings, "ai_api_url", "https://api.deepseek.com/v1" if enabled else "")
-    object.__setattr__(app_module.settings, "ai_api_token", "test-token" if enabled else "")
+    object.__setattr__(app_module.settings, "ai_api_key", "test-key" if enabled else "")
     object.__setattr__(app_module.settings, "ai_api_model", "deepseek-v4-flash" if enabled else "")
     return original
 
 
 def restore_ai_settings(original: tuple[str, str, str]) -> None:
     object.__setattr__(app_module.settings, "ai_api_url", original[0])
-    object.__setattr__(app_module.settings, "ai_api_token", original[1])
+    object.__setattr__(app_module.settings, "ai_api_key", original[1])
     object.__setattr__(app_module.settings, "ai_api_model", original[2])
 
 
@@ -186,6 +186,29 @@ def test_ai_recommendation_without_list_reads_all_lists_without_excluding_them(m
         body = recommendation.json()
         assert body["item"]["id"] == candidate_id
         assert body["source"] == "ai"
+    finally:
+        restore_ai_settings(original_ai)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_ai_recommendation_reports_missing_ai_configuration() -> None:
+    conn = memory_db()
+    original_ai = set_ai_settings(False)
+    object.__setattr__(app_module.settings, "ai_api_url", "https://api.example.test/v1")
+    object.__setattr__(app_module.settings, "ai_api_model", "example-model")
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "partial-ai", "password": "correct horse battery staple"}).status_code == 200
+
+        recommendation = client.post("/api/ai/recommendations", json={})
+        assert recommendation.status_code == 503
+        assert "AI_API_KEY" in recommendation.json()["detail"]
     finally:
         restore_ai_settings(original_ai)
         app_module.app.dependency_overrides.clear()

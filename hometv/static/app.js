@@ -1641,12 +1641,29 @@ async function requestAiRecommendation(refine = false) {
     el("ai-recommend-status").textContent = result.source === "local_fallback" ? "AI fallback used" : "Recommendation ready";
     openButton.disabled = !result.item?.id;
   } catch (error) {
-    el("ai-recommend-result").innerHTML = `<div class="muted-row">${escapeHtml(error.message)}</div>`;
-    el("ai-recommend-status").textContent = "Could not recommend";
+    renderAiRecommendationError(error);
+    el("ai-recommend-status").textContent = error.status === 503 ? "AI unavailable" : "Could not recommend";
   } finally {
     refineButton.disabled = false;
     icons();
   }
+}
+
+function renderAiRecommendationError(error) {
+  const message = error?.message || "Could not recommend.";
+  const hint = error?.status === 503
+    ? "Check AI_API_URL, AI_API_KEY, and AI_API_MODEL in the deployment environment."
+    : "Try again, or adjust the recommendation guidance.";
+  el("ai-recommend-result").innerHTML = `
+    <div class="ai-recommend-warning">
+      <i data-lucide="triangle-alert"></i>
+      <span>
+        <strong>AI recommendation failed</strong>
+        <small>${escapeHtml(message)}</small>
+        <small>${escapeHtml(hint)}</small>
+      </span>
+    </div>
+  `;
 }
 
 function renderAiRecommendation(result) {

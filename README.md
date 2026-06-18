@@ -128,6 +128,6 @@ a library title using the user's taste, watched movies, and active list context.
 - `HOME_TV_TVMAZE_ENABLED`: optional TV episode metadata toggle. Defaults to
   `true`; scans use TVmaze to replace filename-derived episode labels when a
   show, season, and episode number can be matched.
-- `AI_API_URL`, `AI_API_TOKEN`, `AI_API_MODEL`: optional OpenAI-compatible chat
-  completion endpoint, bearer token, and model name. When all three are set,
+- `AI_API_URL`, `AI_API_KEY`, `AI_API_MODEL`: optional OpenAI-compatible chat
+  completion endpoint, bearer key, and model name. When all three are set,
   Home TV enables movie taste settings and AI movie recommendations.
