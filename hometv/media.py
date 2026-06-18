@@ -75,8 +75,24 @@ MEDIA_OPTIONAL_COLUMNS = [
     "parent_title",
     "grandparent_title",
     "art_path",
+    "label_dirty",
+    "label_cleaned_at",
 ]
 ScanProgressCallback = Callable[[str, str | None, int | None, int | None], None]
+MEDIA_LABEL_COLUMNS = {
+    "title",
+    "sort_title",
+    "year",
+    "artist",
+    "album",
+    "track",
+    "show_title",
+    "season_number",
+    "episode_number",
+    "episode_title",
+    "parent_title",
+    "grandparent_title",
+}
 MUSIC_RELEASE_NOISE_RE = re.compile(
     r"\b("
     r"discograph(?:y|ies)|dyscograph(?:y|ies)|flac|mp3|m4a|aac|ogg|opus|wav|lossless|"
@@ -934,10 +950,12 @@ def media_rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 
 def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
-    existing = conn.execute("SELECT id, added_at, source, metadata_source FROM media WHERE path = ?", (item["path"],)).fetchone()
+    existing = conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
     payload = sanitize_media_item(dict(item))
     clear_fields = set(payload.get("_clear_fields") or [])
     payload.setdefault("summary", None)
+    payload.setdefault("label_dirty", 1)
+    payload.setdefault("label_cleaned_at", None)
     for column in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS:
         if column in payload:
             payload[column] = encode_media_value(column, payload[column])
@@ -947,19 +965,29 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
         preserve_plex_identity = source == "scan" and (
             existing["source"] == "plex" or existing["metadata_source"] == "plex"
         )
+        preserve_clean_labels = source == "scan" and int(existing["label_dirty"] or 0) == 0
         assignments: list[str] = []
         values: list[Any] = []
         for column in MEDIA_REQUIRED_COLUMNS:
             if preserve_plex_identity and column in {"title", "sort_title", "kind", "library"}:
                 continue
+            if preserve_clean_labels and column in MEDIA_LABEL_COLUMNS:
+                continue
             assignments.append(f"{column} = ?")
             values.append(payload[column])
         for column in MEDIA_OPTIONAL_COLUMNS:
+            if preserve_clean_labels and column in MEDIA_LABEL_COLUMNS:
+                continue
+            if column in {"label_dirty", "label_cleaned_at"}:
+                continue
             if column in clear_fields:
                 assignments.append(f"{column} = ?")
             else:
                 assignments.append(f"{column} = COALESCE(?, {column})")
             values.append(payload.get(column))
+        if source != "scan" or not preserve_clean_labels:
+            assignments.extend(["label_dirty = ?", "label_cleaned_at = ?"])
+            values.extend([int(payload.get("label_dirty", 1) or 0), payload.get("label_cleaned_at")])
         assignments.append("source = CASE WHEN source = 'plex' AND ? = 'scan' THEN source ELSE ? END")
         values.extend([source, source])
         assignments.extend(["updated_at = ?", "last_seen_at = ?"])
@@ -1005,6 +1033,8 @@ def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None 
     now = utcnow()
     for row in rows:
         item = media_item_to_dict(row) or {}
+        if int(item.get("label_dirty") or 0) == 0:
+            continue
         next_item = dict(item)
         if next_item.get("kind") == "music":
             next_item = sanitize_media_item(next_item)
@@ -1098,7 +1128,12 @@ class MediaScanner:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    def scan(self, conn: sqlite3.Connection, progress: ScanProgressCallback | None = None) -> dict[str, int]:
+    def scan(
+        self,
+        conn: sqlite3.Connection,
+        progress: ScanProgressCallback | None = None,
+        commit: bool = True,
+    ) -> dict[str, int]:
         def report(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
             if progress:
                 progress(step, detail, current, total)
@@ -1147,7 +1182,8 @@ class MediaScanner:
         propagate_music_album_art(conn)
         report("deduplicating", "Finding duplicate movies")
         duplicates = mark_duplicate_media(conn)
-        conn.commit()
+        if commit:
+            conn.commit()
         report("cataloged", "Catalog scan complete", total, total)
         return {
             "media": scanned,

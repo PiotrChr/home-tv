@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS media (
   parent_title TEXT,
   grandparent_title TEXT,
   art_path TEXT,
+  label_dirty INTEGER NOT NULL DEFAULT 1,
+  label_cleaned_at TEXT,
   duplicate_of_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
   source TEXT NOT NULL DEFAULT 'scan',
   added_at TEXT NOT NULL,
@@ -317,6 +319,8 @@ MEDIA_COLUMN_DEFINITIONS = {
     "parent_title": "TEXT",
     "grandparent_title": "TEXT",
     "art_path": "TEXT",
+    "label_dirty": "INTEGER NOT NULL DEFAULT 1",
+    "label_cleaned_at": "TEXT",
     "duplicate_of_id": "INTEGER REFERENCES media(id) ON DELETE SET NULL",
 }
 

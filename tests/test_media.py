@@ -141,6 +141,36 @@ def test_rescan_clears_stale_music_folder_hint_after_cleanup() -> None:
     assert media["parent_title"] is None
 
 
+def test_rescan_preserves_ai_cleaned_labels() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = "/movies/The.Matrix.1999.1080p.BluRay.x264-PMEDIA.mkv"
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "The Matrix",
+            "sort_title": "matrix",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "year": 1999,
+            "label_dirty": 0,
+            "label_cleaned_at": "2026-06-18T00:00:00+00:00",
+            "source": "scan",
+        },
+    )
+    upsert_media(conn, parse_media_file(Path(path), "Movies", "movie"))
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["title"] == "The Matrix"
+    assert media["sort_title"] == "matrix"
+    assert media["label_dirty"] == 0
+    assert media["label_cleaned_at"] == "2026-06-18T00:00:00+00:00"
+
+
 def test_parse_media_file_uses_album_folder_above_disc_folder() -> None:
     item = parse_media_file(
         Path("/downloads/Guns N' Roses - Discography 1987-2008 [FLAC]/1999 - Live Era '87-'93 (Japan)/CD1/01 - Nightrain.flac"),
@@ -299,6 +329,48 @@ def test_scanner_catalogs_media_and_sidecar_subtitle(tmp_path: Path) -> None:
     media = conn.execute("SELECT * FROM media").fetchone()
     assert media["title"] == "Example Movie"
     assert media["year"] == 2020
+
+
+def test_scanner_can_defer_catalog_commit(tmp_path: Path) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for path in [movies, tv, music, downloads, subtitles]:
+        path.mkdir()
+    make_sparse_file(movies / "Deferred.Movie.2024.mp4", 30 * 1024 * 1024)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=False,
+    )
+    init_db(settings)
+    writer = sqlite3.connect(settings.db_path)
+    writer.row_factory = sqlite3.Row
+    try:
+        result = MediaScanner(settings).scan(writer, commit=False)
+        assert result["media"] == 1
+        assert writer.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
+
+        reader = sqlite3.connect(settings.db_path)
+        try:
+            assert reader.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 0
+        finally:
+            reader.close()
+
+        writer.commit()
+        reader = sqlite3.connect(settings.db_path)
+        try:
+            assert reader.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
+        finally:
+            reader.close()
+    finally:
+        writer.close()
 
 
 def test_scanner_scrapes_episode_names_from_tvmaze(tmp_path: Path, monkeypatch) -> None:
@@ -652,6 +724,8 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "tags" in columns
     assert "duplicate_of_id" in columns
     assert "external_ratings" in columns
+    assert "label_dirty" in columns
+    assert "label_cleaned_at" in columns
     tables = {row[0] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
     assert "user_media_progress" in tables
     assert "user_watch_events" in tables

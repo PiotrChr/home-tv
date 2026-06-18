@@ -72,17 +72,7 @@ subtitle_providers = SubtitleProviderManager(settings)
 hls = HlsManager(settings)
 SCAN_JOBS: dict[str, dict[str, Any]] = {}
 SCAN_JOB_LOCK = threading.Lock()
-AI_LABEL_BATCH_SIZE = 24
-AI_LABEL_DIRTY_RE = re.compile(
-    r"\b("
-    r"1080p|720p|2160p|4k|bluray|webrip|web[-\s]?dl|x264|x265|h264|h265|"
-    r"flac|mp3|m4a|aac|ogg|opus|wav|lossless|hi[-\s]?res|"
-    r"pmedia|qobuz|tidal|deezer|bandcamp|rutracker|torrent|rarbg|yify|"
-    r"\d{1,3}\s*[-\s]?bit|\d+(?:[.\s]\d+)?\s*khz|\d{3,4}\s*kbps|"
-    r"proper|repack|internal|remux|hdr|dv|hevc"
-    r")\b|[★☆⭐✭✮✯✰]",
-    flags=re.I,
-)
+AI_LABEL_BATCH_SIZE = 128
 
 
 class Credentials(BaseModel):
@@ -2241,46 +2231,17 @@ def pluralize_for_notification(count: int, word: str) -> str:
     return f"{count} {word if count == 1 else word + 's'}"
 
 
-def ai_label_candidate(item: dict[str, Any]) -> bool:
-    if item.get("kind") not in {"movie", "video", "tv", "music"}:
-        return False
-    if item.get("metadata_source") == "plex":
-        return False
-    path = Path(str(item.get("path") or ""))
-    text = " ".join(
-        str(part or "")
-        for part in [
-            path.name,
-            path.parent.name,
-            item.get("title"),
-            item.get("show_title"),
-            item.get("episode_title"),
-            item.get("artist"),
-            item.get("album"),
-            item.get("parent_title"),
-            item.get("grandparent_title"),
-        ]
-    )
-    if AI_LABEL_DIRTY_RE.search(text):
-        return True
-    if item.get("kind") == "music" and item.get("parent_title") and item.get("album"):
-        parent_key = re.sub(r"[^a-z0-9]+", " ", str(item["parent_title"]).lower()).strip()
-        album_key = re.sub(r"[^a-z0-9]+", " ", str(item["album"]).lower()).strip()
-        return bool(album_key and (album_key in parent_key or parent_key in album_key) and parent_key != album_key)
-    return False
-
-
 def ai_label_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT *
           FROM media
          WHERE kind IN ('movie', 'video', 'tv', 'music')
-           AND duplicate_of_id IS NULL
+           AND COALESCE(label_dirty, 1) != 0
          ORDER BY kind, id
         """
     ).fetchall()
-    return [item for item in media_rows_to_dicts(rows) if ai_label_candidate(item)]
+    return media_rows_to_dicts(rows)
 
 
 def ai_label_input(item: dict[str, Any]) -> dict[str, Any]:
@@ -2428,12 +2389,13 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
         if "title" in changes:
             changes["sort_title"] = normalize_sort_title(changes["title"])
 
-    if not changes:
-        return False
+    now = utcnow()
+    changes["label_dirty"] = 0
+    changes["label_cleaned_at"] = now
     assignments = [f"{column} = ?" for column in changes]
     values = [changes[column] for column in changes]
     assignments.append("updated_at = ?")
-    values.extend([utcnow(), media_id])
+    values.extend([now, media_id])
     conn.execute(f"UPDATE media SET {', '.join(assignments)} WHERE id = ?", values)
     return True
 
@@ -2441,6 +2403,7 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
 def run_ai_label_cleanup(
     conn: sqlite3.Connection,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     if not settings.ai_enabled:
         if progress:
@@ -2468,7 +2431,8 @@ def run_ai_label_cleanup(
                     updated += 1
         except Exception:  # noqa: BLE001
             errors += 1
-    conn.commit()
+    if commit:
+        conn.commit()
     return {"ai_labels": updated, "ai_label_batches": len(batches), "ai_label_errors": errors}
 
 
@@ -3400,8 +3364,14 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
 
 
 def scanner_scan(conn: sqlite3.Connection, progress: Callable[[str, str | None, int | None, int | None], None] | None = None) -> dict[str, int]:
-    if "progress" in inspect.signature(scanner.scan).parameters:
-        return scanner.scan(conn, progress=progress)
+    parameters = inspect.signature(scanner.scan).parameters
+    kwargs: dict[str, Any] = {}
+    if "progress" in parameters:
+        kwargs["progress"] = progress
+    if "commit" in parameters:
+        kwargs["commit"] = False
+    if kwargs:
+        return scanner.scan(conn, **kwargs)
     return scanner.scan(conn)
 
 
@@ -3415,7 +3385,7 @@ def run_library_scan(
     result: dict[str, Any] = dict(scanner_scan(conn, progress=progress))
     if progress:
         progress("ai_labels", "Preparing AI label cleanup", None, None)
-    result.update(run_ai_label_cleanup(conn, progress=progress))
+    result.update(run_ai_label_cleanup(conn, progress=progress, commit=False))
     result["new_movies"] = int(
         conn.execute(
             """

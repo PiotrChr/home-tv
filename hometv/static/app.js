@@ -394,16 +394,36 @@ function showToast(title, detail = "", timeoutMs = 5200) {
 async function boot() {
   try {
     state.user = await api("/api/me");
-    showApp();
-    restoreSidebarState();
-    applyRouteFromLocation();
-    await Promise.all([loadStatus(), loadCurrentView(), loadSidebarCounts(), loadNotifications({ silent: true })]);
-    startNotificationPolling();
-  } catch (_) {
-    showAuth();
+  } catch (error) {
+    if (error.status === 401) {
+      showAuth();
+    } else {
+      showBootError(error);
+    }
+    bindEvents();
+    icons();
+    return;
   }
+  showApp();
+  restoreSidebarState();
+  applyRouteFromLocation();
+  await loadInitialAppData();
+  startNotificationPolling();
   bindEvents();
   icons();
+}
+
+async function loadInitialAppData() {
+  const results = await Promise.allSettled([
+    loadStatus(),
+    loadCurrentView(),
+    loadSidebarCounts(),
+    loadNotifications({ silent: true }),
+  ]);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    showToast("Some data failed to load", failure.reason?.message || "Refresh to try again.", 8000);
+  }
 }
 
 function bindEvents() {
@@ -654,10 +674,20 @@ async function authenticate(mode) {
     showApp();
     restoreSidebarState();
     applyRouteFromLocation();
-    await Promise.all([loadStatus(), loadCurrentView()]);
+    await loadInitialAppData();
+    startNotificationPolling();
   } catch (error) {
     el("auth-error").textContent = error.message;
   }
+}
+
+function showBootError(error) {
+  const boot = el("boot");
+  const message = boot?.querySelector(".boot-panel span:last-child");
+  if (message) message.textContent = error?.message ? `Could not load Home TV: ${error.message}` : "Could not load Home TV";
+  boot?.classList.remove("hidden");
+  el("auth").classList.add("hidden");
+  el("app").classList.add("hidden");
 }
 
 function showAuth() {
