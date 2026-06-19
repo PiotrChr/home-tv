@@ -42,6 +42,7 @@ const state = {
   metadataCleanupLog: [],
   metadataCleanupResult: null,
   metadataCleanupError: "",
+  metadataCleanupLogSignature: "",
   currentPlayback: null,
   selected: null,
   pendingListItem: null,
@@ -2971,13 +2972,47 @@ function renderMetadataCleanupLog() {
   const container = el("metadata-cleanup-log");
   if (!container) return;
   const log = state.metadataCleanupLog || [];
+  const signature = metadataCleanupLogSignature(log);
+  if (container.dataset.signature === signature) return;
+  const openKeys = metadataCleanupOpenDetailKeys(container);
   if (!log.length) {
     container.innerHTML = state.metadataCleanupResult
       ? '<div class="metadata-cleanup-empty">No row-level output returned.</div>'
       : '<div class="metadata-cleanup-empty">No cleanup run yet.</div>';
+    container.dataset.signature = signature;
     return;
   }
   container.innerHTML = `${metadataCleanupErrorSummary(log)}${log.map(metadataCleanupLogRow).join("")}`;
+  container.dataset.signature = signature;
+  restoreMetadataCleanupOpenDetails(container, openKeys);
+}
+
+function metadataCleanupLogSignature(log) {
+  if (!log.length) return `empty:${Boolean(state.metadataCleanupResult)}:${state.metadataCleanupError || ""}`;
+  return log.map((entry, index) => [
+    index,
+    entry.status || "",
+    entry.batch || "",
+    entry.id || "",
+    entry.message || "",
+    (entry.changed_fields || []).join(","),
+    (entry.ids || []).length,
+  ].join(":")).join("|");
+}
+
+function metadataCleanupOpenDetailKeys(container) {
+  return new Set(
+    [...container.querySelectorAll("details[data-detail-key][open]")]
+      .map((node) => node.dataset.detailKey)
+      .filter(Boolean),
+  );
+}
+
+function restoreMetadataCleanupOpenDetails(container, openKeys) {
+  if (!openKeys.size) return;
+  container.querySelectorAll("details[data-detail-key]").forEach((node) => {
+    if (openKeys.has(node.dataset.detailKey)) node.open = true;
+  });
 }
 
 function metadataCleanupErrorSummary(log) {
@@ -2999,7 +3034,7 @@ function metadataCleanupErrorSummary(log) {
     </li>
   `).join("");
   return `
-    <details class="metadata-cleanup-error-summary">
+    <details class="metadata-cleanup-error-summary" data-detail-key="error-summary">
       <summary>${escapeHtml(pluralize(errors.length, "batch failure"))}</summary>
       <ul>${rows}</ul>
     </details>
@@ -3055,7 +3090,7 @@ function metadataCleanupErrorDetails(entry) {
   ].filter(Boolean);
   const messages = details.length ? details : [entry.message || "Cleanup batch failed"];
   return `
-    <details class="metadata-cleanup-error-details">
+    <details class="metadata-cleanup-error-details" data-detail-key="${escapeHtml(metadataCleanupErrorDetailKey(entry))}">
       <summary>Details</summary>
       <dl>
         ${detailRows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}
@@ -3071,6 +3106,10 @@ function metadataCleanupErrorDetails(entry) {
       ` : ""}
     </details>
   `;
+}
+
+function metadataCleanupErrorDetailKey(entry) {
+  return `error:${entry.batch || ""}:${entry.message || ""}`;
 }
 
 function metadataCleanupSampleLine(sample) {
@@ -3117,6 +3156,7 @@ async function runMetadataCleanup() {
   state.metadataCleanupLog = [];
   state.metadataCleanupResult = null;
   state.metadataCleanupError = "";
+  state.metadataCleanupLogSignature = "";
   state.metadataCleanupJobId = "pending";
   renderMetadataCleanup({ status: "queued", detail: "Queued metadata cleanup" });
   try {
