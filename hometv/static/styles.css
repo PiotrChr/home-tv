@@ -981,6 +981,7 @@ nav {
   font-weight: 200;
   align-self: start;
   min-width: 0;
+  position: relative;
 }
 
 .album-card {
@@ -1125,6 +1126,98 @@ nav {
 .poster .card-action svg {
   width: 18px;
   height: 18px;
+}
+
+.action-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  z-index: 8;
+}
+
+.action-menu summary {
+  list-style: none;
+  width: 38px;
+  min-height: 38px;
+  border: 1px solid rgba(242, 245, 242, 0.24);
+  border-radius: 6px;
+  background: rgba(17, 20, 21, 0.82);
+  color: var(--text);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+
+.action-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.action-menu summary:hover,
+.action-menu[open] summary {
+  border-color: rgba(92, 211, 157, 0.72);
+  color: var(--accent);
+}
+
+.action-menu summary svg {
+  width: 18px;
+  height: 18px;
+}
+
+.action-menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 178px;
+  padding: 6px;
+  border: 1px solid rgba(73, 91, 97, 0.86);
+  border-radius: 8px;
+  background: rgba(15, 18, 19, 0.98);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42);
+  display: grid;
+  gap: 4px;
+  z-index: 25;
+}
+
+.action-menu-panel button {
+  width: 100%;
+  min-height: 38px;
+  justify-content: flex-start;
+  padding: 0 10px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.action-menu-panel button:hover,
+.action-menu-panel button:focus-visible {
+  border-color: rgba(92, 211, 157, 0.4);
+  background: rgba(92, 211, 157, 0.1);
+}
+
+.action-menu .action-menu-panel span {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-transform: none;
+}
+
+.card-cleanup-menu {
+  position: absolute;
+  top: 50px;
+  right: 8px;
+}
+
+.card-cleanup-menu summary {
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+.album-cleanup-menu {
+  top: 8px;
 }
 
 .card-copy {
@@ -3006,6 +3099,17 @@ nav {
   backdrop-filter: blur(10px);
 }
 
+.detail-action-menu summary {
+  width: 54px;
+  min-height: 54px;
+  background: rgba(27, 33, 36, 0.72);
+  backdrop-filter: blur(10px);
+}
+
+.detail-action-menu .action-menu-panel {
+  top: calc(100% + 8px);
+}
+
 .media-detail-summary {
   max-width: 900px;
   font-size: 20px;
@@ -3805,6 +3909,15 @@ video {
   display: grid;
   gap: 8px;
   margin: 0;
+}
+
+.metadata-action-menu {
+  justify-self: start;
+}
+
+.metadata-action-menu .action-menu-panel {
+  left: 0;
+  right: auto;
 }
 
 .metadata-panel dl div {

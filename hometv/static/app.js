@@ -417,6 +417,132 @@ function showToast(title, detail = "", timeoutMs = 5200) {
   return { element: toast, update, setProgress, remove };
 }
 
+function cleanupActionMenuMarkup(label = "Cleanup metadata", className = "") {
+  if (!isAdmin()) return "";
+  return `
+    <details class="action-menu ${className}" data-action-menu>
+      <summary title="Actions" aria-label="Actions"><i data-lucide="more-horizontal"></i></summary>
+      <div class="action-menu-panel" role="menu">
+        <button type="button" data-action="cleanup" role="menuitem">
+          <i data-lucide="wand-sparkles"></i><span>${escapeHtml(label)}</span>
+        </button>
+      </div>
+    </details>
+  `;
+}
+
+function bindCleanupActionMenu(root, handler) {
+  const menu = root.querySelector("[data-action-menu]");
+  if (!menu) return;
+  menu.addEventListener("click", (event) => event.stopPropagation());
+  menu.addEventListener("keydown", (event) => event.stopPropagation());
+  const cleanup = menu.querySelector('[data-action="cleanup"]');
+  if (!cleanup) return;
+  cleanup.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    menu.removeAttribute("open");
+    await handler();
+  });
+}
+
+function closeActionMenus() {
+  document.querySelectorAll(".action-menu[open]").forEach((menu) => menu.removeAttribute("open"));
+}
+
+function mediaIdsFromItems(items) {
+  const seen = new Set();
+  const ids = [];
+  for (const item of items || []) {
+    const id = Number(item?.id);
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    ids.push(id);
+    seen.add(id);
+  }
+  return ids;
+}
+
+function mergeCleanupResults(results) {
+  const merged = {
+    status: results.some((result) => result.status === "error") ? "error" : "ok",
+    requested: 0,
+    found: 0,
+    missing_ids: [],
+    apply: true,
+    elapsed_ms: 0,
+    summary: {},
+    log: [],
+    items: [],
+  };
+  for (const result of results) {
+    merged.requested += Number(result.requested || 0);
+    merged.found += Number(result.found || 0);
+    merged.elapsed_ms += Number(result.elapsed_ms || 0);
+    merged.missing_ids.push(...(result.missing_ids || []));
+    merged.log.push(...(result.log || []));
+    merged.items.push(...(result.items || []));
+    for (const [key, value] of Object.entries(result.summary || {})) {
+      merged.summary[key] = Number(merged.summary[key] || 0) + Number(value || 0);
+    }
+  }
+  return merged;
+}
+
+async function cleanupMediaIds(mediaIds, label = "title") {
+  if (!isAdmin()) {
+    showToast("Admin access required", "Metadata cleanup is only available to admins.");
+    return null;
+  }
+  const ids = mediaIdsFromItems(mediaIds.map((id) => ({ id })));
+  if (!ids.length) {
+    showToast("Nothing to clean", "No media IDs were available for this title.");
+    return null;
+  }
+  const results = [];
+  try {
+    return await withLoading(`Cleaning ${label}`, async () => {
+      for (let index = 0; index < ids.length; index += 256) {
+        const batch = ids.slice(index, index + 256);
+        if (batch.length === 1) {
+          results.push(await api(`/api/admin/metadata-cleanup/media/${batch[0]}?apply=true`, { method: "POST" }));
+        } else {
+          results.push(await api("/api/admin/metadata-cleanup/batch", {
+            method: "POST",
+            body: JSON.stringify({ media_ids: batch, apply: true }),
+          }));
+        }
+      }
+      const result = mergeCleanupResults(results);
+      showCleanupResultToast(result, label);
+      return result;
+    });
+  } catch (error) {
+    showToast("Cleanup failed", error.message, 9000);
+    return null;
+  }
+}
+
+function showCleanupResultToast(result, label) {
+  const summary = result?.summary || {};
+  const total = Number(summary.ai_label_total || result?.found || 0);
+  const changed = Number(summary.ai_label_changes || 0);
+  const cleaned = Number(summary.ai_labels || 0);
+  const errors = Number(summary.ai_label_errors || 0);
+  const artwork = Number(summary.ai_label_artwork || 0);
+  const parts = [`${formatNumber(total)} checked`, `${formatNumber(changed)} changed`];
+  if (cleaned) parts.push(`${formatNumber(cleaned)} clean`);
+  if (artwork) parts.push(`${pluralize(artwork, "poster")} fetched`);
+  if (errors) parts.push(`${pluralize(errors, "batch")} failed`);
+  showToast(errors ? "Cleanup had errors" : "Cleanup complete", `${label}: ${parts.join(" · ")}`, errors ? 9000 : 5200);
+}
+
+async function cleanupMediaItem(item, options = {}) {
+  if (!item?.id) return null;
+  const result = await cleanupMediaIds([item.id], displayTitle(item) || "title");
+  if (result && options.refresh !== false) await loadCurrentView();
+  return result;
+}
+
 async function boot() {
   try {
     state.user = await api("/api/me");
@@ -479,6 +605,9 @@ function bindEvents() {
     }
     if (!event.target.closest(".global-search")) {
       closeGlobalSearchPanel();
+    }
+    if (!event.target.closest(".action-menu")) {
+      closeActionMenus();
     }
   });
   document.addEventListener("click", (event) => {
@@ -752,6 +881,10 @@ function renderBrandMark() {
 
 function isAdmin() {
   return state.user?.role === "admin";
+}
+
+function isInteractiveTarget(target) {
+  return target instanceof Element && Boolean(target.closest("button, a, input, select, textarea, summary, .action-menu"));
 }
 
 function applyRoleUi() {
@@ -3930,11 +4063,13 @@ function mediaCard(item, onClick) {
         <i data-lucide="list-plus"></i>
       </button>
     </div>
+    ${cleanupActionMenuMarkup("Cleanup metadata", "card-cleanup-menu")}
     <div class="card-copy">
       <strong>${escapeHtml(displayTitle(item))}</strong>
       <span>${escapeHtml(metaLine(item))}</span>
     </div>
   `;
+  bindCleanupActionMenu(card, () => cleanupMediaItem(item));
   card.querySelector(".list-action").addEventListener("click", (event) => {
     event.stopPropagation();
     openListDialog(mediaListPayload(item));
@@ -3997,6 +4132,7 @@ function renderMediaDetail(item, progress, subtitles) {
         <button type="button" class="icon-button" data-action="list" data-tooltip="Manage lists" aria-label="Manage lists"><i data-lucide="bookmark"></i></button>
         <button type="button" class="icon-button" data-action="watched" data-tooltip="Mark as watched" aria-label="Mark as watched"><i data-lucide="check-circle"></i></button>
         <button type="button" class="icon-button" data-action="recommend" data-tooltip="Recommend to friends" aria-label="Recommend to friends"><i data-lucide="send"></i></button>
+        ${cleanupActionMenuMarkup("Cleanup metadata", "detail-action-menu")}
       </div>
       <p class="media-detail-summary">${escapeHtml(summary)}</p>
       <dl class="media-detail-technical">
@@ -4034,6 +4170,16 @@ function renderMediaDetail(item, progress, subtitles) {
   });
   content.querySelector('[data-action="list"]').addEventListener("click", () => openListDialog(mediaListPayload(item)));
   content.querySelector('[data-action="recommend"]').addEventListener("click", () => openRecommendDialog(mediaRecommendationPayload(item)));
+  bindCleanupActionMenu(content, async () => {
+    const result = await cleanupMediaItem(item, { refresh: false });
+    if (!result) return;
+    const [updated, updatedProgress, updatedSubtitles] = await Promise.all([
+      api(`/api/media/${item.id}`),
+      api(`/api/media/${item.id}/progress`),
+      api(`/api/media/${item.id}/subtitles`).catch(() => ({ items: [] })),
+    ]);
+    renderMediaDetail(updated, updatedProgress, updatedSubtitles.items || []);
+  });
   content.querySelector('[data-action="watched"]').addEventListener("click", async () => {
     await api(`/api/media/${item.id}/progress`, {
       method: "PUT",
@@ -4160,12 +4306,14 @@ function albumCard(album) {
       ${album.art_media_id ? posterImageMarkup(album.art_media_id, "disc-3") : '<i data-lucide="disc-3"></i>'}
       <span class="poster-badge">${escapeHtml(pluralize(album.track_count || 0, "track"))}</span>
     </div>
+    ${cleanupActionMenuMarkup("Cleanup album", "card-cleanup-menu album-cleanup-menu")}
     <div class="card-copy">
       <strong>${escapeHtml(album.album || "Unknown album")}</strong>
       <span>${escapeHtml(albumMetaLine(album))}</span>
       ${folderHint ? `<small class="album-folder-hint">${escapeHtml(folderHint)}</small>` : ""}
     </div>
   `;
+  bindCleanupActionMenu(card, () => cleanupAlbum(album));
   return card;
 }
 
@@ -4175,11 +4323,12 @@ function interactiveCard(onClick) {
   card.tabIndex = 0;
   card.setAttribute("role", "button");
   card.addEventListener("click", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (isInteractiveTarget(event.target)) return;
     onClick();
   });
   card.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
+    if (isInteractiveTarget(event.target)) return;
     event.preventDefault();
     onClick();
   });
@@ -4300,11 +4449,37 @@ function clearLibraryDetail() {
 async function openAlbum(album) {
   if (!album?.album) return;
   return withLoading("Loading album", async () => {
-    const params = new URLSearchParams({ artist: album.artist || "", album: album.album });
-    if (Object.prototype.hasOwnProperty.call(album, "folder_key")) params.set("folder_key", album.folder_key || "");
-    const data = await api(`/api/albums/detail?${params}`);
+    const data = await loadAlbumDetail(album);
     renderAlbumDetail(data);
   });
+}
+
+function albumDetailParams(album) {
+  const params = new URLSearchParams({ artist: album.artist || "", album: album.album });
+  if (Object.prototype.hasOwnProperty.call(album, "folder_key")) params.set("folder_key", album.folder_key || "");
+  return params;
+}
+
+function loadAlbumDetail(album) {
+  return api(`/api/albums/detail?${albumDetailParams(album)}`);
+}
+
+async function cleanupAlbum(album, options = {}) {
+  if (!album?.album) return null;
+  try {
+    const detail = album.tracks?.length ? album : await loadAlbumDetail(album);
+    const ids = mediaIdsFromItems(detail.tracks || []);
+    const result = await cleanupMediaIds(ids, detail.album || album.album || "album");
+    if (result && options.refreshDetail) {
+      renderAlbumDetail(await loadAlbumDetail(detail));
+    } else if (result && options.refresh !== false && state.view === "library" && state.kind === "music") {
+      await loadMusicAlbums();
+    }
+    return result;
+  } catch (error) {
+    showToast("Cleanup failed", error.message, 9000);
+    return null;
+  }
 }
 
 async function showAlbumDetail(album) {
@@ -4400,6 +4575,7 @@ function renderAlbumDetail(album) {
         <div class="collection-actions">
           <button type="button" data-action="play"><i data-lucide="play"></i><span>Play</span></button>
           <button type="button" data-action="shuffle"><i data-lucide="shuffle"></i><span>Shuffle</span></button>
+          ${cleanupActionMenuMarkup("Cleanup album", "collection-action-menu")}
         </div>
       </div>
     </div>
@@ -4415,6 +4591,7 @@ function renderAlbumDetail(album) {
   shuffle.addEventListener("click", () => {
     if (firstTrack) startMusicQueue(album.tracks || [], 0, true, album.album);
   });
+  bindCleanupActionMenu(detail, () => cleanupAlbum(album, { refreshDetail: true }));
   const list = detail.querySelector(".member-list");
   (album.tracks || []).forEach((track, index) => {
     list.appendChild(trackRow({ ...track, display_disc: multiDisc }, index, album.tracks || [], album.album));
@@ -4446,11 +4623,11 @@ function trackRow(track, index, queueItems = null, source = "") {
     </span>
   `;
   row.addEventListener("click", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (isInteractiveTarget(event.target)) return;
     playTrack();
   });
   row.addEventListener("keydown", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (isInteractiveTarget(event.target)) return;
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     playTrack();
@@ -4586,11 +4763,13 @@ async function loadSeries() {
             <i data-lucide="list-plus"></i>
           </button>
         </div>
+        ${cleanupActionMenuMarkup("Cleanup series", "card-cleanup-menu")}
         <div class="card-copy">
           <strong>${escapeHtml(show.show_title)}</strong>
           <span>${escapeHtml(seriesMetaLine(show))}</span>
         </div>
       `;
+      bindCleanupActionMenu(card, () => cleanupSeries(show));
       card.querySelector(".list-action").addEventListener("click", (event) => {
         event.stopPropagation();
         openListDialog(seriesListPayload(show));
@@ -4609,7 +4788,7 @@ async function openSeries(showTitle, options = {}) {
   state.activeSeriesTitle = showTitle;
   if (options.updateRoute !== false) updateRoute();
   return withLoading("Loading episodes", async () => {
-    const data = await api(`/api/series/${encodeURIComponent(showTitle)}`);
+    const data = await loadSeriesDetail(showTitle);
     const detail = el("series-detail");
     el("series-view").classList.add("has-detail");
     detail.classList.remove("hidden");
@@ -4624,6 +4803,7 @@ async function openSeries(showTitle, options = {}) {
           <p>${escapeHtml(seriesMetaLine(data))}</p>
           <div class="collection-actions">
             <button type="button" data-action="recommend"><i data-lucide="send"></i><span>Recommend</span></button>
+            ${cleanupActionMenuMarkup("Cleanup series", "collection-action-menu")}
           </div>
         </div>
       </div>
@@ -4631,6 +4811,7 @@ async function openSeries(showTitle, options = {}) {
     detail.querySelector('[data-action="recommend"]').addEventListener("click", () => {
       openRecommendDialog(seriesRecommendationPayload(data));
     });
+    bindCleanupActionMenu(detail, () => cleanupSeries(data, { refreshDetail: true }));
     for (const season of data.seasons) {
       const section = document.createElement("section");
       section.className = "season-section";
@@ -4645,6 +4826,32 @@ async function openSeries(showTitle, options = {}) {
     }
     icons();
   });
+}
+
+function loadSeriesDetail(showTitle) {
+  return api(`/api/series/${encodeURIComponent(showTitle)}`);
+}
+
+function seriesEpisodeIds(series) {
+  return mediaIdsFromItems((series.seasons || []).flatMap((season) => season.episodes || []));
+}
+
+async function cleanupSeries(series, options = {}) {
+  const showTitle = series?.show_title;
+  if (!showTitle) return null;
+  try {
+    const detail = series.seasons?.length ? series : await loadSeriesDetail(showTitle);
+    const result = await cleanupMediaIds(seriesEpisodeIds(detail), detail.show_title || showTitle);
+    if (result && options.refreshDetail) {
+      await openSeries(detail.show_title || showTitle, { updateRoute: false });
+    } else if (result && options.refresh !== false && state.view === "series") {
+      await loadSeries();
+    }
+    return result;
+  } catch (error) {
+    showToast("Cleanup failed", error.message, 9000);
+    return null;
+  }
 }
 
 function episodeRow(episode) {
@@ -4670,11 +4877,11 @@ function episodeRow(episode) {
     </span>
   `;
   row.addEventListener("click", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (isInteractiveTarget(event.target)) return;
     playEpisode();
   });
   row.addEventListener("keydown", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) return;
+    if (isInteractiveTarget(event.target)) return;
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     playEpisode();
@@ -4890,8 +5097,20 @@ function renderMetadata(item) {
     ${chipList(labelChips)}
     ${chipList(item.collections)}
     <dl>${rows.map(([key, value]) => `<div><dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}</dl>
+    ${cleanupActionMenuMarkup("Cleanup metadata", "metadata-action-menu")}
     ${metadataTagEditor(item)}
   `;
+  bindCleanupActionMenu(panel, async () => {
+    const result = await cleanupMediaItem(item, { refresh: false });
+    if (!result) return;
+    const updated = await api(`/api/media/${item.id}`);
+    state.selected = { ...state.selected, ...updated };
+    el("player-title").textContent = displayTitle(state.selected);
+    el("bar-title").textContent = displayTitle(state.selected);
+    el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
+    updateCustomPlayerBar();
+    renderMetadata(state.selected);
+  });
   const save = panel.querySelector('[data-action="save-tags"]');
   if (save) save.addEventListener("click", saveSelectedTags);
 }
