@@ -29,6 +29,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
 
         assert client.get("/api/downloads").status_code == 403
         assert client.post("/api/libraries/scan").status_code == 403
+        assert client.post("/api/admin/metadata-cleanup").status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
         assert client.get("/api/admin/movie-requests").status_code == 403
 
@@ -67,6 +68,11 @@ def test_library_scan_result_includes_new_movie_count(monkeypatch) -> None:
             return {"media": 1, "subtitles": 0, "pruned": 0, "repairs": 0, "episode_titles": 0, "duplicates": 0}
 
     monkeypatch.setattr(app_module, "scanner", FakeScanner())
+    monkeypatch.setattr(
+        app_module,
+        "run_ai_label_cleanup",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("scan should not run AI cleanup")),
+    )
     try:
         body = app_module.run_library_scan(conn)
         assert body["media"] == 1
@@ -110,6 +116,132 @@ def test_scan_endpoint_rejects_concurrent_scan() -> None:
             app_module.SCAN_JOBS.clear()
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_metadata_cleanup_endpoint_rejects_concurrent_cleanup() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    with app_module.METADATA_CLEANUP_JOB_LOCK:
+        app_module.METADATA_CLEANUP_JOBS.clear()
+        app_module.METADATA_CLEANUP_JOBS["active"] = {
+            "id": "active",
+            "status": "running",
+            "step": "ai_labels",
+            "detail": "Cleaning metadata",
+            "current": 3,
+            "total": 10,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+        }
+    try:
+        client = TestClient(app_module.app)
+        register = client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"})
+        assert register.status_code == 200
+        response = client.post("/api/admin/metadata-cleanup")
+        assert response.status_code == 409
+        assert response.json()["detail"]["job_id"] == "active"
+    finally:
+        with app_module.METADATA_CLEANUP_JOB_LOCK:
+            app_module.METADATA_CLEANUP_JOBS.clear()
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_metadata_cleanup_job_processes_all_rows_and_returns_log(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        ai_api_url="https://ai.example.test",
+        ai_api_key="test-key",
+        ai_api_model="test-model",
+    )
+    init_db(test_settings)
+    with connect(test_settings.db_path) as conn:
+        media_id = upsert_media(
+            conn,
+            {
+                "path": "/music/Dire Straits/Dire Straits-The Studio Albums 1978-1991-(00602508391361)-REMASTERED LIMITED EDITION BOXSET-6CD-FLAC-2020-WRE/01.flac",
+                "title": "Down To The Waterline",
+                "sort_title": "down to the waterline",
+                "kind": "music",
+                "library": "Music",
+                "container": "flac",
+                "mime_type": "audio/flac",
+                "size_bytes": 10,
+                "artist": "Dire Straits",
+                "album": "Dire Straits-The Studio Albums 1978-1991-(00602508391361)-REMASTERED LIMITED EDITION BOXSET-6CD-FLAC-2020-WRE",
+                "track": 1,
+                "year": 2020,
+                "source": "scan",
+            },
+        )
+        conn.execute(
+            "UPDATE media SET label_dirty = 0, label_cleaned_at = ? WHERE id = ?",
+            ("2026-01-01T00:00:00+00:00", media_id),
+        )
+
+    def fake_label_batch(items):
+        assert [item["id"] for item in items] == [media_id]
+        assert "REMASTERED LIMITED EDITION" in items[0]["album"]
+        return {
+            "items": [
+                {
+                    "id": media_id,
+                    "status": "clean",
+                    "confidence": 0.98,
+                    "artist": "Dire Straits",
+                    "album": "The Studio Albums 1978-1991",
+                    "title": "Down to the Waterline",
+                    "track": 1,
+                    "year": 2020,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    with app_module.METADATA_CLEANUP_JOB_LOCK:
+        app_module.METADATA_CLEANUP_JOBS.clear()
+        app_module.METADATA_CLEANUP_JOBS["job"] = {
+            "id": "job",
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued metadata cleanup",
+            "current": None,
+            "total": None,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+        }
+    try:
+        app_module.run_metadata_cleanup_job("job")
+        job = app_module.METADATA_CLEANUP_JOBS["job"]
+        assert job["status"] == "complete"
+        assert job["result"]["ai_label_total"] == 1
+        assert job["result"]["ai_label_changes"] == 1
+        assert job["result"]["ai_label_log"][0]["status"] == "updated"
+        with connect(test_settings.db_path) as conn:
+            row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert row["album"] == "The Studio Albums 1978-1991"
+        assert row["title"] == "Down to the Waterline"
+        assert row["label_dirty"] == 0
+    finally:
+        with app_module.METADATA_CLEANUP_JOB_LOCK:
+            app_module.METADATA_CLEANUP_JOBS.clear()
 
 
 def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:

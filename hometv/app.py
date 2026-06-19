@@ -75,6 +75,9 @@ hls = HlsManager(settings)
 SCAN_JOBS: dict[str, dict[str, Any]] = {}
 SCAN_JOB_LOCK = threading.Lock()
 SCAN_ACTIVE_STATUSES = {"queued", "running"}
+METADATA_CLEANUP_JOBS: dict[str, dict[str, Any]] = {}
+METADATA_CLEANUP_JOB_LOCK = threading.Lock()
+METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
 AI_LABEL_BATCH_SIZE = 128
 AI_LABEL_NOISE_RE = re.compile(
     r"\b(?:"
@@ -2252,13 +2255,14 @@ def pluralize_for_notification(count: int, word: str) -> str:
     return f"{count} {word if count == 1 else word + 's'}"
 
 
-def ai_label_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def ai_label_candidates(conn: sqlite3.Connection, force_all: bool = False) -> list[dict[str, Any]]:
+    dirty_filter = "" if force_all else "AND COALESCE(label_dirty, 1) != 0"
     rows = conn.execute(
-        """
+        f"""
         SELECT *
           FROM media
          WHERE kind IN ('movie', 'video', 'tv', 'music')
-           AND COALESCE(label_dirty, 1) != 0
+           {dirty_filter}
          ORDER BY kind, id
         """
     ).fetchall()
@@ -2295,16 +2299,19 @@ def build_ai_label_prompt(items: list[dict[str, Any]]) -> list[dict[str, str]]:
         {
             "role": "system",
             "content": (
-                "Infer canonical Home TV display metadata from the full file path, filename, and current metadata. "
+                "Infer canonical Home TV display metadata from the full file path, filename, folder names, and current metadata. "
                 "Return only compact JSON with key items. items must be an array with one object per input id. "
-                "Do not echo release filenames. Return canonical public titles when the identity is clear. "
+                "This is identity inference, not string trimming: return canonical public titles when the identity is clear. "
+                "Never echo release filenames, release group names, uploader initials, catalog numbers, codec/format tags, "
+                "source tags, edition packaging notes, bitrate/sample-rate notes, or bracket/brace release metadata. "
                 "Return status='clean' and confidence from 0 to 1 when you are confident enough to update labels. "
                 "Return status='uncertain' with confidence below 0.7 when the title, show, album, artist, or episode "
                 "cannot be inferred from the available evidence; use null for uncertain fields. "
                 "Years belong only in the year field unless they are truly part of the official title. "
                 "Parentheses belong in a title only when they are part of the official title. "
                 "For music, infer the canonical album/work title only; do not include disc counts, catalog numbers, "
-                "label codes, format notes, packaging notes, country/version notes, or brace/bracket metadata. "
+                "label codes, format notes, packaging notes, country/version notes, remaster/limited-edition notes, "
+                "release group tags, or brace/bracket metadata. "
                 "For movies/videos return id, status, confidence, title, year. "
                 "For TV return id, status, confidence, show_title, season_number, episode_number, episode_title, year. "
                 "For music return id, status, confidence, artist, album, title, track, year."
@@ -2606,24 +2613,103 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
     return clean
 
 
+def ai_label_snapshot(item: dict[str, Any] | None) -> dict[str, Any]:
+    if not item:
+        return {}
+    fields = [
+        "title",
+        "year",
+        "show_title",
+        "season_number",
+        "episode_number",
+        "episode_title",
+        "artist",
+        "album",
+        "track",
+        "parent_title",
+        "grandparent_title",
+    ]
+    return {field: item.get(field) for field in fields if item.get(field) not in {None, ""}}
+
+
+def ai_label_path_tail(item: dict[str, Any]) -> str:
+    path = Path(str(item.get("path") or ""))
+    if not path.parts:
+        return str(item.get("path") or "")
+    return "/".join(path.parts[-4:])
+
+
+def ai_label_log_entry(
+    before_item: dict[str, Any],
+    after_item: dict[str, Any] | None,
+    update: dict[str, Any],
+    clean: bool,
+    confident: bool,
+) -> dict[str, Any]:
+    before = ai_label_snapshot(before_item)
+    after = ai_label_snapshot(after_item)
+    changed_fields = sorted(
+        field
+        for field in set(before) | set(after)
+        if before.get(field) != after.get(field)
+    )
+    if clean:
+        status = "updated" if changed_fields else "unchanged"
+    elif not confident:
+        status = "uncertain"
+    else:
+        status = "rejected"
+    return {
+        "id": before_item.get("id"),
+        "kind": before_item.get("kind"),
+        "path": before_item.get("path"),
+        "path_tail": ai_label_path_tail(before_item),
+        "status": status,
+        "confidence": clean_ai_float(update.get("confidence"), 0, 1),
+        "changed_fields": changed_fields,
+        "before": before,
+        "after": after,
+    }
+
+
 def run_ai_label_cleanup(
     conn: sqlite3.Connection,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
     commit: bool = True,
+    force_all: bool = False,
+    include_log: bool = False,
 ) -> dict[str, Any]:
     if not settings.ai_enabled:
         if progress:
             progress("ai_labels", "AI label cleanup skipped; AI is not configured", None, None)
-        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
-    requeued = mark_noisy_clean_labels_dirty(conn)
-    candidates = ai_label_candidates(conn)
+        result = {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+        if include_log:
+            result["ai_label_log"] = []
+        return result
+    requeued = 0 if force_all else mark_noisy_clean_labels_dirty(conn)
+    candidates = ai_label_candidates(conn, force_all=force_all)
     if not candidates:
         if progress:
-            progress("ai_labels", "No noisy labels found for AI cleanup", 0, 0)
-        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0, "ai_label_requeued": requeued, "ai_label_artwork": 0}
+            detail = "No catalog items found for AI cleanup" if force_all else "No noisy labels found for AI cleanup"
+            progress("ai_labels", detail, 0, 0)
+        result = {
+            "ai_labels": 0,
+            "ai_label_batches": 0,
+            "ai_label_errors": 0,
+            "ai_label_requeued": requeued,
+            "ai_label_artwork": 0,
+            "ai_label_changes": 0,
+            "ai_label_uncertain": 0,
+        }
+        if include_log:
+            result["ai_label_log"] = []
+        return result
     updated = 0
+    changes = 0
+    uncertain = 0
     artwork = 0
     errors = 0
+    cleanup_log: list[dict[str, Any]] = []
     batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
     for batch_index, batch in enumerate(batches, start=1):
         processed_before_batch = min((batch_index - 1) * AI_LABEL_BATCH_SIZE, len(candidates))
@@ -2641,13 +2727,42 @@ def run_ai_label_cleanup(
                 media_id = clean_ai_int(label_item.get("id"))
                 if media_id is None or media_id not in by_id:
                     continue
-                if apply_ai_label_update(conn, by_id[media_id], label_item):
+                before_item = by_id[media_id]
+                confident = ai_label_update_is_confident(label_item)
+                clean = apply_ai_label_update(conn, before_item, label_item)
+                row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+                after_item = media_item_to_dict(row) or {}
+                if include_log:
+                    entry = ai_label_log_entry(before_item, after_item, label_item, clean, confident)
+                    cleanup_log.append(entry)
+                    if entry["status"] == "updated":
+                        changes += 1
+                    elif entry["status"] == "uncertain":
+                        uncertain += 1
+                else:
+                    before_snapshot = ai_label_snapshot(before_item)
+                    after_snapshot = ai_label_snapshot(after_item)
+                    if clean and before_snapshot != after_snapshot:
+                        changes += 1
+                    elif not confident:
+                        uncertain += 1
+                if clean:
                     updated += 1
-                    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
-                    if row and fetch_remote_art_for_clean_item(conn, media_item_to_dict(row) or {}):
+                    if row and fetch_remote_art_for_clean_item(conn, after_item):
                         artwork += 1
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors += 1
+            if include_log:
+                cleanup_log.append(
+                    {
+                        "status": "error",
+                        "batch": batch_index,
+                        "message": str(exc),
+                        "ids": [item.get("id") for item in batch],
+                    }
+                )
+        if commit:
+            conn.commit()
         if progress:
             progress(
                 "ai_labels",
@@ -2657,13 +2772,19 @@ def run_ai_label_cleanup(
             )
     if commit:
         conn.commit()
-    return {
+    result = {
         "ai_labels": updated,
         "ai_label_batches": len(batches),
         "ai_label_errors": errors,
         "ai_label_requeued": requeued,
         "ai_label_artwork": artwork,
+        "ai_label_changes": changes,
+        "ai_label_uncertain": uncertain,
+        "ai_label_total": len(candidates),
     }
+    if include_log:
+        result["ai_label_log"] = cleanup_log
+    return result
 
 
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
@@ -3616,9 +3737,6 @@ def run_library_scan(
     if progress:
         progress("starting", "Starting library scan", None, None)
     result: dict[str, Any] = dict(scanner_scan(conn, progress=progress))
-    if progress:
-        progress("ai_labels", "Preparing AI label cleanup", None, None)
-    result.update(run_ai_label_cleanup(conn, progress=progress, commit=False))
     result["new_movies"] = int(
         conn.execute(
             """
@@ -3832,6 +3950,113 @@ def scan_job_status(job_id: str, user: User) -> dict[str, Any]:
         job = dict(SCAN_JOBS.get(job_id) or {})
     if not job:
         raise HTTPException(status_code=404, detail="Scan job not found")
+    return job
+
+
+def metadata_cleanup_job_update(job_id: str, **updates: Any) -> None:
+    with METADATA_CLEANUP_JOB_LOCK:
+        job = METADATA_CLEANUP_JOBS.get(job_id)
+        if not job:
+            return
+        job.update(updates)
+        job["updated_at"] = utcnow()
+
+
+def metadata_cleanup_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
+    def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
+        metadata_cleanup_job_update(
+            job_id,
+            step=step,
+            detail=detail or "",
+            current=current,
+            total=total,
+            status="running",
+        )
+
+    return progress
+
+
+def run_metadata_cleanup_job(job_id: str) -> None:
+    try:
+        progress = metadata_cleanup_job_progress(job_id)
+        progress("ai_labels", "Preparing metadata cleanup", 0, None)
+        with connect(settings.db_path) as cleanup_conn:
+            result = run_ai_label_cleanup(
+                cleanup_conn,
+                progress=progress,
+                commit=True,
+                force_all=True,
+                include_log=True,
+            )
+        metadata_cleanup_job_update(
+            job_id,
+            status="complete",
+            step="complete",
+            detail="Metadata cleanup complete",
+            current=result.get("ai_label_total"),
+            total=result.get("ai_label_total"),
+            result={"status": "ok", **result},
+        )
+    except Exception as exc:  # noqa: BLE001
+        metadata_cleanup_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
+
+
+def active_metadata_cleanup_job_locked() -> dict[str, Any] | None:
+    for job in sorted(METADATA_CLEANUP_JOBS.values(), key=lambda item: str(item.get("created_at") or ""), reverse=True):
+        if job.get("status") in METADATA_CLEANUP_ACTIVE_STATUSES:
+            return dict(job)
+    return None
+
+
+def start_metadata_cleanup_job() -> dict[str, Any]:
+    job_id = secrets.token_urlsafe(12)
+    now = utcnow()
+    with METADATA_CLEANUP_JOB_LOCK:
+        active = active_metadata_cleanup_job_locked()
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "A metadata cleanup is already running.",
+                    "job_id": active.get("id"),
+                    "status": active.get("status"),
+                },
+            )
+        METADATA_CLEANUP_JOBS[job_id] = {
+            "id": job_id,
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued metadata cleanup",
+            "current": None,
+            "total": None,
+            "created_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+        }
+    thread = threading.Thread(
+        target=run_metadata_cleanup_job,
+        args=(job_id,),
+        name=f"home-tv-metadata-cleanup-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "running", "job_id": job_id}
+
+
+@app.post("/api/admin/metadata-cleanup")
+def start_metadata_cleanup(user: User) -> dict[str, Any]:
+    require_admin(user)
+    return start_metadata_cleanup_job()
+
+
+@app.get("/api/admin/metadata-cleanup/jobs/{job_id}")
+def metadata_cleanup_job_status(job_id: str, user: User) -> dict[str, Any]:
+    require_admin(user)
+    with METADATA_CLEANUP_JOB_LOCK:
+        job = dict(METADATA_CLEANUP_JOBS.get(job_id) or {})
+    if not job:
+        raise HTTPException(status_code=404, detail="Metadata cleanup job not found")
     return job
 
 

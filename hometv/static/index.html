@@ -319,6 +319,20 @@
             </label>
             <p id="settings-status" class="subtitle-search-state"></p>
           </section>
+          <section class="dashboard-section settings-panel metadata-cleanup-panel" data-admin-only="true">
+            <div class="section-heading">
+              <div>
+                <h3>Metadata cleanup</h3>
+                <p class="section-subtitle">Run AI cleanup across the current catalog and review every label result.</p>
+              </div>
+            </div>
+            <div class="metadata-cleanup-actions">
+              <button id="metadata-cleanup-run" type="button"><i data-lucide="wand-sparkles"></i><span>Run cleanup</span></button>
+              <p id="metadata-cleanup-status" class="subtitle-search-state"></p>
+            </div>
+            <div id="metadata-cleanup-progress" class="metadata-cleanup-progress hidden" aria-hidden="true"><span></span></div>
+            <div id="metadata-cleanup-log" class="metadata-cleanup-log" aria-live="polite"></div>
+          </section>
           <section class="dashboard-section settings-panel">
             <div class="section-heading">
               <div>

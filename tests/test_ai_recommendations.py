@@ -560,6 +560,43 @@ def test_ai_label_cleanup_does_not_mark_noisy_ai_result_clean(monkeypatch) -> No
         conn.close()
 
 
+def test_ai_label_cleanup_force_all_sends_clean_labels_and_logs(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Quiet Film", 2022)
+    conn.execute(
+        "UPDATE media SET label_dirty = 0, label_cleaned_at = ? WHERE id = ?",
+        ("2026-01-01T00:00:00+00:00", movie_id),
+    )
+    conn.commit()
+    original_ai = set_ai_settings(True)
+
+    def fake_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+        assert [item["id"] for item in items] == [movie_id]
+        return {
+            "items": [
+                {
+                    "id": movie_id,
+                    "status": "clean",
+                    "confidence": 0.95,
+                    "title": "Quiet Film",
+                    "year": 2022,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    try:
+        result = app_module.run_ai_label_cleanup(conn, force_all=True, include_log=True)
+        assert result["ai_labels"] == 1
+        assert result["ai_label_total"] == 1
+        assert result["ai_label_requeued"] == 0
+        assert result["ai_label_log"][0]["status"] == "unchanged"
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_label_cleanup_cleans_noisy_music_album_examples(monkeypatch) -> None:
     conn = memory_db()
     examples = [

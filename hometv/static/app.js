@@ -38,6 +38,10 @@ const state = {
   },
   movieRequests: [],
   libraryScanJobId: null,
+  metadataCleanupJobId: null,
+  metadataCleanupLog: [],
+  metadataCleanupResult: null,
+  metadataCleanupError: "",
   currentPlayback: null,
   selected: null,
   pendingListItem: null,
@@ -621,6 +625,7 @@ function bindEvents() {
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
   el("settings-save-taste").addEventListener("click", saveMovieTaste);
+  el("metadata-cleanup-run").addEventListener("click", runMetadataCleanup);
   el("api-token-form").addEventListener("submit", createApiToken);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
   document.addEventListener("visibilitychange", () => {
@@ -2839,8 +2844,220 @@ function renderSettings() {
   el("settings-music-taste").value = state.settings?.music_taste_description || "";
   el("settings-status").textContent = "";
   renderBrandMark();
+  renderMetadataCleanup();
   renderApiTokens();
   icons();
+}
+
+function renderMetadataCleanup(job = null) {
+  const button = el("metadata-cleanup-run");
+  if (!button) return;
+  const running = Boolean(state.metadataCleanupJobId);
+  const aiEnabled = Boolean(state.settings?.ai_enabled);
+  button.disabled = running || !aiEnabled;
+  button.classList.toggle("is-loading", running);
+  button.innerHTML = running
+    ? '<i data-lucide="loader-circle"></i><span>Cleaning</span>'
+    : '<i data-lucide="wand-sparkles"></i><span>Run cleanup</span>';
+
+  const status = el("metadata-cleanup-status");
+  if (!aiEnabled) {
+    status.textContent = "AI is not configured.";
+  } else if (running) {
+    status.textContent = metadataCleanupProgressDetail(job);
+  } else if (state.metadataCleanupError) {
+    status.textContent = state.metadataCleanupError;
+  } else if (state.metadataCleanupResult) {
+    status.textContent = metadataCleanupSummary(state.metadataCleanupResult);
+  } else {
+    status.textContent = "";
+  }
+  setMetadataCleanupProgress(running ? metadataCleanupProgressPercent(job) : false);
+  renderMetadataCleanupLog();
+  icons();
+}
+
+function setMetadataCleanupProgress(percent) {
+  const progress = el("metadata-cleanup-progress");
+  const fill = progress?.querySelector("span");
+  if (!progress || !fill) return;
+  if (percent === false) {
+    progress.classList.add("hidden");
+    progress.classList.remove("is-indeterminate");
+    fill.style.width = "0%";
+    return;
+  }
+  progress.classList.remove("hidden");
+  if (percent == null || Number.isNaN(Number(percent))) {
+    progress.classList.add("is-indeterminate");
+    fill.style.width = "38%";
+    return;
+  }
+  progress.classList.remove("is-indeterminate");
+  fill.style.width = `${Math.max(0, Math.min(100, Number(percent))).toFixed(1)}%`;
+}
+
+function metadataCleanupProgressPercent(job) {
+  if (!job) return null;
+  if (job.status === "complete") return 100;
+  if (job.status === "error") return false;
+  if (Number(job.total) > 0 && Number(job.current) >= 0) {
+    return Math.min(99, (Number(job.current) / Number(job.total)) * 100);
+  }
+  if (job.status === "queued") return 2;
+  return null;
+}
+
+function metadataCleanupProgressDetail(job) {
+  if (!job) return "Starting cleanup...";
+  const parts = [];
+  if (job.detail) parts.push(job.detail);
+  if (Number(job.total) > 0 && Number(job.current) >= 0) {
+    const current = Math.min(Number(job.current), Number(job.total));
+    parts.push(`${current}/${Number(job.total)} titles`);
+  }
+  return parts.join(" · ") || "Cleaning metadata...";
+}
+
+function metadataCleanupSummary(result) {
+  const parts = [
+    `${formatNumber(result.ai_label_total || 0)} titles checked`,
+    `${formatNumber(result.ai_label_changes || 0)} changed`,
+  ];
+  if (Number(result.ai_label_uncertain || 0) > 0) parts.push(`${formatNumber(result.ai_label_uncertain)} uncertain`);
+  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${formatNumber(result.ai_label_artwork)} posters fetched`);
+  if (Number(result.ai_label_errors || 0) > 0) parts.push(`${formatNumber(result.ai_label_errors)} batches failed`);
+  return parts.join(" · ");
+}
+
+function renderMetadataCleanupLog() {
+  const container = el("metadata-cleanup-log");
+  if (!container) return;
+  const log = state.metadataCleanupLog || [];
+  if (!log.length) {
+    container.innerHTML = state.metadataCleanupResult
+      ? '<div class="metadata-cleanup-empty">No row-level output returned.</div>'
+      : '<div class="metadata-cleanup-empty">No cleanup run yet.</div>';
+    return;
+  }
+  container.innerHTML = log.map(metadataCleanupLogRow).join("");
+}
+
+function metadataCleanupLogRow(entry) {
+  if (entry.status === "error") {
+    return `
+      <article class="metadata-cleanup-row is-error">
+        <span class="metadata-cleanup-status-pill">error</span>
+        <div>
+          <strong>Batch ${escapeHtml(entry.batch || "")}</strong>
+          <small>${escapeHtml(entry.message || "Cleanup batch failed")}</small>
+        </div>
+      </article>
+    `;
+  }
+  const before = metadataCleanupSnapshotLine(entry.before || {});
+  const after = metadataCleanupSnapshotLine(entry.after || {});
+  const status = entry.status || "unknown";
+  const changed = (entry.changed_fields || []).join(", ");
+  const detail = status === "updated"
+    ? `${before} -> ${after}`
+    : status === "unchanged"
+      ? after || before || "No label change"
+      : `${before || "Unclear label"} -> ${after || "Needs review"}`;
+  const meta = [
+    `${metadataCleanupKindLabel(entry.kind)} #${entry.id || ""}`.trim(),
+    entry.path_tail,
+    changed ? `fields: ${changed}` : "",
+  ].filter(Boolean).join(" · ");
+  return `
+    <article class="metadata-cleanup-row is-${escapeHtml(status)}">
+      <span class="metadata-cleanup-status-pill">${escapeHtml(status)}</span>
+      <div>
+        <strong>${escapeHtml(detail)}</strong>
+        <small>${escapeHtml(meta)}</small>
+      </div>
+    </article>
+  `;
+}
+
+function metadataCleanupSnapshotLine(snapshot) {
+  const show = [snapshot.show_title, seasonEpisodeLabel(snapshot), snapshot.episode_title].filter(Boolean).join(" ");
+  if (show) return show;
+  if (snapshot.artist || snapshot.album) {
+    return [snapshot.artist, snapshot.album, snapshot.title].filter(Boolean).join(" - ");
+  }
+  const title = snapshot.title || snapshot.album || "Untitled";
+  return [title, snapshot.year].filter(Boolean).join(" ");
+}
+
+function seasonEpisodeLabel(snapshot) {
+  if (snapshot.season_number == null && snapshot.episode_number == null) return "";
+  const season = snapshot.season_number == null ? 0 : Number(snapshot.season_number);
+  const episode = snapshot.episode_number == null ? 0 : Number(snapshot.episode_number);
+  return `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
+}
+
+function metadataCleanupKindLabel(kind) {
+  return {
+    movie: "Movie",
+    video: "Video",
+    tv: "Episode",
+    music: "Music",
+  }[kind] || "Item";
+}
+
+async function runMetadataCleanup() {
+  if (!isAdmin()) {
+    showToast("Admin access required", "Metadata cleanup is only available to admins.");
+    return;
+  }
+  if (state.metadataCleanupJobId) {
+    showToast("Cleanup already running", "Wait for the current metadata cleanup to finish.", 5200);
+    return;
+  }
+  state.metadataCleanupLog = [];
+  state.metadataCleanupResult = null;
+  state.metadataCleanupError = "";
+  state.metadataCleanupJobId = "pending";
+  renderMetadataCleanup({ status: "queued", detail: "Queued metadata cleanup" });
+  try {
+    const started = await api("/api/admin/metadata-cleanup", { method: "POST" });
+    state.metadataCleanupJobId = started.job_id || null;
+    if (!state.metadataCleanupJobId) throw new Error("Metadata cleanup did not return a job id");
+    const result = await pollMetadataCleanupJob(state.metadataCleanupJobId);
+    state.metadataCleanupResult = result;
+    state.metadataCleanupLog = result.ai_label_log || [];
+    await loadSidebarCounts();
+    if (state.view !== "settings") await loadCurrentView();
+  } catch (error) {
+    const activeJobId = error.status === 409 && error.detail && typeof error.detail === "object" ? error.detail.job_id : null;
+    if (activeJobId) {
+      state.metadataCleanupJobId = activeJobId;
+      try {
+        const result = await pollMetadataCleanupJob(activeJobId);
+        state.metadataCleanupResult = result;
+        state.metadataCleanupLog = result.ai_label_log || [];
+      } catch (pollError) {
+        state.metadataCleanupError = pollError.message;
+      }
+    } else {
+      state.metadataCleanupError = error.message;
+      showToast("Metadata cleanup failed", error.message, 8000);
+    }
+  } finally {
+    state.metadataCleanupJobId = null;
+    renderMetadataCleanup();
+  }
+}
+
+async function pollMetadataCleanupJob(jobId) {
+  while (true) {
+    await sleep(900);
+    const job = await api(`/api/admin/metadata-cleanup/jobs/${encodeURIComponent(jobId)}`);
+    renderMetadataCleanup(job);
+    if (job.status === "complete") return job.result || { status: "ok" };
+    if (job.status === "error") throw new Error(job.error || job.detail || "Metadata cleanup failed");
+  }
 }
 
 function renderApiTokens() {
