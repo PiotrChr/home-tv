@@ -81,7 +81,15 @@ AI_LABEL_NOISE_RE = re.compile(
     r"yts(?:[._-]?(?:am|mx))?|rarbg|eztv|ettv|pmedia|publichd|ctrlhd|sparks|fleet|cakes|ntb|evo|"
     r"1080p|720p|2160p|480p|4k|uhd|hdr|dv|bluray|brrip|bdrip|web(?:-?dl|rip)?|hdtv|dvdrip|"
     r"x264|x265|h264|h265|hevc|avc|aac|dts|flac|remux|proper|repack|extended|unrated|"
-    r"10bit|8bit|16bit|44[._-]?1khz|5[._-]?1|7[._-]?1"
+    r"10bit|8bit|16bit|44[._-]?1khz|5[._-]?1|7[._-]?1|"
+    r"\d+\s*cd|cdm|box\s*set"
+    r")\b",
+    re.I,
+)
+AI_LABEL_BRACKET_NOISE_RE = re.compile(
+    r"\b(?:"
+    r"\d+\s*cd|cdm|cd\s*single|box\s*set|version|selection|fans'? selection|catalog(?:ue)?|"
+    r"epc|legacy|sm|flac|mp3|aac|remaster(?:ed)?|anniversary|deluxe|expanded|bonus"
     r")\b",
     re.I,
 )
@@ -2295,6 +2303,8 @@ def build_ai_label_prompt(items: list[dict[str, Any]]) -> list[dict[str, str]]:
                 "cannot be inferred from the available evidence; use null for uncertain fields. "
                 "Years belong only in the year field unless they are truly part of the official title. "
                 "Parentheses belong in a title only when they are part of the official title. "
+                "For music, infer the canonical album/work title only; do not include disc counts, catalog numbers, "
+                "label codes, format notes, packaging notes, country/version notes, or brace/bracket metadata. "
                 "For movies/videos return id, status, confidence, title, year. "
                 "For TV return id, status, confidence, show_title, season_number, episode_number, episode_title, year. "
                 "For music return id, status, confidence, artist, album, title, track, year."
@@ -2375,6 +2385,8 @@ def ai_label_text_has_release_noise(value: Any) -> bool:
         return False
     if AI_LABEL_MEDIA_EXT_RE.search(text) or AI_LABEL_NOISE_RE.search(text):
         return True
+    if "{" in text or "}" in text:
+        return True
     if re.search(r"\b((?:19|20)\d{2})\b.*\b\1\b", text):
         return True
     if re.search(r"[★☆⭐]", text):
@@ -2383,7 +2395,7 @@ def ai_label_text_has_release_noise(value: Any) -> bool:
         return True
     for bracketed in re.findall(r"[\[(]([^\])]+)[\])]", text):
         content = bracketed.strip()
-        if re.fullmatch(r"(?:19|20)\d{2}", content) or AI_LABEL_NOISE_RE.search(content):
+        if re.fullmatch(r"(?:19|20)\d{2}", content) or AI_LABEL_NOISE_RE.search(content) or AI_LABEL_BRACKET_NOISE_RE.search(content):
             return True
     return False
 

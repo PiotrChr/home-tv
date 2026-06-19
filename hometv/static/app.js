@@ -3827,7 +3827,17 @@ function posterMarkup(item) {
 }
 
 function posterImageMarkup(mediaId, fallback) {
-  return `<img src="/api/media/${mediaId}/art" alt="" loading="lazy" onerror="this.parentElement.querySelector('img')?.remove(); this.parentElement.insertAdjacentHTML('afterbegin', '<i data-lucide=&quot;${fallback}&quot;></i>'); window.lucide && window.lucide.createIcons();" />`;
+  return `<img src="/api/media/${mediaId}/art" alt="" loading="lazy" onerror="handlePosterImageError(this, '${escapeHtml(fallback)}')" />`;
+}
+
+function handlePosterImageError(image, fallback) {
+  const parent = image?.parentElement;
+  if (!parent) return;
+  image.remove();
+  if (!parent.querySelector("svg, i")) {
+    parent.insertAdjacentHTML("afterbegin", `<i data-lucide="${escapeHtml(fallback)}"></i>`);
+  }
+  icons();
 }
 
 function mediaListPayload(item) {

@@ -560,6 +560,90 @@ def test_ai_label_cleanup_does_not_mark_noisy_ai_result_clean(monkeypatch) -> No
         conn.close()
 
 
+def test_ai_label_cleanup_cleans_noisy_music_album_examples(monkeypatch) -> None:
+    conn = memory_db()
+    examples = [
+        (
+            "Ultimate Bach The Essential Masterpieces Box Set (2006) {FLAC}",
+            "Ultimate Bach: The Essential Masterpieces",
+            "Various Artists",
+            2006,
+        ),
+        ("Greatest Hits (2CD) {SM 15188-1 15188-2}", "Greatest Hits", "Example Artist", 1998),
+        (
+            "HIStory Past, Present and Future, Book I (2CD) {EPC 474709 2}",
+            "HIStory: Past, Present and Future, Book I",
+            "Michael Jackson",
+            1995,
+        ),
+        ("King Of Pop (3CD) {EPC 88697356532}", "King of Pop", "Michael Jackson", 2008),
+        (
+            "King Of Pop (Italian Fans' Selection) (2CD) {EPC 88697356382}",
+            "King of Pop",
+            "Michael Jackson",
+            2008,
+        ),
+        ("The Essential (U.S. Version) (2CD) {EPC LEGACY 520422 2}", "The Essential", "Michael Jackson", 2005),
+        ("In The Closet (Australian CDM) {EPC 657934 5}", "In the Closet", "Michael Jackson", 1992),
+    ]
+    expected_by_id: dict[int, tuple[str, str, int]] = {}
+    for index, (noisy_album, clean_album, artist, year) in enumerate(examples, start=1):
+        media_id = add_track(conn, f"Track {index}", artist, noisy_album, year)
+        conn.execute(
+            "UPDATE media SET label_dirty = 0, label_cleaned_at = ? WHERE id = ?",
+            ("2026-01-01T00:00:00+00:00", media_id),
+        )
+        expected_by_id[media_id] = (clean_album, artist, year)
+    conn.commit()
+    original_ai = set_ai_settings(True)
+
+    def fake_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+        ids = {int(item["id"]) for item in items}
+        assert ids == set(expected_by_id)
+        assert all("{" in str(item["album"]) or "CD" in str(item["album"]) for item in items)
+        return {
+            "items": [
+                {
+                    "id": media_id,
+                    "status": "clean",
+                    "confidence": 0.95,
+                    "artist": artist,
+                    "album": clean_album,
+                    "title": f"Track {index}",
+                    "track": index,
+                    "year": year,
+                }
+                for index, (media_id, (clean_album, artist, year)) in enumerate(expected_by_id.items(), start=1)
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        assert result["ai_labels"] == len(examples)
+        assert result["ai_label_requeued"] == len(examples)
+        rows = conn.execute("SELECT * FROM media ORDER BY id").fetchall()
+        assert len(rows) == len(examples)
+        for row in rows:
+            clean_album, _artist, _year = expected_by_id[int(row["id"])]
+            assert row["album"] == clean_album
+            assert row["label_dirty"] == 0
+            assert row["label_cleaned_at"]
+            assert not app_module.ai_label_text_has_release_noise(row["album"])
+
+        def fail_if_called(_items: list[dict[str, Any]]) -> dict[str, Any]:
+            raise AssertionError("cleaned album examples should not be sent again")
+
+        monkeypatch.setattr(app_module, "request_ai_label_batch", fail_if_called)
+        second = app_module.run_ai_label_cleanup(conn)
+        assert second["ai_labels"] == 0
+        assert second["ai_label_requeued"] == 0
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_recommendation_reports_missing_ai_configuration() -> None:
     conn = memory_db()
     original_ai = set_ai_settings(False)
