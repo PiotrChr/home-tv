@@ -72,6 +72,8 @@ def test_friendship_recommendations_and_activity() -> None:
         assert private_profile["user"]["friendship_status"] == "none"
         assert private_profile["activity_visible"] is False
         assert private_profile["activity"] == []
+        assert private_profile["taste_visible"] is False
+        assert private_profile["taste"] is None
 
         request = alice.post(f"/api/users/{bob_user['id']}/friend-request")
         assert request.status_code == 200
@@ -113,9 +115,25 @@ def test_friendship_recommendations_and_activity() -> None:
 
         settings = bob.get("/api/settings").json()
         assert settings["show_activity"] is False
-        updated_settings = bob.patch("/api/settings", json={"show_activity": True})
+        assert settings["show_taste"] is False
+        own_profile = bob.get(f"/api/users/{bob_user['id']}/profile").json()
+        assert own_profile["taste_visible"] is True
+        assert own_profile["taste"]["movie"] == ""
+        updated_settings = bob.patch(
+            "/api/settings",
+            json={
+                "show_activity": True,
+                "show_taste": True,
+                "movie_taste_description": "slow science fiction and careful crime dramas",
+                "music_taste_description": "late night jazz and ambient records",
+            },
+        )
         assert updated_settings.status_code == 200
         assert updated_settings.json()["show_activity"] is True
+        assert updated_settings.json()["show_taste"] is True
+        non_friend_profile = charlie.get(f"/api/users/{bob_user['id']}/profile").json()
+        assert non_friend_profile["taste_visible"] is False
+        assert non_friend_profile["taste"] is None
 
         activity = alice.get("/api/friends/activity").json()["items"]
         assert activity[0]["friend"]["username"] == "bob"
@@ -124,6 +142,9 @@ def test_friendship_recommendations_and_activity() -> None:
         public_profile = alice.get(f"/api/users/{bob_user['id']}/profile").json()
         assert public_profile["activity_visible"] is True
         assert public_profile["activity"][0]["title"] == "Example Movie"
+        assert public_profile["taste_visible"] is True
+        assert public_profile["taste"]["movie"] == "slow science fiction and careful crime dramas"
+        assert public_profile["taste"]["music"] == "late night jazz and ambient records"
         assert public_profile["stats"]["activity_items"] == 1
         own_profile = alice.get(f"/api/users/{alice_user['id']}/profile").json()
         assert own_profile["user"]["friendship_status"] == "self"

@@ -621,6 +621,7 @@ function bindEvents() {
   el("subtitle-search").addEventListener("submit", searchSubtitles);
   el("download-form").addEventListener("submit", createDownload);
   el("settings-show-activity").addEventListener("change", saveUserSettings);
+  el("settings-show-taste").addEventListener("change", saveUserSettings);
   el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
@@ -2766,6 +2767,7 @@ function renderUserProfile(data) {
       <div class="metric"><strong>${escapeHtml(formatNumber(stats.activity_items || 0))}</strong><span>Activity items</span></div>
       <div class="metric"><strong>${escapeHtml(formatNumber(stats.lists || 0))}</strong><span>Lists</span></div>
     </div>
+    ${profileTasteSection(data)}
     <section class="dashboard-section">
       <div class="section-heading">
         <div>
@@ -2799,6 +2801,40 @@ function profileActivitySummary(data) {
   if (!data.activity_visible) return "Private unless this friend enables activity sharing.";
   const count = data.activity?.length || 0;
   return count ? `${pluralize(count, "recent item")}` : "No shared activity yet.";
+}
+
+function profileTasteSection(data) {
+  if (!data.taste_visible) return "";
+  const taste = data.taste || {};
+  const items = [
+    ["Movie and series taste", taste.movie],
+    ["Music taste", taste.music],
+  ].filter(([, value]) => String(value || "").trim());
+  if (!items.length) {
+    return `
+      <section class="dashboard-section profile-taste">
+        <div class="section-heading">
+          <h3>Taste</h3>
+        </div>
+        <p class="section-subtitle">No taste notes yet.</p>
+      </section>
+    `;
+  }
+  return `
+    <section class="dashboard-section profile-taste">
+      <div class="section-heading">
+        <h3>Taste</h3>
+      </div>
+      <div class="profile-taste-grid">
+        ${items.map(([label, value]) => `
+          <article>
+            <strong>${escapeHtml(label)}</strong>
+            <p>${escapeHtml(value)}</p>
+          </article>
+        `).join("")}
+      </div>
+    </section>
+  `;
 }
 
 function profileActivityEmptyText(data) {
@@ -2839,6 +2875,7 @@ function renderSettings() {
   el("settings-username").textContent = state.user?.username || "Profile";
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
+  el("settings-show-taste").checked = Boolean(state.settings?.show_taste);
   el("settings-ai-taste-row").classList.toggle("hidden", !state.settings?.ai_enabled);
   el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
   el("settings-music-taste").value = state.settings?.music_taste_description || "";
@@ -2940,7 +2977,33 @@ function renderMetadataCleanupLog() {
       : '<div class="metadata-cleanup-empty">No cleanup run yet.</div>';
     return;
   }
-  container.innerHTML = log.map(metadataCleanupLogRow).join("");
+  container.innerHTML = `${metadataCleanupErrorSummary(log)}${log.map(metadataCleanupLogRow).join("")}`;
+}
+
+function metadataCleanupErrorSummary(log) {
+  const errors = log.filter((entry) => entry.status === "error");
+  if (!errors.length) return "";
+  const grouped = new Map();
+  for (const entry of errors) {
+    const key = entry.message || "Cleanup batch failed";
+    const group = grouped.get(key) || { message: key, count: 0, batches: [] };
+    group.count += 1;
+    group.batches.push(entry.batch);
+    grouped.set(key, group);
+  }
+  const rows = [...grouped.values()].map((group) => `
+    <li>
+      <strong>${escapeHtml(pluralize(group.count, "batch", "batches"))}</strong>
+      <span>${escapeHtml(group.message)}</span>
+      <small>${escapeHtml(group.batches.filter(Boolean).slice(0, 12).join(", "))}</small>
+    </li>
+  `).join("");
+  return `
+    <details class="metadata-cleanup-error-summary">
+      <summary>${escapeHtml(pluralize(errors.length, "batch failure"))}</summary>
+      <ul>${rows}</ul>
+    </details>
+  `;
 }
 
 function metadataCleanupLogRow(entry) {
@@ -2951,6 +3014,7 @@ function metadataCleanupLogRow(entry) {
         <div>
           <strong>Batch ${escapeHtml(entry.batch || "")}</strong>
           <small>${escapeHtml(entry.message || "Cleanup batch failed")}</small>
+          ${metadataCleanupErrorDetails(entry)}
         </div>
       </article>
     `;
@@ -2978,6 +3042,41 @@ function metadataCleanupLogRow(entry) {
       </div>
     </article>
   `;
+}
+
+function metadataCleanupErrorDetails(entry) {
+  const ids = (entry.ids || []).filter((id) => id != null);
+  const details = entry.details || [];
+  const samples = entry.samples || [];
+  const detailRows = [
+    entry.error_type ? ["Type", entry.error_type] : null,
+    entry.item_count ? ["Items", formatNumber(entry.item_count)] : null,
+    ids.length ? ["IDs", `${ids.slice(0, 32).join(", ")}${ids.length > 32 ? `, +${ids.length - 32} more` : ""}`] : null,
+  ].filter(Boolean);
+  const messages = details.length ? details : [entry.message || "Cleanup batch failed"];
+  return `
+    <details class="metadata-cleanup-error-details">
+      <summary>Details</summary>
+      <dl>
+        ${detailRows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}
+      </dl>
+      <ul class="metadata-cleanup-error-messages">
+        ${messages.map((message) => `<li>${escapeHtml(message)}</li>`).join("")}
+      </ul>
+      ${samples.length ? `
+        <div class="metadata-cleanup-error-samples">
+          <strong>Sample items</strong>
+          <ul>${samples.map((sample) => `<li>${metadataCleanupSampleLine(sample)}</li>`).join("")}</ul>
+        </div>
+      ` : ""}
+    </details>
+  `;
+}
+
+function metadataCleanupSampleLine(sample) {
+  const label = [sample.artist, sample.album || sample.show_title, sample.title].filter(Boolean).join(" - ") || sample.path_tail || `Item ${sample.id || ""}`;
+  const meta = [sample.kind, sample.id ? `#${sample.id}` : "", sample.path_tail].filter(Boolean).join(" · ");
+  return `<span>${escapeHtml(label)}</span><small>${escapeHtml(meta)}</small>`;
 }
 
 function metadataCleanupSnapshotLine(snapshot) {
@@ -3054,8 +3153,13 @@ async function pollMetadataCleanupJob(jobId) {
   while (true) {
     await sleep(900);
     const job = await api(`/api/admin/metadata-cleanup/jobs/${encodeURIComponent(jobId)}`);
+    if (Array.isArray(job.log)) state.metadataCleanupLog = job.log;
+    if (job.summary) state.metadataCleanupResult = job.summary;
     renderMetadataCleanup(job);
-    if (job.status === "complete") return job.result || { status: "ok" };
+    if (job.status === "complete") {
+      if (job.result?.ai_label_log) state.metadataCleanupLog = job.result.ai_label_log;
+      return job.result || { status: "ok" };
+    }
     if (job.status === "error") throw new Error(job.error || job.detail || "Metadata cleanup failed");
   }
 }
@@ -3503,16 +3607,19 @@ function metricLabel(value) {
 
 async function saveUserSettings(event) {
   const checkbox = event.target;
+  const field = checkbox.id === "settings-show-taste" ? "show_taste" : "show_activity";
+  const enabledText = field === "show_taste" ? "Taste sharing is on." : "Activity sharing is on.";
+  const disabledText = field === "show_taste" ? "Taste sharing is off." : "Activity sharing is off.";
   checkbox.disabled = true;
   el("settings-status").textContent = "Saving...";
   try {
     state.settings = await api("/api/settings", {
       method: "PATCH",
-      body: JSON.stringify({ show_activity: checkbox.checked }),
+      body: JSON.stringify({ [field]: checkbox.checked }),
     });
     renderSettings();
     el("settings-status").textContent = "Saved";
-    showToast("Settings saved", state.settings.show_activity ? "Activity sharing is on." : "Activity sharing is off.");
+    showToast("Settings saved", checkbox.checked ? enabledText : disabledText);
   } catch (error) {
     checkbox.checked = !checkbox.checked;
     el("settings-status").textContent = error.message;

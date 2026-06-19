@@ -233,12 +233,80 @@ def test_metadata_cleanup_job_processes_all_rows_and_returns_log(tmp_path, monke
         assert job["status"] == "complete"
         assert job["result"]["ai_label_total"] == 1
         assert job["result"]["ai_label_changes"] == 1
+        assert job["log"][0]["status"] == "updated"
         assert job["result"]["ai_label_log"][0]["status"] == "updated"
         with connect(test_settings.db_path) as conn:
             row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
         assert row["album"] == "The Studio Albums 1978-1991"
         assert row["title"] == "Down to the Waterline"
         assert row["label_dirty"] == 0
+    finally:
+        with app_module.METADATA_CLEANUP_JOB_LOCK:
+            app_module.METADATA_CLEANUP_JOBS.clear()
+
+
+def test_metadata_cleanup_job_records_detailed_batch_errors(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        ai_api_url="https://ai.example.test",
+        ai_api_key="test-key",
+        ai_api_model="test-model",
+    )
+    init_db(test_settings)
+    with connect(test_settings.db_path) as conn:
+        media_id = upsert_media(
+            conn,
+            {
+                "path": "/movies/noisy-release.2024.1080p.mkv",
+                "title": "Noisy Release 2024 1080p",
+                "sort_title": "noisy release 2024 1080p",
+                "kind": "movie",
+                "library": "Movies",
+                "container": "mkv",
+                "mime_type": "video/x-matroska",
+                "size_bytes": 10,
+                "year": 2024,
+                "source": "scan",
+            },
+        )
+
+    def fake_label_batch(_items):
+        raise RuntimeError("AI provider returned invalid JSON")
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    with app_module.METADATA_CLEANUP_JOB_LOCK:
+        app_module.METADATA_CLEANUP_JOBS.clear()
+        app_module.METADATA_CLEANUP_JOBS["job"] = {
+            "id": "job",
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued metadata cleanup",
+            "current": None,
+            "total": None,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+            "log": [],
+            "summary": None,
+        }
+    try:
+        app_module.run_metadata_cleanup_job("job")
+        job = app_module.METADATA_CLEANUP_JOBS["job"]
+        assert job["status"] == "complete"
+        assert job["summary"]["ai_label_errors"] == 1
+        assert job["result"]["ai_label_errors"] == 1
+        assert job["log"][0]["status"] == "error"
+        assert job["log"][0]["error_type"] == "RuntimeError"
+        assert "invalid JSON" in job["log"][0]["message"]
+        assert job["log"][0]["ids"] == [media_id]
+        assert job["log"][0]["samples"][0]["id"] == media_id
     finally:
         with app_module.METADATA_CLEANUP_JOB_LOCK:
             app_module.METADATA_CLEANUP_JOBS.clear()

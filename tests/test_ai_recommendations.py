@@ -597,6 +597,38 @@ def test_ai_label_cleanup_force_all_sends_clean_labels_and_logs(monkeypatch) -> 
         conn.close()
 
 
+def test_ai_label_cleanup_streams_batch_error_details(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Broken AI Movie", 2024)
+    original_ai = set_ai_settings(True)
+    events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    def fake_label_batch(_items: list[dict[str, Any]]) -> dict[str, Any]:
+        raise RuntimeError("provider rejected cleanup payload")
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    try:
+        result = app_module.run_ai_label_cleanup(
+            conn,
+            force_all=True,
+            include_log=True,
+            log_callback=lambda entry, summary: events.append((entry, dict(summary))),
+        )
+        assert result["ai_label_errors"] == 1
+        assert len(events) == 1
+        entry, summary = events[0]
+        assert entry["status"] == "error"
+        assert entry["error_type"] == "RuntimeError"
+        assert "provider rejected cleanup payload" in entry["message"]
+        assert entry["item_count"] == 1
+        assert entry["ids"] == [movie_id]
+        assert entry["samples"][0]["id"] == movie_id
+        assert summary["ai_label_errors"] == 1
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_label_cleanup_cleans_noisy_music_album_examples(monkeypatch) -> None:
     conn = memory_db()
     examples = [

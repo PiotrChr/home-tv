@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS user_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   show_activity INTEGER NOT NULL DEFAULT 0,
+  show_taste INTEGER NOT NULL DEFAULT 0,
   avatar_path TEXT,
   movie_taste_description TEXT,
   music_taste_description TEXT,
@@ -325,6 +326,7 @@ MEDIA_COLUMN_DEFINITIONS = {
 }
 
 USER_SETTINGS_COLUMN_DEFINITIONS = {
+    "show_taste": "INTEGER NOT NULL DEFAULT 0",
     "avatar_path": "TEXT",
     "movie_taste_description": "TEXT",
     "music_taste_description": "TEXT",

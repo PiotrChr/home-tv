@@ -1707,6 +1707,36 @@ nav {
   gap: 12px;
 }
 
+.profile-taste {
+  margin-bottom: 12px;
+}
+
+.profile-taste-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.profile-taste-grid article {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 12px;
+}
+
+.profile-taste-grid strong,
+.profile-taste-grid p {
+  display: block;
+  margin: 0;
+}
+
+.profile-taste-grid p {
+  color: var(--muted);
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .settings-panel {
   max-width: 720px;
 }
@@ -1908,6 +1938,89 @@ nav {
 .metadata-cleanup-row.is-error .metadata-cleanup-status-pill {
   color: #ff9b9b;
   border-color: rgba(255, 155, 155, 0.42);
+}
+
+.metadata-cleanup-error-summary,
+.metadata-cleanup-error-details {
+  border: 1px solid rgba(255, 155, 155, 0.3);
+  border-radius: 8px;
+  background: rgba(255, 155, 155, 0.05);
+}
+
+.metadata-cleanup-error-summary {
+  padding: 10px 12px;
+}
+
+.metadata-cleanup-error-details {
+  margin-top: 8px;
+  padding: 8px 10px;
+}
+
+.metadata-cleanup-error-summary summary,
+.metadata-cleanup-error-details summary {
+  cursor: pointer;
+  color: #ffb0b0;
+  font-weight: 700;
+}
+
+.metadata-cleanup-error-summary ul,
+.metadata-cleanup-error-details ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.metadata-cleanup-error-summary li,
+.metadata-cleanup-error-samples li {
+  display: grid;
+  gap: 3px;
+}
+
+.metadata-cleanup-error-summary li strong,
+.metadata-cleanup-error-summary li span,
+.metadata-cleanup-error-summary li small,
+.metadata-cleanup-error-samples strong,
+.metadata-cleanup-error-samples span,
+.metadata-cleanup-error-samples small {
+  display: block;
+}
+
+.metadata-cleanup-error-summary li span,
+.metadata-cleanup-error-messages li,
+.metadata-cleanup-error-samples span {
+  overflow-wrap: anywhere;
+}
+
+.metadata-cleanup-error-details dl {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.metadata-cleanup-error-details dl div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.metadata-cleanup-error-details dt,
+.metadata-cleanup-error-details dd {
+  margin: 0;
+}
+
+.metadata-cleanup-error-details dt {
+  color: var(--muted);
+}
+
+.metadata-cleanup-error-details dd,
+.metadata-cleanup-error-messages li {
+  overflow-wrap: anywhere;
+}
+
+.metadata-cleanup-error-samples {
+  margin-top: 10px;
 }
 
 .ai-recommend-result {
@@ -4229,6 +4342,10 @@ video {
   }
 
   .profile-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .profile-taste-grid {
     grid-template-columns: 1fr;
   }
 

@@ -158,6 +158,7 @@ class MediaTagsRequest(BaseModel):
 
 class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
+    show_taste: bool | None = None
     movie_taste_description: str | None = Field(default=None, max_length=2000)
     music_taste_description: str | None = Field(default=None, max_length=2000)
 
@@ -419,8 +420,8 @@ def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
     now = utcnow()
     conn.execute(
         """
-        INSERT OR IGNORE INTO user_settings (user_id, show_activity, avatar_path, created_at, updated_at)
-        VALUES (?, 0, NULL, ?, ?)
+        INSERT OR IGNORE INTO user_settings (user_id, show_activity, show_taste, avatar_path, created_at, updated_at)
+        VALUES (?, 0, 0, NULL, ?, ?)
         """,
         (user_id, now, now),
     )
@@ -442,6 +443,7 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     return {
         "show_activity": bool(data.get("show_activity")),
+        "show_taste": bool(data.get("show_taste")),
         "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
         "movie_taste_description": data.get("movie_taste_description") or "",
         "music_taste_description": data.get("music_taste_description") or "",
@@ -1834,12 +1836,34 @@ async def request_ai_recommendation(messages: list[dict[str, str]]) -> dict[str,
                 "temperature": 0.7,
             },
         )
-        response.raise_for_status()
-        payload = response.json()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(ai_response_error_message(exc.response)) from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ValueError(f"AI response envelope was not JSON: {ai_response_body_excerpt(response)}") from exc
     content = payload.get("choices", [{}])[0].get("message", {}).get("content")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("AI response was empty")
     return parse_ai_json(content)
+
+
+def ai_response_error_message(response: httpx.Response) -> str:
+    body = ai_response_body_excerpt(response)
+    return f"AI request failed with HTTP {response.status_code}: {body or response.reason_phrase}"
+
+
+def ai_response_body_excerpt(response: httpx.Response) -> str:
+    try:
+        body = json.dumps(response.json(), ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        body = response.text
+    body = " ".join(str(body or "").split())
+    if len(body) > 1600:
+        body = f"{body[:1600]}..."
+    return body
 
 
 def ai_configuration_error() -> str:
@@ -2672,12 +2696,53 @@ def ai_label_log_entry(
     }
 
 
+def exception_chain_messages(exc: BaseException) -> list[str]:
+    messages: list[str] = []
+    current: BaseException | None = exc
+    while current:
+        text = str(current).strip() or current.__class__.__name__
+        label = current.__class__.__name__
+        message = text if text.startswith(label) else f"{label}: {text}"
+        if message not in messages:
+            messages.append(message)
+        current = current.__cause__ or current.__context__
+    return messages
+
+
+def ai_label_batch_sample(item: dict[str, Any]) -> dict[str, Any]:
+    current = ai_label_input(item).get("current") or {}
+    return {
+        "id": item.get("id"),
+        "kind": item.get("kind"),
+        "path_tail": ai_label_path_tail(item),
+        "title": current.get("title"),
+        "artist": current.get("artist"),
+        "album": current.get("album"),
+        "show_title": current.get("show_title"),
+    }
+
+
+def ai_label_error_log_entry(batch_index: int, batch: list[dict[str, Any]], exc: BaseException) -> dict[str, Any]:
+    messages = exception_chain_messages(exc)
+    return {
+        "status": "error",
+        "batch": batch_index,
+        "message": messages[0] if messages else "Cleanup batch failed",
+        "details": messages,
+        "error_type": exc.__class__.__name__,
+        "item_count": len(batch),
+        "ids": [item.get("id") for item in batch],
+        "samples": [ai_label_batch_sample(item) for item in batch[:8]],
+    }
+
+
 def run_ai_label_cleanup(
     conn: sqlite3.Connection,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
     commit: bool = True,
     force_all: bool = False,
     include_log: bool = False,
+    log_callback: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if not settings.ai_enabled:
         if progress:
@@ -2711,6 +2776,25 @@ def run_ai_label_cleanup(
     errors = 0
     cleanup_log: list[dict[str, Any]] = []
     batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
+
+    def summary() -> dict[str, Any]:
+        return {
+            "ai_labels": updated,
+            "ai_label_batches": len(batches),
+            "ai_label_errors": errors,
+            "ai_label_requeued": requeued,
+            "ai_label_artwork": artwork,
+            "ai_label_changes": changes,
+            "ai_label_uncertain": uncertain,
+            "ai_label_total": len(candidates),
+        }
+
+    def append_log_entry(entry: dict[str, Any]) -> None:
+        if include_log:
+            cleanup_log.append(entry)
+        if log_callback:
+            log_callback(entry, summary())
+
     for batch_index, batch in enumerate(batches, start=1):
         processed_before_batch = min((batch_index - 1) * AI_LABEL_BATCH_SIZE, len(candidates))
         if progress:
@@ -2732,9 +2816,9 @@ def run_ai_label_cleanup(
                 clean = apply_ai_label_update(conn, before_item, label_item)
                 row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
                 after_item = media_item_to_dict(row) or {}
+                entry: dict[str, Any] | None = None
                 if include_log:
                     entry = ai_label_log_entry(before_item, after_item, label_item, clean, confident)
-                    cleanup_log.append(entry)
                     if entry["status"] == "updated":
                         changes += 1
                     elif entry["status"] == "uncertain":
@@ -2750,17 +2834,11 @@ def run_ai_label_cleanup(
                     updated += 1
                     if row and fetch_remote_art_for_clean_item(conn, after_item):
                         artwork += 1
+                if entry:
+                    append_log_entry(entry)
         except Exception as exc:  # noqa: BLE001
             errors += 1
-            if include_log:
-                cleanup_log.append(
-                    {
-                        "status": "error",
-                        "batch": batch_index,
-                        "message": str(exc),
-                        "ids": [item.get("id") for item in batch],
-                    }
-                )
+            append_log_entry(ai_label_error_log_entry(batch_index, batch, exc))
         if commit:
             conn.commit()
         if progress:
@@ -2772,16 +2850,7 @@ def run_ai_label_cleanup(
             )
     if commit:
         conn.commit()
-    result = {
-        "ai_labels": updated,
-        "ai_label_batches": len(batches),
-        "ai_label_errors": errors,
-        "ai_label_requeued": requeued,
-        "ai_label_artwork": artwork,
-        "ai_label_changes": changes,
-        "ai_label_uncertain": uncertain,
-        "ai_label_total": len(candidates),
-    }
+    result = summary()
     if include_log:
         result["ai_label_log"] = cleanup_log
     return result
@@ -3030,6 +3099,9 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     if payload.show_activity is not None:
         updates.append("show_activity = ?")
         values.append(int(payload.show_activity))
+    if payload.show_taste is not None:
+        updates.append("show_taste = ?")
+        values.append(int(payload.show_taste))
     if payload.movie_taste_description is not None:
         updates.append("movie_taste_description = ?")
         values.append(payload.movie_taste_description.strip()[:2000])
@@ -3266,6 +3338,9 @@ def user_profile(
     can_view_activity = target_user_id == viewer_id or (
         are_friends(conn, viewer_id, target_user_id) and bool(settings_row["show_activity"])
     )
+    can_view_taste = target_user_id == viewer_id or (
+        are_friends(conn, viewer_id, target_user_id) and bool(settings_row["show_taste"])
+    )
     return {
         "user": profile_user,
         "stats": {
@@ -3275,6 +3350,13 @@ def user_profile(
         },
         "activity_visible": can_view_activity,
         "activity": user_activity_items(conn, target_user_id, limit) if can_view_activity else [],
+        "taste_visible": can_view_taste,
+        "taste": {
+            "movie": settings_row["movie_taste_description"] or "",
+            "music": settings_row["music_taste_description"] or "",
+        }
+        if can_view_taste
+        else None,
     }
 
 
@@ -3962,6 +4044,18 @@ def metadata_cleanup_job_update(job_id: str, **updates: Any) -> None:
         job["updated_at"] = utcnow()
 
 
+def metadata_cleanup_job_append_log(job_id: str, entry: dict[str, Any], summary: dict[str, Any]) -> None:
+    with METADATA_CLEANUP_JOB_LOCK:
+        job = METADATA_CLEANUP_JOBS.get(job_id)
+        if not job:
+            return
+        log = list(job.get("log") or [])
+        log.append(entry)
+        job["log"] = log
+        job["summary"] = summary
+        job["updated_at"] = utcnow()
+
+
 def metadata_cleanup_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
     def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
         metadata_cleanup_job_update(
@@ -3980,6 +4074,10 @@ def run_metadata_cleanup_job(job_id: str) -> None:
     try:
         progress = metadata_cleanup_job_progress(job_id)
         progress("ai_labels", "Preparing metadata cleanup", 0, None)
+
+        def log_callback(entry: dict[str, Any], summary: dict[str, Any]) -> None:
+            metadata_cleanup_job_append_log(job_id, entry, summary)
+
         with connect(settings.db_path) as cleanup_conn:
             result = run_ai_label_cleanup(
                 cleanup_conn,
@@ -3987,6 +4085,7 @@ def run_metadata_cleanup_job(job_id: str) -> None:
                 commit=True,
                 force_all=True,
                 include_log=True,
+                log_callback=log_callback,
             )
         metadata_cleanup_job_update(
             job_id,
@@ -3996,6 +4095,8 @@ def run_metadata_cleanup_job(job_id: str) -> None:
             current=result.get("ai_label_total"),
             total=result.get("ai_label_total"),
             result={"status": "ok", **result},
+            log=result.get("ai_label_log") or [],
+            summary=result,
         )
     except Exception as exc:  # noqa: BLE001
         metadata_cleanup_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
@@ -4033,6 +4134,8 @@ def start_metadata_cleanup_job() -> dict[str, Any]:
             "updated_at": now,
             "result": None,
             "error": None,
+            "log": [],
+            "summary": None,
         }
     thread = threading.Thread(
         target=run_metadata_cleanup_job,
