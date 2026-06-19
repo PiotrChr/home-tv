@@ -4142,6 +4142,7 @@ function ratingTooltip(rating) {
 
 function movieTechnicalRows(item, subtitles) {
   const rows = [];
+  if (item.id) rows.push(["ID", `#${item.id}`]);
   if (item.height) rows.push(["Video", `${item.height}p${item.container ? ` (${String(item.container).toUpperCase()})` : ""}`]);
   else if (item.container) rows.push(["Video", String(item.container).toUpperCase()]);
   if (item.size_bytes) rows.push(["File", formatBytes(item.size_bytes)]);
@@ -4872,6 +4873,7 @@ async function openPlayer(id, options = {}) {
 function renderMetadata(item) {
   const panel = el("metadata-panel");
   const rows = [];
+  if (item.id) rows.push(["ID", `#${item.id}`]);
   if (item.originally_available_at) rows.push(["Released", item.originally_available_at]);
   if (item.studio) rows.push(["Studio", item.studio]);
   if (item.content_rating) rows.push(["Rated", item.content_rating]);
