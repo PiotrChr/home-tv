@@ -151,3 +151,42 @@ def test_friendship_recommendations_and_activity() -> None:
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_taste_descriptions_accept_longer_notes() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "listener", "password": "correct horse battery staple"},
+        ).status_code == 200
+        long_movie_taste = "m" * app_module.TASTE_DESCRIPTION_MAX_LENGTH
+        long_music_taste = "u" * app_module.TASTE_DESCRIPTION_MAX_LENGTH
+        response = client.patch(
+            "/api/settings",
+            json={
+                "movie_taste_description": long_movie_taste,
+                "music_taste_description": long_music_taste,
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["movie_taste_description"] == long_movie_taste
+        assert body["music_taste_description"] == long_music_taste
+
+        too_long = client.patch(
+            "/api/settings",
+            json={"movie_taste_description": "x" * (app_module.TASTE_DESCRIPTION_MAX_LENGTH + 1)},
+        )
+        assert too_long.status_code == 422
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

@@ -30,6 +30,10 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert client.get("/api/downloads").status_code == 403
         assert client.post("/api/libraries/scan").status_code == 403
         assert client.post("/api/admin/metadata-cleanup").status_code == 403
+        assert client.post("/api/admin/metadata-cleanup/media/1").status_code == 403
+        assert client.post("/api/admin/metadata-cleanup/batch", json={"media_ids": [1]}).status_code == 403
+        assert client.get("/api/admin/catalog").status_code == 403
+        assert client.get("/api/admin/catalog/search", params={"q": "matrix"}).status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
         assert client.get("/api/admin/movie-requests").status_code == 403
 
@@ -310,6 +314,222 @@ def test_metadata_cleanup_job_records_detailed_batch_errors(tmp_path, monkeypatc
     finally:
         with app_module.METADATA_CLEANUP_JOB_LOCK:
             app_module.METADATA_CLEANUP_JOBS.clear()
+
+
+def test_metadata_cleanup_media_endpoint_can_preview_and_apply(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        ai_api_url="https://ai.example.test",
+        ai_api_key="test-key",
+        ai_api_model="test-model",
+    )
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/2001.A.Space.Odyssey.1968.1080p.BluRay.x264-[YTS.AM].mkv",
+            "title": "2001.A.Space.Odyssey.1968.1080p.BluRay.x264-[YTS.AM]",
+            "sort_title": "2001 a space odyssey 1968 1080p bluray x264 yts am",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "year": 1968,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    def fake_label_batch(items):
+        assert [item["id"] for item in items] == [media_id]
+        assert "YTS.AM" in items[0]["title"]
+        return {
+            "items": [
+                {
+                    "id": media_id,
+                    "status": "clean",
+                    "confidence": 0.99,
+                    "title": "2001: A Space Odyssey",
+                    "year": 1968,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+
+        preview = client.post(f"/api/admin/metadata-cleanup/media/{media_id}")
+        assert preview.status_code == 200
+        preview_body = preview.json()
+        assert preview_body["apply"] is False
+        assert preview_body["elapsed_ms"] >= 0
+        assert preview_body["summary"]["ai_label_suggestions"] == 1
+        assert preview_body["log"][0]["status"] == "suggested"
+        assert preview_body["log"][0]["suggested"]["title"] == "2001: A Space Odyssey"
+        assert preview_body["ai_payload"]["items"][0]["title"] == "2001: A Space Odyssey"
+        row = conn.execute("SELECT title FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert row["title"].startswith("2001.A.Space.Odyssey")
+
+        applied = client.post(f"/api/admin/metadata-cleanup/media/{media_id}?apply=true")
+        assert applied.status_code == 200
+        applied_body = applied.json()
+        assert applied_body["apply"] is True
+        assert applied_body["summary"]["ai_labels"] == 1
+        assert applied_body["summary"]["ai_label_changes"] == 1
+        assert applied_body["items"][0]["title"] == "2001: A Space Odyssey"
+        row = conn.execute("SELECT title, label_dirty FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert row["title"] == "2001: A Space Odyssey"
+        assert row["label_dirty"] == 0
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_metadata_cleanup_batch_endpoint_reports_missing_ids_and_errors(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        ai_api_url="https://ai.example.test",
+        ai_api_key="test-key",
+        ai_api_model="test-model",
+    )
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/noisy.2024.1080p.mkv",
+            "title": "Noisy 2024 1080p",
+            "sort_title": "noisy 2024 1080p",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    def fake_label_batch(_items):
+        raise TimeoutError("provider read timed out")
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+        response = client.post("/api/admin/metadata-cleanup/batch", json={"media_ids": [media_id, 9999]})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "error"
+        assert body["found"] == 1
+        assert body["missing_ids"] == [9999]
+        assert body["summary"]["ai_label_errors"] == 1
+        assert body["log"][0]["error_type"] == "TimeoutError"
+        assert body["log"][0]["ids"] == [media_id]
+        assert "timed out" in body["log"][0]["message"]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_admin_catalog_json_is_paginated_and_can_return_ai_label_inputs() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    first_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/first.mkv",
+            "title": "First Movie",
+            "sort_title": "first movie",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    upsert_media(
+        conn,
+        {
+            "path": "/music/artist/album/01.flac",
+            "title": "Track One",
+            "sort_title": "artist album 001 track one",
+            "kind": "music",
+            "library": "Music",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 10,
+            "artist": "Artist",
+            "album": "Album",
+            "track": 1,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+        body = client.get("/api/admin/catalog", params={"limit": 1, "offset": 0, "ai_label_input": True}).json()
+        assert body["total"] == 2
+        assert body["offset"] == 0
+        assert body["limit"] == 1
+        assert body["next_offset"] == 1
+        assert body["items"][0]["media"]["id"] == first_id
+        assert body["items"][0]["ai_label_input"]["id"] == first_id
+
+        alias_body = client.get("/api/admin/catalog-json", params={"limit": 10, "kind": "music"}).json()
+        assert alias_body["total"] == 1
+        assert alias_body["items"][0]["kind"] == "music"
+
+        search_body = client.get("/api/admin/catalog/search", params={"q": "artist", "kind": "music"}).json()
+        assert search_body["total"] == 1
+        assert search_body["items"][0]["album"] == "Album"
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
 
 
 def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:

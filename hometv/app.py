@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -79,6 +80,7 @@ METADATA_CLEANUP_JOBS: dict[str, dict[str, Any]] = {}
 METADATA_CLEANUP_JOB_LOCK = threading.Lock()
 METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
 AI_LABEL_BATCH_SIZE = 128
+TASTE_DESCRIPTION_MAX_LENGTH = 6000
 AI_LABEL_NOISE_RE = re.compile(
     r"\b(?:"
     r"yts(?:[._-]?(?:am|mx))?|rarbg|eztv|ettv|pmedia|publichd|ctrlhd|sparks|fleet|cakes|ntb|evo|"
@@ -159,8 +161,8 @@ class MediaTagsRequest(BaseModel):
 class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
     show_taste: bool | None = None
-    movie_taste_description: str | None = Field(default=None, max_length=2000)
-    music_taste_description: str | None = Field(default=None, max_length=2000)
+    movie_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
+    music_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
 
 
 class ApiTokenCreateRequest(BaseModel):
@@ -206,6 +208,11 @@ class AiListCommitRequest(BaseModel):
     media_kind: str = Field(default="music", max_length=24)
     media_ids: list[int] = Field(min_length=1, max_length=100)
     temporary: bool = False
+
+
+class AiLabelCleanupBatchRequest(BaseModel):
+    media_ids: list[int] = Field(min_length=1, max_length=256)
+    apply: bool = False
 
 
 class NotificationStatusRequest(BaseModel):
@@ -2736,6 +2743,187 @@ def ai_label_error_log_entry(batch_index: int, batch: list[dict[str, Any]], exc:
     }
 
 
+def normalized_media_ids(media_ids: list[int]) -> list[int]:
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for value in media_ids:
+        media_id = clean_ai_int(value, 1)
+        if media_id is None or media_id in seen:
+            continue
+        normalized.append(media_id)
+        seen.add(media_id)
+    return normalized
+
+
+def media_items_by_ids(conn: sqlite3.Connection, media_ids: list[int]) -> tuple[list[dict[str, Any]], list[int]]:
+    ids = normalized_media_ids(media_ids)
+    if not ids:
+        return [], []
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(f"SELECT * FROM media WHERE id IN ({placeholders})", ids).fetchall()
+    items_by_id = {
+        int(item["id"]): item
+        for item in media_rows_to_dicts(rows)
+        if item.get("id") is not None
+    }
+    return [items_by_id[media_id] for media_id in ids if media_id in items_by_id], ids
+
+
+def ai_label_suggestion_snapshot(update: dict[str, Any]) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for field in ["title", "show_title", "episode_title", "artist", "album", "parent_title", "grandparent_title"]:
+        text = clean_ai_label_text(update.get(field))
+        if text:
+            snapshot[field] = text
+    for field, maximum in [
+        ("year", 2100),
+        ("season_number", 999),
+        ("episode_number", 9999),
+        ("track", 999),
+    ]:
+        value = clean_ai_int(update.get(field), 0 if field != "year" else 1800, maximum)
+        if value is not None:
+            snapshot[field] = value
+    return snapshot
+
+
+def ai_label_preview_log_entry(before_item: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    confident = ai_label_update_is_confident(update)
+    return {
+        "id": before_item.get("id"),
+        "kind": before_item.get("kind"),
+        "path": before_item.get("path"),
+        "path_tail": ai_label_path_tail(before_item),
+        "status": "suggested" if confident else "uncertain",
+        "confidence": clean_ai_float(update.get("confidence"), 0, 1),
+        "changed_fields": [],
+        "before": ai_label_snapshot(before_item),
+        "suggested": ai_label_suggestion_snapshot(update),
+    }
+
+
+def run_ai_label_cleanup_batch(
+    conn: sqlite3.Connection,
+    candidates: list[dict[str, Any]],
+    requested_ids: list[int],
+    apply_updates: bool = False,
+    commit: bool = True,
+) -> dict[str, Any]:
+    found_ids = [int(item["id"]) for item in candidates if item.get("id") is not None]
+    found_id_set = set(found_ids)
+    missing_ids = [media_id for media_id in requested_ids if media_id not in found_id_set]
+    if not settings.ai_enabled:
+        raise HTTPException(status_code=503, detail="AI label cleanup is not configured")
+    if not candidates:
+        return {
+            "status": "ok",
+            "requested": len(requested_ids),
+            "found": 0,
+            "missing_ids": missing_ids,
+            "apply": apply_updates,
+            "elapsed_ms": 0,
+            "summary": {
+                "ai_labels": 0,
+                "ai_label_suggestions": 0,
+                "ai_label_batches": 0,
+                "ai_label_errors": 0,
+                "ai_label_artwork": 0,
+                "ai_label_changes": 0,
+                "ai_label_uncertain": 0,
+                "ai_label_total": 0,
+            },
+            "log": [],
+            "items": [],
+        }
+
+    started = time.perf_counter()
+    try:
+        payload = request_ai_label_batch(candidates)
+        label_items = ai_label_items_from_payload(payload)
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        error_entry = ai_label_error_log_entry(1, candidates, exc)
+        return {
+            "status": "error",
+            "requested": len(requested_ids),
+            "found": len(candidates),
+            "missing_ids": missing_ids,
+            "apply": apply_updates,
+            "elapsed_ms": elapsed_ms,
+            "summary": {
+                "ai_labels": 0,
+                "ai_label_suggestions": 0,
+                "ai_label_batches": 1,
+                "ai_label_errors": 1,
+                "ai_label_artwork": 0,
+                "ai_label_changes": 0,
+                "ai_label_uncertain": 0,
+                "ai_label_total": len(candidates),
+            },
+            "log": [error_entry],
+            "items": candidates,
+        }
+
+    updated = 0
+    suggestions = 0
+    changes = 0
+    uncertain = 0
+    artwork = 0
+    cleanup_log: list[dict[str, Any]] = []
+    by_id = {int(item["id"]): item for item in candidates if item.get("id") is not None}
+    for label_item in label_items:
+        media_id = clean_ai_int(label_item.get("id"), 1)
+        if media_id is None or media_id not in by_id:
+            continue
+        before_item = by_id[media_id]
+        confident = ai_label_update_is_confident(label_item)
+        if apply_updates:
+            clean = apply_ai_label_update(conn, before_item, label_item)
+            row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+            after_item = media_item_to_dict(row) or {}
+            entry = ai_label_log_entry(before_item, after_item, label_item, clean, confident)
+            if entry["status"] == "updated":
+                changes += 1
+            elif entry["status"] == "uncertain":
+                uncertain += 1
+            if clean:
+                updated += 1
+                if row and fetch_remote_art_for_clean_item(conn, after_item):
+                    artwork += 1
+        else:
+            entry = ai_label_preview_log_entry(before_item, label_item)
+            if confident:
+                suggestions += 1
+            else:
+                uncertain += 1
+        cleanup_log.append(entry)
+    if apply_updates and commit:
+        conn.commit()
+    items, _ = media_items_by_ids(conn, found_ids)
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    return {
+        "status": "ok",
+        "requested": len(requested_ids),
+        "found": len(candidates),
+        "missing_ids": missing_ids,
+        "apply": apply_updates,
+        "elapsed_ms": elapsed_ms,
+        "summary": {
+            "ai_labels": updated,
+            "ai_label_suggestions": suggestions,
+            "ai_label_batches": 1,
+            "ai_label_errors": 0,
+            "ai_label_artwork": artwork,
+            "ai_label_changes": changes,
+            "ai_label_uncertain": uncertain,
+            "ai_label_total": len(candidates),
+        },
+        "log": cleanup_log,
+        "ai_payload": payload,
+        "items": items,
+    }
+
+
 def run_ai_label_cleanup(
     conn: sqlite3.Connection,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
@@ -3104,10 +3292,10 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
         values.append(int(payload.show_taste))
     if payload.movie_taste_description is not None:
         updates.append("movie_taste_description = ?")
-        values.append(payload.movie_taste_description.strip()[:2000])
+        values.append(payload.movie_taste_description.strip()[:TASTE_DESCRIPTION_MAX_LENGTH])
     if payload.music_taste_description is not None:
         updates.append("music_taste_description = ?")
-        values.append(payload.music_taste_description.strip()[:2000])
+        values.append(payload.music_taste_description.strip()[:TASTE_DESCRIPTION_MAX_LENGTH])
     if updates:
         updates.append("updated_at = ?")
         values.extend([utcnow(), user_id])
@@ -4161,6 +4349,144 @@ def metadata_cleanup_job_status(job_id: str, user: User) -> dict[str, Any]:
     if not job:
         raise HTTPException(status_code=404, detail="Metadata cleanup job not found")
     return job
+
+
+@app.post("/api/admin/metadata-cleanup/media/{media_id}")
+def cleanup_single_media_label(
+    media_id: int,
+    user: User,
+    conn: Db,
+    apply_updates: bool = Query(False, alias="apply"),
+) -> dict[str, Any]:
+    require_admin(user)
+    items, requested_ids = media_items_by_ids(conn, [media_id])
+    if not items:
+        raise HTTPException(status_code=404, detail="Media item not found")
+    return run_ai_label_cleanup_batch(conn, items, requested_ids, apply_updates=apply_updates)
+
+
+@app.post("/api/admin/metadata-cleanup/batch")
+def cleanup_media_label_batch(payload: AiLabelCleanupBatchRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    items, requested_ids = media_items_by_ids(conn, payload.media_ids)
+    if not items:
+        raise HTTPException(status_code=404, detail="No matching media items found")
+    return run_ai_label_cleanup_batch(conn, items, requested_ids, apply_updates=payload.apply)
+
+
+def admin_catalog_json_response(
+    conn: sqlite3.Connection,
+    *,
+    kind: str | None,
+    library: str | None,
+    q: str | None,
+    dirty_only: bool,
+    include_duplicates: bool,
+    ai_label_input_mode: bool,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if not include_duplicates:
+        clauses.append("duplicate_of_id IS NULL")
+    if kind and kind != "all":
+        clauses.append("kind = ?")
+        params.append(kind)
+    if library:
+        clauses.append("library = ?")
+        params.append(library)
+    if dirty_only:
+        clauses.append("COALESCE(label_dirty, 1) != 0")
+    if q:
+        like = f"%{q.strip()}%"
+        clauses.append(
+            "(title LIKE ? OR artist LIKE ? OR album LIKE ? OR show_title LIKE ? OR path LIKE ? OR library LIKE ?)"
+        )
+        params.extend([like, like, like, like, like, like])
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    total = int(conn.execute(f"SELECT COUNT(*) AS count FROM media {where}", params).fetchone()["count"])
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+          {where}
+         ORDER BY id
+         LIMIT ? OFFSET ?
+        """,
+        (*params, limit, offset),
+    ).fetchall()
+    media_items = media_rows_to_dicts(rows)
+    if ai_label_input_mode:
+        items: list[dict[str, Any]] = [
+            {"media": item, "ai_label_input": ai_label_input(item)}
+            for item in media_items
+        ]
+    else:
+        items = media_items
+    next_offset = offset + len(items) if offset + len(items) < total else None
+    return {
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "next_offset": next_offset,
+    }
+
+
+@app.get("/api/admin/catalog")
+@app.get("/api/admin/catalog-json")
+def admin_catalog_json(
+    user: User,
+    conn: Db,
+    kind: str | None = Query(None, max_length=24),
+    library: str | None = Query(None, max_length=120),
+    q: str | None = Query(None, max_length=120),
+    dirty_only: bool = False,
+    include_duplicates: bool = True,
+    ai_label_input: bool = False,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
+) -> dict[str, Any]:
+    require_admin(user)
+    return admin_catalog_json_response(
+        conn,
+        kind=kind,
+        library=library,
+        q=q,
+        dirty_only=dirty_only,
+        include_duplicates=include_duplicates,
+        ai_label_input_mode=ai_label_input,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@app.get("/api/admin/catalog/search")
+def admin_catalog_search(
+    user: User,
+    conn: Db,
+    q: str = Query(..., min_length=1, max_length=120),
+    kind: str | None = Query(None, max_length=24),
+    library: str | None = Query(None, max_length=120),
+    dirty_only: bool = False,
+    include_duplicates: bool = True,
+    ai_label_input: bool = False,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+) -> dict[str, Any]:
+    require_admin(user)
+    return admin_catalog_json_response(
+        conn,
+        kind=kind,
+        library=library,
+        q=q,
+        dirty_only=dirty_only,
+        include_duplicates=include_duplicates,
+        ai_label_input_mode=ai_label_input,
+        offset=offset,
+        limit=limit,
+    )
 
 
 @app.post("/api/libraries/plex-import")
