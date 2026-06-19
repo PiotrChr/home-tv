@@ -37,6 +37,7 @@ const state = {
     draft: null,
   },
   movieRequests: [],
+  libraryScanJobId: null,
   currentPlayback: null,
   selected: null,
   pendingListItem: null,
@@ -368,6 +369,7 @@ function showToast(title, detail = "", timeoutMs = 5200) {
       ${detail ? `<small>${escapeHtml(detail)}</small>` : ""}
     </span>
     <button type="button" class="icon-button" title="Dismiss" aria-label="Dismiss"><i data-lucide="x"></i></button>
+    <div class="toast-progress hidden" aria-hidden="true"><span></span></div>
   `;
   const remove = () => toast.remove();
   toast.querySelector("button").addEventListener("click", remove);
@@ -385,10 +387,29 @@ function showToast(title, detail = "", timeoutMs = 5200) {
       small.remove();
     }
   };
+  const setProgress = (percent) => {
+    const progress = toast.querySelector(".toast-progress");
+    const fill = progress?.querySelector("span");
+    if (!progress || !fill) return;
+    if (percent === false) {
+      progress.classList.add("hidden");
+      progress.classList.remove("is-indeterminate");
+      fill.style.width = "0%";
+      return;
+    }
+    progress.classList.remove("hidden");
+    if (percent == null || Number.isNaN(Number(percent))) {
+      progress.classList.add("is-indeterminate");
+      fill.style.width = "42%";
+      return;
+    }
+    progress.classList.remove("is-indeterminate");
+    fill.style.width = `${Math.max(0, Math.min(100, Number(percent))).toFixed(1)}%`;
+  };
   stack.prepend(toast);
   if (timeoutMs > 0) window.setTimeout(remove, timeoutMs);
   icons();
-  return { element: toast, update, remove };
+  return { element: toast, update, setProgress, remove };
 }
 
 async function boot() {
@@ -5503,8 +5524,13 @@ function revealWithinScroller(scroller, target) {
 }
 
 async function runLibraryJob(path, label) {
+  if (state.libraryScanJobId) {
+    showToast("Scan already running", "Wait for the current library scan to finish.", 5200);
+    return;
+  }
   const scanButton = el("scan");
   const progressToast = showToast("Scanning libraries", "Queued scan", 0);
+  progressToast?.setProgress(null);
   const restoreScanButton = () => {
     if (!scanButton) return;
     scanButton.disabled = false;
@@ -5518,28 +5544,37 @@ async function runLibraryJob(path, label) {
     scanButton.innerHTML = '<i data-lucide="loader-circle"></i>';
     icons();
   }
-  return withLoading("Scanning libraries", async () => {
-    try {
-      const started = await api(`${path}?background=true`, { method: "POST" });
-      const result = started.job_id ? await pollLibraryJob(started.job_id, progressToast) : started;
-      const summary = libraryJobSummary(result);
-      progressToast?.update(label, summary);
-      window.setTimeout(() => progressToast?.remove(), 8000);
-      await loadSidebarCounts();
-      await loadCurrentView();
-    } catch (error) {
+  try {
+    const started = await api(`${path}?background=true`, { method: "POST" });
+    state.libraryScanJobId = started.job_id || null;
+    const result = started.job_id ? await pollLibraryJob(started.job_id, progressToast) : started;
+    const summary = libraryJobSummary(result);
+    progressToast?.setProgress(100);
+    progressToast?.update(label, summary);
+    window.setTimeout(() => progressToast?.remove(), 8000);
+    await loadSidebarCounts();
+    await loadCurrentView();
+  } catch (error) {
+    const activeJobId = error.status === 409 && error.detail && typeof error.detail === "object" ? error.detail.job_id : null;
+    if (activeJobId) {
+      progressToast?.update("Scan already running", "A library scan is already in progress.");
+      progressToast?.setProgress(null);
+    } else {
+      progressToast?.setProgress(false);
       progressToast?.update(`${label} failed`, error.message);
-      window.setTimeout(() => progressToast?.remove(), 10000);
-    } finally {
-      restoreScanButton();
     }
-  });
+    window.setTimeout(() => progressToast?.remove(), 10000);
+  } finally {
+    state.libraryScanJobId = null;
+    restoreScanButton();
+  }
 }
 
 async function pollLibraryJob(jobId, progressToast) {
   while (true) {
     await sleep(900);
     const job = await api(`/api/libraries/scan/jobs/${encodeURIComponent(jobId)}`);
+    progressToast?.setProgress(scanProgressPercent(job));
     progressToast?.update(scanProgressTitle(job), scanProgressDetail(job));
     if (job.status === "complete") return job.result || { status: "ok" };
     if (job.status === "error") throw new Error(job.error || job.detail || "Scan failed");
@@ -5565,15 +5600,28 @@ function scanStepLabel(step) {
     deduplicating: "Finding duplicates",
     cataloged: "Catalog scan complete",
     ai_labels: "Cleaning labels with AI",
+    staging: "Preparing scan",
+    publishing: "Publishing catalog",
     complete: "Scan complete",
   }[step] || "Scanning libraries";
+}
+
+function scanProgressPercent(job) {
+  if (job.status === "complete") return 100;
+  if (job.status === "error") return false;
+  if (Number(job.total) > 0 && Number(job.current) >= 0) {
+    return Math.min(99, (Number(job.current) / Number(job.total)) * 100);
+  }
+  if (job.status === "queued") return 2;
+  return null;
 }
 
 function scanProgressDetail(job) {
   const parts = [];
   if (job.detail) parts.push(job.detail);
-  if (Number(job.total) > 0 && Number(job.current) > 0) {
-    parts.push(`${Math.min(Number(job.current), Number(job.total))}/${Number(job.total)}`);
+  if (Number(job.total) > 0 && Number(job.current) >= 0) {
+    const count = `${Math.min(Number(job.current), Number(job.total))}/${Number(job.total)}`;
+    parts.push(job.step === "ai_labels" ? `${count} titles` : count);
   }
   return parts.join(" · ");
 }
@@ -5589,6 +5637,8 @@ function libraryJobSummary(result) {
   if (Number(result.artwork || 0) > 0) parts.push(`${pluralize(result.artwork, "art item")} copied`);
   if (Number(result.repairs || 0) > 0) parts.push(`${pluralize(result.repairs, "catalog fix")} applied`);
   if (Number(result.ai_labels || 0) > 0) parts.push(`${pluralize(result.ai_labels, "AI label")} cleaned`);
+  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${pluralize(result.ai_label_artwork, "poster")} fetched`);
+  if (Number(result.ai_label_requeued || 0) > 0) parts.push(`${pluralize(result.ai_label_requeued, "label")} rechecked`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${pluralize(result.ai_label_errors, "AI label batch")} failed`);
   if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);
   if (Number(result.duplicates || 0) > 0) parts.push(`${pluralize(result.duplicates, "duplicate")} hidden`);

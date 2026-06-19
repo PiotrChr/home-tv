@@ -10,6 +10,7 @@ import mimetypes
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -42,6 +43,7 @@ from .media import (
     normalize_sort_title,
     probe_media,
     repair_catalog_metadata,
+    upsert_media,
     upsert_subtitle,
     utcnow,
 )
@@ -72,7 +74,18 @@ subtitle_providers = SubtitleProviderManager(settings)
 hls = HlsManager(settings)
 SCAN_JOBS: dict[str, dict[str, Any]] = {}
 SCAN_JOB_LOCK = threading.Lock()
+SCAN_ACTIVE_STATUSES = {"queued", "running"}
 AI_LABEL_BATCH_SIZE = 128
+AI_LABEL_NOISE_RE = re.compile(
+    r"\b(?:"
+    r"yts(?:[._-]?(?:am|mx))?|rarbg|eztv|ettv|pmedia|publichd|ctrlhd|sparks|fleet|cakes|ntb|evo|"
+    r"1080p|720p|2160p|480p|4k|uhd|hdr|dv|bluray|brrip|bdrip|web(?:-?dl|rip)?|hdtv|dvdrip|"
+    r"x264|x265|h264|h265|hevc|avc|aac|dts|flac|remux|proper|repack|extended|unrated|"
+    r"10bit|8bit|16bit|44[._-]?1khz|5[._-]?1|7[._-]?1"
+    r")\b",
+    re.I,
+)
+AI_LABEL_MEDIA_EXT_RE = re.compile(r"\.(?:mkv|mp4|m4v|avi|webm|mov|mp3|flac|m4a|aac|ogg|opus|wav)$", re.I)
 
 
 class Credentials(BaseModel):
@@ -2250,6 +2263,7 @@ def ai_label_input(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item.get("id"),
         "kind": item.get("kind"),
+        "path": item.get("path"),
         "path_tail": "/".join(parent_parts + [path.name]) if path.name else item.get("path"),
         "filename": path.name,
         "current": {
@@ -2273,13 +2287,17 @@ def build_ai_label_prompt(items: list[dict[str, Any]]) -> list[dict[str, str]]:
         {
             "role": "system",
             "content": (
-                "Clean Home TV media labels from filenames and paths. Return only compact JSON with key items. "
-                "items must be an array, one object per input id. Do not invent unavailable media. "
-                "Remove release-group, codec, resolution, source, quality, uploader, and decorative tags. "
-                "Keep official-looking capitalization. Use null for unknown optional fields. "
-                "For movies return id, title, year. For TV return id, show_title, season_number, episode_number, "
-                "episode_title, year. For music return id, artist, album, title, track, year. "
-                "If the current label is already clean, return the same value."
+                "Infer canonical Home TV display metadata from the full file path, filename, and current metadata. "
+                "Return only compact JSON with key items. items must be an array with one object per input id. "
+                "Do not echo release filenames. Return canonical public titles when the identity is clear. "
+                "Return status='clean' and confidence from 0 to 1 when you are confident enough to update labels. "
+                "Return status='uncertain' with confidence below 0.7 when the title, show, album, artist, or episode "
+                "cannot be inferred from the available evidence; use null for uncertain fields. "
+                "Years belong only in the year field unless they are truly part of the official title. "
+                "Parentheses belong in a title only when they are part of the official title. "
+                "For movies/videos return id, status, confidence, title, year. "
+                "For TV return id, status, confidence, show_title, season_number, episode_number, episode_title, year. "
+                "For music return id, status, confidence, artist, album, title, track, year."
             ),
         },
         {
@@ -2302,8 +2320,22 @@ def clean_ai_label_text(value: Any, max_length: int = 240) -> str | None:
     text = " ".join(str(value).strip().split())
     if not text:
         return None
-    text = re.sub(r"\s+\.(mkv|mp4|m4v|avi|webm|mp3|flac|m4a|aac|ogg|opus|wav)$", "", text, flags=re.I)
+    text = AI_LABEL_MEDIA_EXT_RE.sub("", text)
     return text[:max_length] or None
+
+
+def clean_ai_float(value: Any, minimum: float | None = None, maximum: float | None = None) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
 
 
 def clean_ai_int(value: Any, minimum: int | None = None, maximum: int | None = None) -> int | None:
@@ -2327,11 +2359,171 @@ def ai_label_items_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]
     return [item for item in items if isinstance(item, dict)]
 
 
+def ai_label_update_is_confident(update: dict[str, Any]) -> bool:
+    status = str(update.get("status") or "clean").strip().lower()
+    if status in {"uncertain", "unknown", "skip", "ambiguous"}:
+        return False
+    confidence = clean_ai_float(update.get("confidence"), 0, 1)
+    return confidence is None or confidence >= 0.7
+
+
+def ai_label_text_has_release_noise(value: Any) -> bool:
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    if AI_LABEL_MEDIA_EXT_RE.search(text) or AI_LABEL_NOISE_RE.search(text):
+        return True
+    if re.search(r"\b((?:19|20)\d{2})\b.*\b\1\b", text):
+        return True
+    if re.search(r"[★☆⭐]", text):
+        return True
+    if " " not in text and text.count(".") >= 2:
+        return True
+    for bracketed in re.findall(r"[\[(]([^\])]+)[\])]", text):
+        content = bracketed.strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", content) or AI_LABEL_NOISE_RE.search(content):
+            return True
+    return False
+
+
+def ai_label_item_has_release_noise(item: dict[str, Any]) -> bool:
+    kind = str(item.get("kind") or "")
+    if kind == "music":
+        fields = ["artist", "album", "title"]
+    elif kind == "tv":
+        fields = ["show_title", "episode_title", "title"]
+    else:
+        fields = ["title"]
+    return any(ai_label_text_has_release_noise(item.get(field)) for field in fields)
+
+
+def mark_noisy_clean_labels_dirty(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind IN ('movie', 'video', 'tv', 'music')
+           AND COALESCE(label_dirty, 1) = 0
+        """
+    ).fetchall()
+    now = utcnow()
+    dirty_ids = [
+        int(row["id"])
+        for row in rows
+        if ai_label_item_has_release_noise(media_item_to_dict(row) or {})
+    ]
+    for media_id in dirty_ids:
+        conn.execute(
+            "UPDATE media SET label_dirty = 1, label_cleaned_at = NULL, updated_at = ? WHERE id = ?",
+            (now, media_id),
+        )
+    return len(dirty_ids)
+
+
+def image_extension_from_response(content_type: str | None, body: bytes) -> str | None:
+    normalized = (content_type or "").split(";")[0].strip().lower()
+    if normalized in {"image/jpeg", "image/jpg"} or body.startswith(b"\xff\xd8"):
+        return ".jpg"
+    if normalized == "image/png" or body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if normalized == "image/webp" or (body.startswith(b"RIFF") and body[8:12] == b"WEBP"):
+        return ".webp"
+    return None
+
+
+def tmdb_headers() -> dict[str, str]:
+    if settings.tmdb_read_access_token.strip():
+        return {"Authorization": f"Bearer {settings.tmdb_read_access_token.strip()}"}
+    return {}
+
+
+def tmdb_params(base: dict[str, Any]) -> dict[str, Any]:
+    params = dict(base)
+    if settings.tmdb_api_key.strip() and not settings.tmdb_read_access_token.strip():
+        params["api_key"] = settings.tmdb_api_key.strip()
+    return params
+
+
+def fetch_tmdb_poster_url(item: dict[str, Any]) -> str | None:
+    if not (settings.tmdb_api_key.strip() or settings.tmdb_read_access_token.strip()):
+        return None
+    kind = str(item.get("kind") or "")
+    title = str((item.get("show_title") if kind == "tv" else item.get("title")) or "").strip()
+    if not title:
+        return None
+    endpoint = "search/tv" if kind == "tv" else "search/movie"
+    params: dict[str, Any] = {"query": title, "include_adult": "false"}
+    year = clean_ai_int(item.get("year"), 1800, 2100)
+    if year:
+        params["first_air_date_year" if kind == "tv" else "year"] = year
+    url = f"{settings.tmdb_base_url.rstrip('/')}/{endpoint}"
+    try:
+        with httpx.Client(timeout=8, follow_redirects=True) as client:
+            response = client.get(url, params=tmdb_params(params), headers=tmdb_headers())
+            response.raise_for_status()
+            payload = response.json()
+    except Exception:  # noqa: BLE001
+        return None
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return None
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        poster_path = str(result.get("poster_path") or "").strip()
+        if poster_path:
+            return f"{settings.tmdb_image_base_url.rstrip('/')}{poster_path}"
+    return None
+
+
+def fetch_remote_art_for_clean_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
+    kind = str(item.get("kind") or "")
+    if kind not in {"movie", "video", "tv"}:
+        return False
+    media_id = clean_ai_int(item.get("id"), 1)
+    if media_id is None:
+        return False
+    existing = item.get("art_path")
+    if existing and Path(str(existing)).exists():
+        return False
+    poster_url = fetch_tmdb_poster_url(item)
+    if not poster_url:
+        return False
+    try:
+        with httpx.Client(timeout=12, follow_redirects=True) as client:
+            response = client.get(poster_url)
+            response.raise_for_status()
+            body = response.content
+    except Exception:  # noqa: BLE001
+        return False
+    suffix = image_extension_from_response(response.headers.get("content-type"), body)
+    if not suffix:
+        return False
+    destination = settings.art_dir / f"{media_id}{suffix}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    for stale in settings.art_dir.glob(f"{media_id}.*"):
+        if stale != destination:
+            stale.unlink(missing_ok=True)
+    for stale in settings.art_dir.glob(f"{media_id}-thumb.*"):
+        stale.unlink(missing_ok=True)
+    destination.write_bytes(body)
+    conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (str(destination), utcnow(), media_id))
+    return True
+
+
 def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], update: dict[str, Any]) -> bool:
     media_id = current.get("id")
     try:
         media_id = int(media_id)
     except (TypeError, ValueError):
+        return False
+    if not ai_label_update_is_confident(update):
+        conn.execute(
+            "UPDATE media SET label_dirty = 1, label_cleaned_at = NULL, updated_at = ? WHERE id = ?",
+            (utcnow(), media_id),
+        )
         return False
     kind = str(current.get("kind") or "")
     changes: dict[str, Any] = {}
@@ -2389,15 +2581,17 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
         if "title" in changes:
             changes["sort_title"] = normalize_sort_title(changes["title"])
 
+    next_item = {**current, **changes}
+    clean = not ai_label_item_has_release_noise(next_item)
     now = utcnow()
-    changes["label_dirty"] = 0
-    changes["label_cleaned_at"] = now
+    changes["label_dirty"] = 0 if clean else 1
+    changes["label_cleaned_at"] = now if clean else None
     assignments = [f"{column} = ?" for column in changes]
     values = [changes[column] for column in changes]
     assignments.append("updated_at = ?")
     values.extend([now, media_id])
     conn.execute(f"UPDATE media SET {', '.join(assignments)} WHERE id = ?", values)
-    return True
+    return clean
 
 
 def run_ai_label_cleanup(
@@ -2409,17 +2603,25 @@ def run_ai_label_cleanup(
         if progress:
             progress("ai_labels", "AI label cleanup skipped; AI is not configured", None, None)
         return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+    requeued = mark_noisy_clean_labels_dirty(conn)
     candidates = ai_label_candidates(conn)
     if not candidates:
         if progress:
             progress("ai_labels", "No noisy labels found for AI cleanup", 0, 0)
-        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+        return {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0, "ai_label_requeued": requeued, "ai_label_artwork": 0}
     updated = 0
+    artwork = 0
     errors = 0
     batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
     for batch_index, batch in enumerate(batches, start=1):
+        processed_before_batch = min((batch_index - 1) * AI_LABEL_BATCH_SIZE, len(candidates))
         if progress:
-            progress("ai_labels", f"Cleaning labels with AI batch {batch_index}/{len(batches)}", batch_index, len(batches))
+            progress(
+                "ai_labels",
+                f"Cleaning labels with AI batch {batch_index}/{len(batches)}",
+                processed_before_batch,
+                len(candidates),
+            )
         by_id = {int(item["id"]): item for item in batch if item.get("id")}
         try:
             payload = request_ai_label_batch(batch)
@@ -2429,11 +2631,27 @@ def run_ai_label_cleanup(
                     continue
                 if apply_ai_label_update(conn, by_id[media_id], label_item):
                     updated += 1
+                    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+                    if row and fetch_remote_art_for_clean_item(conn, media_item_to_dict(row) or {}):
+                        artwork += 1
         except Exception:  # noqa: BLE001
             errors += 1
+        if progress:
+            progress(
+                "ai_labels",
+                f"Cleaning labels with AI batch {batch_index}/{len(batches)}",
+                min(batch_index * AI_LABEL_BATCH_SIZE, len(candidates)),
+                len(candidates),
+            )
     if commit:
         conn.commit()
-    return {"ai_labels": updated, "ai_label_batches": len(batches), "ai_label_errors": errors}
+    return {
+        "ai_labels": updated,
+        "ai_label_batches": len(batches),
+        "ai_label_errors": errors,
+        "ai_label_requeued": requeued,
+        "ai_label_artwork": artwork,
+    }
 
 
 def backfill_existing_movie_tags(conn: sqlite3.Connection) -> int:
@@ -3226,21 +3444,24 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
     week_cutoff = (now - timedelta(days=7)).isoformat()
     media_rows = conn.execute(
         """
-        SELECT kind AS name,
+        SELECT CASE
+                 WHEN kind IN ('movie', 'video') THEN 'movie'
+                 WHEN kind = 'tv' THEN 'series'
+                 ELSE kind
+               END AS name,
                COUNT(*) AS count,
                COALESCE(SUM(size_bytes), 0) AS size_bytes,
                COALESCE(SUM(duration_seconds), 0) AS duration_seconds
           FROM media
          WHERE duplicate_of_id IS NULL
-         GROUP BY kind
-         ORDER BY CASE kind
+         GROUP BY name
+         ORDER BY CASE name
                     WHEN 'movie' THEN 0
-                    WHEN 'video' THEN 1
-                    WHEN 'tv' THEN 2
-                    WHEN 'music' THEN 3
+                    WHEN 'series' THEN 1
+                    WHEN 'music' THEN 2
                     ELSE 4
                   END,
-                  kind
+                  name
         """
     ).fetchall()
     library_rows = conn.execute(
@@ -3405,6 +3626,102 @@ def run_library_scan(
     return result
 
 
+def create_scan_stage_db() -> Path:
+    settings.ensure_dirs()
+    with tempfile.NamedTemporaryFile(prefix="home-tv-scan-", suffix=".sqlite", dir=settings.data_dir, delete=False) as handle:
+        stage_path = Path(handle.name)
+    stage_conn = sqlite3.connect(stage_path)
+    try:
+        with connect(settings.db_path) as live_conn:
+            live_conn.backup(stage_conn)
+    finally:
+        stage_conn.close()
+    return stage_path
+
+
+def media_paths(conn: sqlite3.Connection) -> set[str]:
+    return {str(row["path"]) for row in conn.execute("SELECT path FROM media").fetchall()}
+
+
+def publish_staged_catalog(
+    stage_path: Path,
+    pruned_paths: set[str],
+    started_at: str,
+    progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+) -> dict[str, int]:
+    with connect(stage_path) as stage_conn, connect(settings.db_path) as live_conn:
+        media_rows = stage_conn.execute("SELECT * FROM media ORDER BY id").fetchall()
+        subtitle_rows = stage_conn.execute(
+            """
+            SELECT s.*, m.path AS media_path
+              FROM subtitles s
+              JOIN media m ON m.id = s.media_id
+             ORDER BY s.id
+            """
+        ).fetchall()
+        total = max(len(media_rows) + len(subtitle_rows) + 1, 1)
+        current = 0
+        if progress:
+            progress("publishing", "Publishing updated catalog", current, total)
+        live_conn.execute("BEGIN IMMEDIATE")
+        try:
+            for path in pruned_paths:
+                live_conn.execute("DELETE FROM media WHERE path = ?", (path,))
+            stage_to_live_media_ids: dict[int, int] = {}
+            path_to_live_media_ids: dict[str, int] = {}
+            for row in media_rows:
+                item = media_item_to_dict(row) or {}
+                live_row = live_conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
+                if live_row and str(live_row["updated_at"] or "") > started_at:
+                    live_item = media_item_to_dict(live_row) or {}
+                    item["genres"] = live_item.get("genres")
+                    item["tags"] = live_item.get("tags")
+                live_media_id = upsert_media(live_conn, item)
+                stage_to_live_media_ids[int(row["id"])] = live_media_id
+                path_to_live_media_ids[str(row["path"])] = live_media_id
+                current += 1
+                if progress and (current == len(media_rows) or current % 100 == 0):
+                    progress("publishing", "Publishing media catalog", current, total)
+            for row in subtitle_rows:
+                media_id = path_to_live_media_ids.get(str(row["media_path"]))
+                if not media_id:
+                    media_id = stage_to_live_media_ids.get(int(row["media_id"]))
+                if not media_id:
+                    continue
+                live_conn.execute(
+                    """
+                    INSERT INTO subtitles (media_id, path, language, label, format, source, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(media_id, path) DO UPDATE SET
+                      language = excluded.language,
+                      label = excluded.label,
+                      format = excluded.format,
+                      source = excluded.source
+                    """,
+                    (
+                        media_id,
+                        row["path"],
+                        row["language"],
+                        row["label"],
+                        row["format"],
+                        row["source"],
+                        row["created_at"],
+                    ),
+                )
+                current += 1
+                if progress and (current == len(media_rows) + len(subtitle_rows) or current % 100 == 0):
+                    progress("publishing", "Publishing subtitles", current, total)
+            duplicates = mark_duplicate_media(live_conn)
+            current = total
+            if progress:
+                progress("publishing", "Finalizing updated catalog", current, total)
+            live_conn.commit()
+        except Exception:
+            live_conn.rollback()
+            raise
+    return {"published": len(media_rows), "duplicates": duplicates}
+
+
 def scan_job_update(job_id: str, **updates: Any) -> None:
     with SCAN_JOB_LOCK:
         job = SCAN_JOBS.get(job_id)
@@ -3429,41 +3746,71 @@ def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int
 
 
 def run_scan_job(job_id: str) -> None:
+    stage_path: Path | None = None
     try:
-        with connect(settings.db_path) as scan_conn:
-            result = run_library_scan(scan_conn, progress=scan_job_progress(job_id))
+        progress = scan_job_progress(job_id)
+        started_at = utcnow()
+        progress("staging", "Preparing scan workspace", None, None)
+        stage_path = create_scan_stage_db()
+        with connect(stage_path) as scan_conn:
+            initial_paths = media_paths(scan_conn)
+            result = run_library_scan(scan_conn, progress=progress)
+            final_paths = media_paths(scan_conn)
+        publish_result = publish_staged_catalog(stage_path, initial_paths - final_paths, started_at, progress=progress)
+        result.update(publish_result)
         scan_job_update(job_id, status="complete", step="complete", detail="Scan complete", result={"status": "ok", **result})
     except Exception as exc:  # noqa: BLE001
         scan_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
+    finally:
+        if stage_path:
+            stage_path.unlink(missing_ok=True)
+
+
+def active_scan_job_locked() -> dict[str, Any] | None:
+    for job in sorted(SCAN_JOBS.values(), key=lambda item: str(item.get("created_at") or ""), reverse=True):
+        if job.get("status") in SCAN_ACTIVE_STATUSES:
+            return dict(job)
+    return None
+
+
+def start_scan_job() -> dict[str, Any]:
+    job_id = secrets.token_urlsafe(12)
+    now = utcnow()
+    with SCAN_JOB_LOCK:
+        active = active_scan_job_locked()
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "A library scan is already running.",
+                    "job_id": active.get("id"),
+                    "status": active.get("status"),
+                },
+            )
+        SCAN_JOBS[job_id] = {
+            "id": job_id,
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued library scan",
+            "current": None,
+            "total": None,
+            "created_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+        }
+    thread = threading.Thread(target=run_scan_job, args=(job_id,), name=f"home-tv-scan-{job_id}", daemon=True)
+    thread.start()
+    return {"status": "running", "job_id": job_id}
 
 
 @app.post("/api/libraries/scan")
 def scan_libraries(
     user: User,
-    conn: Db,
-    background_tasks: BackgroundTasks,
-    background: bool = Query(False),
+    background: bool = Query(True),
 ) -> dict[str, Any]:
     require_admin(user)
-    if background:
-        job_id = secrets.token_urlsafe(12)
-        with SCAN_JOB_LOCK:
-            SCAN_JOBS[job_id] = {
-                "id": job_id,
-                "status": "queued",
-                "step": "queued",
-                "detail": "Queued library scan",
-                "current": None,
-                "total": None,
-                "created_at": utcnow(),
-                "updated_at": utcnow(),
-                "result": None,
-                "error": None,
-            }
-        background_tasks.add_task(run_scan_job, job_id)
-        return {"status": "running", "job_id": job_id}
-    result = run_library_scan(conn)
-    return {"status": "ok", **result}
+    return start_scan_job()
 
 
 @app.get("/api/libraries/scan/jobs/{job_id}")
@@ -4420,22 +4767,60 @@ def stream_media(media_id: int, request: Request, user: User, conn: Db) -> Respo
 
 @app.get("/api/media/{media_id}/art")
 def media_art(media_id: int, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path, kind, art_path FROM media WHERE id = ?", (media_id,)).fetchone()
+    row = conn.execute("SELECT path, kind, art_path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     if row["art_path"]:
         imported_art = Path(row["art_path"])
         if imported_art.exists():
             return FileResponse(imported_art, media_type=mimetypes.guess_type(imported_art.name)[0] or "image/jpeg")
-    art_path = settings.art_dir / f"{media_id}.jpg"
+    art_path = settings.art_dir / f"{media_id}-thumb.jpg"
     if not art_path.exists() and settings.generate_art and row["kind"] != "music":
-        _generate_art(Path(row["path"]), art_path)
+        _generate_art(Path(row["path"]), art_path, row["duration_seconds"])
     if art_path.exists():
         return FileResponse(art_path, media_type="image/jpeg")
     return PlainTextResponse("", status_code=204)
 
 
-def _generate_art(source: Path, destination: Path) -> None:
+def video_duration_for_thumbnail(source: Path) -> float | None:
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffprobe"):
+        return None
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(source),
+    ]
+    try:
+        proc = subprocess.run(cmd, timeout=12, check=False, capture_output=True, text=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        duration = float((proc.stdout or "").strip())
+    except ValueError:
+        return None
+    return duration if duration > 0 else None
+
+
+def thumbnail_seek_seconds(source: Path, duration_seconds: Any = None) -> float:
+    duration = clean_ai_float(duration_seconds, 1)
+    if duration is None:
+        duration = video_duration_for_thumbnail(source)
+    if duration:
+        if duration <= 40:
+            return max(1.0, duration * 0.5)
+        return max(30.0, min(duration * 0.28, duration - 10.0))
+    return 90.0
+
+
+def _generate_art(source: Path, destination: Path, duration_seconds: Any = None) -> None:
     import shutil
     import subprocess
 
@@ -4448,7 +4833,7 @@ def _generate_art(source: Path, destination: Path) -> None:
         "-loglevel",
         "error",
         "-ss",
-        "10",
+        f"{thumbnail_seek_seconds(source, duration_seconds):.3f}",
         "-i",
         str(source),
         "-frames:v",

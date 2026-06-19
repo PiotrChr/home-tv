@@ -1191,6 +1191,37 @@ nav {
   pointer-events: auto;
 }
 
+.toast-progress {
+  grid-column: 1 / -1;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.toast-progress span {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 180ms ease;
+}
+
+.toast-progress.is-indeterminate span {
+  width: 42%;
+  animation: toast-progress-sweep 1.15s ease-in-out infinite;
+}
+
+@keyframes toast-progress-sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
+
 .toast .icon-button {
   width: 34px;
   min-height: 34px;

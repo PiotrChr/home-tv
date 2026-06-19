@@ -441,9 +441,10 @@ def test_ai_label_cleanup_updates_dirty_scan_labels(monkeypatch) -> None:
                     "year": 2023,
                 },
             ]
-        }
+    }
 
     monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
     try:
         result = app_module.run_ai_label_cleanup(conn)
         assert result["ai_labels"] == 3
@@ -466,6 +467,94 @@ def test_ai_label_cleanup_updates_dirty_scan_labels(monkeypatch) -> None:
         monkeypatch.setattr(app_module, "request_ai_label_batch", fail_if_called)
         second = app_module.run_ai_label_cleanup(conn)
         assert second["ai_labels"] == 0
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
+def test_ai_label_cleanup_rechecks_noisy_clean_labels_and_keeps_uncertain_dirty(monkeypatch) -> None:
+    conn = memory_db()
+    noisy_clean_id = add_movie(conn, "2001.A.Space.Odyssey.1968 [YTS.AM]", 1968)
+    uncertain_id = add_movie(conn, "Unknown.Release.1080p-GROUP", 2024)
+    conn.execute(
+        "UPDATE media SET label_dirty = 0, label_cleaned_at = ? WHERE id IN (?, ?)",
+        ("2026-01-01T00:00:00+00:00", noisy_clean_id, uncertain_id),
+    )
+    conn.commit()
+    original_ai = set_ai_settings(True)
+    fetched_art: list[int] = []
+
+    def fake_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+        ids = {item["id"] for item in items}
+        assert noisy_clean_id in ids
+        assert uncertain_id in ids
+        assert all(item.get("path") for item in items)
+        return {
+            "items": [
+                {
+                    "id": noisy_clean_id,
+                    "status": "clean",
+                    "confidence": 0.96,
+                    "title": "2001: A Space Odyssey",
+                    "year": 1968,
+                },
+                {
+                    "id": uncertain_id,
+                    "status": "uncertain",
+                    "confidence": 0.42,
+                    "title": None,
+                    "year": None,
+                },
+            ]
+        }
+
+    def fake_fetch_art(_conn, item):
+        fetched_art.append(item["id"])
+        return True
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", fake_fetch_art)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        assert result["ai_labels"] == 1
+        assert result["ai_label_requeued"] == 2
+        assert result["ai_label_artwork"] == 1
+        cleaned = conn.execute("SELECT * FROM media WHERE id = ?", (noisy_clean_id,)).fetchone()
+        uncertain = conn.execute("SELECT * FROM media WHERE id = ?", (uncertain_id,)).fetchone()
+        assert cleaned["title"] == "2001: A Space Odyssey"
+        assert cleaned["label_dirty"] == 0
+        assert uncertain["label_dirty"] == 1
+        assert fetched_art == [noisy_clean_id]
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
+def test_ai_label_cleanup_does_not_mark_noisy_ai_result_clean(monkeypatch) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Noisy Candidate", 2024)
+    original_ai = set_ai_settings(True)
+
+    def fake_label_batch(_items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "items": [
+                {
+                    "id": movie_id,
+                    "status": "clean",
+                    "confidence": 0.91,
+                    "title": "Noisy Candidate [YTS.AM]",
+                    "year": 2024,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        movie = conn.execute("SELECT * FROM media WHERE id = ?", (movie_id,)).fetchone()
+        assert result["ai_labels"] == 0
+        assert movie["label_dirty"] == 1
     finally:
         restore_ai_settings(original_ai)
         conn.close()
