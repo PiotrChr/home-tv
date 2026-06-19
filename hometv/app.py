@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
-from .database import connect, init_db, row_to_dict, rows_to_dicts
+from .database import album_sort_title, connect, ensure_album_for_media, init_db, row_to_dict, rows_to_dicts
 from .downloads import create_download, run_download
 from .media import (
     MediaScanner,
@@ -855,19 +855,19 @@ def local_series_search_results(conn: sqlite3.Connection, query: str, limit: int
 def local_album_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT artist,
-               album,
-               COALESCE(parent_title, '') AS folder_key,
-               COUNT(*) AS track_count,
-               MIN(year) AS year,
-               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
-          FROM media
-         WHERE kind = 'music'
-           AND album IS NOT NULL
-           AND album != ''
-           AND (album LIKE ? OR artist LIKE ?)
-         GROUP BY artist, album, COALESCE(parent_title, '')
-         ORDER BY COALESCE(artist, ''), album
+        SELECT a.id,
+               a.artist,
+               a.title AS album,
+               a.folder_key,
+               COUNT(m.id) AS track_count,
+               COALESCE(a.year, MIN(m.year)) AS year,
+               COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id
+          FROM albums a
+          JOIN media m ON m.album_id = a.id
+         WHERE m.kind = 'music'
+           AND (a.title LIKE ? OR a.artist LIKE ?)
+         GROUP BY a.id
+         ORDER BY COALESCE(a.artist, ''), a.title
          LIMIT ?
         """,
         (f"%{query}%", f"%{query}%", limit),
@@ -2563,6 +2563,95 @@ def fetch_remote_art_for_clean_item(conn: sqlite3.Connection, item: dict[str, An
     return True
 
 
+def music_album_id_for_item(
+    conn: sqlite3.Connection,
+    item: dict[str, Any],
+    now: str,
+) -> int | None:
+    if item.get("kind") != "music":
+        return None
+    album_id = clean_ai_int(item.get("album_id"), 1)
+    if album_id is not None:
+        row = conn.execute("SELECT id FROM albums WHERE id = ?", (album_id,)).fetchone()
+        if row:
+            return album_id
+    album_id = ensure_album_for_media(conn, item, now)
+    media_id = clean_ai_int(item.get("id"), 1)
+    if album_id is not None and media_id is not None:
+        conn.execute("UPDATE media SET album_id = ?, updated_at = ? WHERE id = ?", (album_id, now, media_id))
+        item["album_id"] = album_id
+    return album_id
+
+
+def update_music_album_entity(
+    conn: sqlite3.Connection,
+    current: dict[str, Any],
+    changes: dict[str, Any],
+    now: str,
+) -> int:
+    if current.get("kind") != "music":
+        return 0
+    album_changes = {
+        field: changes[field]
+        for field in ["artist", "album", "year"]
+        if field in changes
+    }
+    if not album_changes:
+        return 0
+    album_id = music_album_id_for_item(conn, current, now)
+    if album_id is None:
+        return 0
+
+    assignments: list[str] = []
+    values: list[Any] = []
+    if "artist" in album_changes:
+        assignments.append("artist = ?")
+        values.append(album_changes["artist"])
+    if "album" in album_changes:
+        artist_for_sort = album_changes.get("artist") or current.get("artist")
+        assignments.extend(["title = ?", "sort_title = ?"])
+        values.extend([album_changes["album"], album_sort_title(str(album_changes["album"]), artist_for_sort)])
+    elif "artist" in album_changes:
+        assignments.append("sort_title = ?")
+        values.append(album_sort_title(str(current.get("album") or ""), album_changes["artist"]))
+    if "year" in album_changes:
+        assignments.append("year = ?")
+        values.append(album_changes["year"])
+    if assignments:
+        assignments.append("updated_at = ?")
+        values.extend([now, album_id])
+        conn.execute(f"UPDATE albums SET {', '.join(assignments)} WHERE id = ?", values)
+
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind = 'music'
+           AND album_id = ?
+        """,
+        (album_id,),
+    ).fetchall()
+    updated = 0
+    for row in rows:
+        sibling = media_item_to_dict(row) or {}
+        sibling_changes = {
+            field: value
+            for field, value in album_changes.items()
+            if sibling.get(field) != value
+        }
+        if not sibling_changes:
+            continue
+        next_sibling = {**sibling, **sibling_changes}
+        sibling_changes["sort_title"] = music_sort_title(next_sibling)
+        assignments = [f"{column} = ?" for column in sibling_changes]
+        values = [sibling_changes[column] for column in sibling_changes]
+        assignments.append("updated_at = ?")
+        values.extend([now, sibling["id"]])
+        conn.execute(f"UPDATE media SET {', '.join(assignments)} WHERE id = ?", values)
+        updated += 1
+    return updated
+
+
 def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], update: dict[str, Any]) -> bool:
     media_id = current.get("id")
     try:
@@ -2641,6 +2730,8 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
     assignments.append("updated_at = ?")
     values.extend([now, media_id])
     conn.execute(f"UPDATE media SET {', '.join(assignments)} WHERE id = ?", values)
+    if kind == "music":
+        update_music_album_entity(conn, current, changes, now)
     return clean
 
 
@@ -5045,27 +5136,29 @@ def list_albums(
     q: str | None = None,
     limit: int = Query(120, ge=1, le=500),
 ) -> dict[str, Any]:
-    clauses = ["kind = 'music'", "album IS NOT NULL", "album != ''"]
+    clauses = ["m.kind = 'music'"]
     params: list[Any] = []
     if q:
-        clauses.append("(album LIKE ? OR artist LIKE ?)")
+        clauses.append("(a.title LIKE ? OR a.artist LIKE ?)")
         like = f"%{q}%"
         params.extend([like, like])
     where = " AND ".join(clauses)
     rows = conn.execute(
         f"""
-        SELECT artist,
-               album,
-               COALESCE(parent_title, '') AS folder_key,
-               COUNT(*) AS track_count,
-               MIN(year) AS year,
-               MIN(CASE WHEN parent_title IS NOT NULL AND parent_title != album THEN parent_title END) AS folder_title,
-               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id,
-               MIN(sort_title) AS first_sort_title
-          FROM media
+        SELECT a.id,
+               a.artist,
+               a.title AS album,
+               a.folder_key,
+               COUNT(m.id) AS track_count,
+               COALESCE(a.year, MIN(m.year)) AS year,
+               a.folder_title,
+               COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id,
+               MIN(m.sort_title) AS first_sort_title
+          FROM albums a
+          JOIN media m ON m.album_id = a.id
          WHERE {where}
-         GROUP BY artist, album, COALESCE(parent_title, '')
-         ORDER BY COALESCE(artist, ''), album, COALESCE(parent_title, '')
+         GROUP BY a.id
+         ORDER BY COALESCE(a.artist, ''), a.title, a.id
          LIMIT ?
         """,
         (*params, limit),
@@ -5075,44 +5168,68 @@ def list_albums(
 
 @app.get("/api/albums/detail")
 def get_album(
-    artist: str,
-    album: str,
     user: User,
     conn: Db,
+    album_id: int | None = Query(None, ge=1),
+    artist: str | None = None,
+    album: str | None = None,
     folder_key: str | None = None,
 ) -> dict[str, Any]:
-    clauses = [
-        "kind = 'music'",
-        "album = ?",
-        "(artist = ? OR (artist IS NULL AND ? = ''))",
-    ]
-    params: list[Any] = [album, artist, artist]
-    if folder_key is not None:
-        clauses.append("COALESCE(parent_title, '') = ?")
-        params.append(folder_key)
-    rows = conn.execute(
-        f"""
-        SELECT *
-          FROM media
-         WHERE {' AND '.join(clauses)}
-         ORDER BY sort_title, title
-        """,
-        params,
-    ).fetchall()
+    album_row: sqlite3.Row | None = None
+    if album_id is not None:
+        album_row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
+        if not album_row:
+            raise HTTPException(status_code=404, detail="Album not found")
+        rows = conn.execute(
+            """
+            SELECT *
+              FROM media
+             WHERE kind = 'music'
+               AND album_id = ?
+             ORDER BY sort_title, title
+            """,
+            (album_id,),
+        ).fetchall()
+    else:
+        if album is None or artist is None:
+            raise HTTPException(status_code=422, detail="album_id or artist and album are required")
+        clauses = [
+            "kind = 'music'",
+            "album = ?",
+            "(artist = ? OR (artist IS NULL AND ? = ''))",
+        ]
+        params: list[Any] = [album, artist, artist]
+        if folder_key is not None:
+            clauses.append("COALESCE(parent_title, '') = ?")
+            params.append(folder_key)
+        rows = conn.execute(
+            f"""
+            SELECT *
+              FROM media
+             WHERE {' AND '.join(clauses)}
+             ORDER BY sort_title, title
+            """,
+            params,
+        ).fetchall()
     if not rows:
         raise HTTPException(status_code=404, detail="Album not found")
     tracks = sorted(media_rows_to_dicts(rows), key=music_track_order)
     for track in tracks:
         track["disc_number"] = music_disc_number_from_path(track.get("path"))
-    art_media_id = next((track["id"] for track in tracks if track.get("art_path")), tracks[0]["id"])
+    album_data = row_to_dict(album_row) if album_row else None
+    art_media_id = (album_data or {}).get("art_media_id") or next((track["id"] for track in tracks if track.get("art_path")), tracks[0]["id"])
     year = next((track.get("year") for track in tracks if track.get("year")), None)
     disc_numbers = {track.get("disc_number") for track in tracks if track.get("disc_number")}
+    display_album = str((album_data or {}).get("title") or album or tracks[0].get("album") or "")
+    display_artist = str((album_data or {}).get("artist") or tracks[0].get("artist") or artist or "")
     return {
-        "artist": tracks[0].get("artist") or artist,
-        "album": album,
-        "year": year,
-        "folder_key": folder_key if folder_key is not None else "",
-        "folder_title": next((track.get("parent_title") for track in tracks if track.get("parent_title") and track.get("parent_title") != album), None),
+        "id": album_id or tracks[0].get("album_id"),
+        "artist": display_artist,
+        "album": display_album,
+        "year": (album_data or {}).get("year") or year,
+        "folder_key": (album_data or {}).get("folder_key") or (folder_key if folder_key is not None else ""),
+        "folder_title": (album_data or {}).get("folder_title")
+        or next((track.get("parent_title") for track in tracks if track.get("parent_title") and track.get("parent_title") != display_album), None),
         "disc_count": len(disc_numbers) or 1,
         "track_count": len(tracks),
         "art_media_id": art_media_id,

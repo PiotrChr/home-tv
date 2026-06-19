@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Settings
+from .database import ensure_album_for_media
 
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m2ts"}
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
@@ -49,6 +50,7 @@ MEDIA_OPTIONAL_COLUMNS = [
     "height",
     "artist",
     "album",
+    "album_id",
     "track",
     "summary",
     "plex_guid",
@@ -956,6 +958,24 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     payload.setdefault("summary", None)
     payload.setdefault("label_dirty", 1)
     payload.setdefault("label_cleaned_at", None)
+    if payload.get("kind") == "music" and payload.get("album"):
+        if existing and "album_id" in existing.keys() and existing["album_id"]:
+            album_id = int(existing["album_id"])
+            album_row = conn.execute("SELECT title, artist, year FROM albums WHERE id = ?", (album_id,)).fetchone()
+            if album_row:
+                payload["album_id"] = album_id
+                payload["album"] = album_row["title"] or payload.get("album")
+                payload["artist"] = album_row["artist"] or payload.get("artist")
+                payload["year"] = album_row["year"] or payload.get("year")
+            else:
+                album_id = ensure_album_for_media(conn, payload, now)
+                if album_id:
+                    payload["album_id"] = album_id
+        else:
+            album_id = ensure_album_for_media(conn, payload, now)
+            if album_id:
+                payload["album_id"] = album_id
+        payload["sort_title"] = music_sort_title(payload)
     for column in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS:
         if column in payload:
             payload[column] = encode_media_value(column, payload[column])

@@ -713,6 +713,73 @@ def test_ai_label_cleanup_cleans_noisy_music_album_examples(monkeypatch) -> None
         conn.close()
 
 
+def test_ai_label_cleanup_propagates_album_label_to_sibling_tracks(monkeypatch) -> None:
+    conn = memory_db()
+    noisy_album = "Ultimate Bach The Essential Masterpieces Box Set (2006) {FLAC}"
+    clean_album = "Ultimate Bach: The Essential Masterpieces"
+    first_id = add_track(conn, "Concerto For Two Violins", "Johann Sebastian Bach", noisy_album, 2006)
+    second_id = add_track(conn, "Goldberg Variations", "Johann Sebastian Bach", noisy_album, 2006)
+    original_album_ids = {
+        row["album_id"]
+        for row in conn.execute("SELECT album_id FROM media WHERE id IN (?, ?)", (first_id, second_id)).fetchall()
+    }
+    assert len(original_album_ids) == 1
+    album_id = next(iter(original_album_ids))
+    original_ai = set_ai_settings(True)
+
+    def fake_label_batch(items: list[dict[str, Any]]) -> dict[str, Any]:
+        assert {int(item["id"]) for item in items} == {first_id, second_id}
+        return {
+            "items": [
+                {
+                    "id": first_id,
+                    "status": "clean",
+                    "confidence": 0.96,
+                    "artist": "Johann Sebastian Bach",
+                    "album": clean_album,
+                    "title": "Concerto for Two Violins",
+                    "track": 1,
+                    "year": 2006,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_remote_art_for_clean_item", lambda _conn, _item: False)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        assert result["ai_labels"] == 1
+        first = conn.execute("SELECT * FROM media WHERE id = ?", (first_id,)).fetchone()
+        second = conn.execute("SELECT * FROM media WHERE id = ?", (second_id,)).fetchone()
+        assert first["album_id"] == album_id
+        assert second["album_id"] == album_id
+        assert first["album"] == clean_album
+        assert second["album"] == clean_album
+        assert second["artist"] == "Johann Sebastian Bach"
+        assert second["year"] == 2006
+        assert first["label_dirty"] == 0
+        assert second["label_dirty"] == 1
+        album = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
+        assert album["artist"] == "Johann Sebastian Bach"
+        assert album["title"] == clean_album
+
+        def override_db():
+            yield conn
+
+        app_module.app.dependency_overrides[app_module.db] = override_db
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "album-cleanup", "password": "correct horse battery"}).status_code == 200
+        albums = client.get("/api/albums", params={"q": "Ultimate Bach"}).json()["items"]
+        assert [
+            (item["id"], item["artist"], item["album"], item["track_count"])
+            for item in albums
+        ] == [(album_id, "Johann Sebastian Bach", clean_album, 2)]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_recommendation_reports_missing_ai_configuration() -> None:
     conn = memory_db()
     original_ai = set_ai_settings(False)

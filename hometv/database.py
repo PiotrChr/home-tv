@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS media (
   height INTEGER,
   artist TEXT,
   album TEXT,
+  album_id INTEGER REFERENCES albums(id) ON DELETE SET NULL,
   track INTEGER,
   summary TEXT,
   plex_guid TEXT,
@@ -99,6 +101,23 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS idx_media_library ON media(library);
 CREATE INDEX IF NOT EXISTS idx_media_sort_title ON media(sort_title);
+
+CREATE TABLE IF NOT EXISTS albums (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_key TEXT NOT NULL UNIQUE,
+  artist TEXT,
+  title TEXT NOT NULL,
+  sort_title TEXT NOT NULL,
+  year INTEGER,
+  folder_key TEXT NOT NULL DEFAULT '',
+  folder_title TEXT,
+  art_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_albums_sort_title ON albums(sort_title);
+CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist);
 
 CREATE TABLE IF NOT EXISTS subtitles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,6 +315,7 @@ CREATE INDEX IF NOT EXISTS idx_movie_requests_user
 
 
 MEDIA_COLUMN_DEFINITIONS = {
+    "album_id": "INTEGER REFERENCES albums(id) ON DELETE SET NULL",
     "plex_guid": "TEXT",
     "plex_rating_key": "INTEGER",
     "metadata_source": "TEXT",
@@ -342,6 +362,143 @@ USER_LIST_COLUMN_DEFINITIONS = {
 }
 
 
+DISC_FOLDER_RE = re.compile(r"^(?:cd|disc|disk)\s*[-_ ]?\s*\d+$", re.I)
+
+
+def utcnow() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_album_identity_part(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def album_sort_title(title: str, artist: str | None = None) -> str:
+    return normalize_album_identity_part(" ".join(part for part in [artist, title] if part)) or "unknown album"
+
+
+def album_folder_identity(path_value: Any) -> str:
+    path = Path(str(path_value or ""))
+    parent = path.parent
+    if not parent or str(parent) in {"", "."}:
+        return ""
+    album_folder = parent.parent if DISC_FOLDER_RE.fullmatch(parent.name.strip()) and parent.parent != parent else parent
+    return str(album_folder).strip().lower()
+
+
+def album_folder_display_key(item: dict[str, Any]) -> str:
+    parent_title = str(item.get("parent_title") or "").strip()
+    if parent_title:
+        return parent_title
+    folder = album_folder_identity(item.get("path"))
+    return Path(folder).name if folder else ""
+
+
+def album_source_key(item: dict[str, Any]) -> str | None:
+    if str(item.get("kind") or "") != "music":
+        return None
+    album = str(item.get("album") or "").strip()
+    if not album:
+        return None
+    folder = album_folder_identity(item.get("path"))
+    if folder:
+        return f"path:{folder}"
+    artist = normalize_album_identity_part(item.get("grandparent_title") or item.get("artist"))
+    album_key = normalize_album_identity_part(album)
+    parent = normalize_album_identity_part(item.get("parent_title") or album_key)
+    return f"legacy|artist:{artist}|album:{parent}"
+
+
+def album_payload_from_media(item: dict[str, Any], now: str | None = None) -> dict[str, Any] | None:
+    source_key = album_source_key(item)
+    album = str(item.get("album") or "").strip()
+    if not source_key or not album:
+        return None
+    artist = str(item.get("artist") or item.get("grandparent_title") or "").strip() or None
+    folder_title = str(item.get("parent_title") or "").strip() or None
+    year = item.get("year")
+    try:
+        year = int(year) if year not in {None, ""} else None
+    except (TypeError, ValueError):
+        year = None
+    timestamp = now or utcnow()
+    folder_key = album_folder_display_key(item)
+    return {
+        "source_key": source_key,
+        "artist": artist,
+        "title": album,
+        "sort_title": album_sort_title(album, artist),
+        "year": year,
+        "folder_key": folder_key,
+        "folder_title": folder_title if folder_title and folder_title != album else None,
+        "art_media_id": item.get("id"),
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+
+
+def ensure_album_for_media(conn: sqlite3.Connection, item: dict[str, Any], now: str | None = None) -> int | None:
+    payload = album_payload_from_media(item, now)
+    if not payload:
+        return None
+    existing = conn.execute("SELECT id FROM albums WHERE source_key = ?", (payload["source_key"],)).fetchone()
+    if existing:
+        album_id = int(existing["id"])
+        conn.execute(
+            """
+            UPDATE albums
+               SET artist = COALESCE(NULLIF(artist, ''), ?),
+                   sort_title = CASE
+                     WHEN title IS NULL OR title = '' THEN COALESCE(?, sort_title)
+                     ELSE sort_title
+                   END,
+                   title = COALESCE(NULLIF(title, ''), ?),
+                   year = COALESCE(year, ?),
+                   folder_key = COALESCE(NULLIF(folder_key, ''), NULLIF(?, ''), ''),
+                   folder_title = COALESCE(folder_title, ?),
+                   art_media_id = COALESCE(art_media_id, ?),
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                payload["artist"],
+                payload["sort_title"],
+                payload["title"],
+                payload["year"],
+                payload["folder_key"],
+                payload["folder_title"],
+                payload["art_media_id"],
+                payload["updated_at"],
+                album_id,
+            ),
+        )
+        return album_id
+    cur = conn.execute(
+        """
+        INSERT INTO albums (
+          source_key, artist, title, sort_title, year, folder_key, folder_title, art_media_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            payload["source_key"],
+            payload["artist"],
+            payload["title"],
+            payload["sort_title"],
+            payload["year"],
+            payload["folder_key"],
+            payload["folder_title"],
+            payload["art_media_id"],
+            payload["created_at"],
+            payload["updated_at"],
+        ),
+    )
+    return int(cur.lastrowid)
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -354,6 +511,8 @@ def init_db(settings: Settings) -> None:
     with connect(settings.db_path) as conn:
         conn.executescript(SCHEMA)
         ensure_media_columns(conn)
+        ensure_album_schema(conn)
+        backfill_media_album_ids(conn)
         ensure_user_settings_columns(conn)
         ensure_user_media_progress_columns(conn)
         ensure_user_list_columns(conn)
@@ -367,6 +526,53 @@ def ensure_media_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_show_title ON media(show_title)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_plex_guid ON media(plex_guid)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_duplicate_of ON media(duplicate_of_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_album_id ON media(album_id)")
+
+
+def ensure_album_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS albums (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_key TEXT NOT NULL UNIQUE,
+          artist TEXT,
+          title TEXT NOT NULL,
+          sort_title TEXT NOT NULL,
+          year INTEGER,
+          folder_key TEXT NOT NULL DEFAULT '',
+          folder_title TEXT,
+          art_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_albums_sort_title ON albums(sort_title)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist)")
+
+
+def backfill_media_album_ids(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind = 'music'
+           AND album IS NOT NULL
+           AND album != ''
+           AND album_id IS NULL
+         ORDER BY COALESCE(label_dirty, 1), id
+        """
+    ).fetchall()
+    updated = 0
+    timestamp = utcnow()
+    for row in rows:
+        item = row_to_dict(row) or {}
+        album_id = ensure_album_for_media(conn, item, timestamp)
+        if not album_id:
+            continue
+        conn.execute("UPDATE media SET album_id = ? WHERE id = ?", (album_id, item["id"]))
+        updated += 1
+    return updated
 
 
 def ensure_user_settings_columns(conn: sqlite3.Connection) -> None:

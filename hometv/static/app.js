@@ -4456,7 +4456,13 @@ async function openAlbum(album) {
 }
 
 function albumDetailParams(album) {
-  const params = new URLSearchParams({ artist: album.artist || "", album: album.album });
+  const params = new URLSearchParams();
+  if (album.id) {
+    params.set("album_id", album.id);
+    return params;
+  }
+  params.set("artist", album.artist || "");
+  params.set("album", album.album || "");
   if (Object.prototype.hasOwnProperty.call(album, "folder_key")) params.set("folder_key", album.folder_key || "");
   return params;
 }

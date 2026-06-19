@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.config import Settings
-from hometv.database import SCHEMA, init_db
+from hometv.database import SCHEMA, backfill_media_album_ids, init_db
 from hometv.media import (
     MediaScanner,
     clean_title,
@@ -663,22 +663,77 @@ def test_album_api_keeps_release_folders_as_album_identity() -> None:
         client.post("/api/auth/register", json={"username": "album-user", "password": "correct horse battery"})
         albums = client.get("/api/albums?limit=20").json()["items"]
         toxicity = [album for album in albums if album["artist"] == "System of a Down" and album["album"] == "Toxicity"]
+        assert all(album["id"] for album in toxicity)
         assert {album["folder_key"] for album in toxicity} == {
             "2001 09 04 - Toxicity",
             "2002 01 23 - Toxicity (CD1)",
         }
+        selected_album = next(album for album in toxicity if album["folder_key"] == "2002 01 23 - Toxicity (CD1)")
         detail = client.get(
             "/api/albums/detail",
-            params={
-                "artist": "System of a Down",
-                "album": "Toxicity",
-                "folder_key": "2002 01 23 - Toxicity (CD1)",
-            },
+            params={"album_id": selected_album["id"]},
         ).json()
+        assert detail["id"] == selected_album["id"]
         assert detail["track_count"] == 1
         assert detail["tracks"][0]["title"] == "Toxicity"
     finally:
         app_module.app.dependency_overrides.clear()
+
+
+def test_album_backfill_merges_preexisting_split_labels_by_folder() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    now = "2026-06-19T00:00:00+00:00"
+    base_path = "/music/Johann Sebastian Bach/Ultimate Bach The Essential Masterpieces Box Set (2006) {FLAC}"
+    labels = [
+        ("Ultimate Bach The Essential Masterpieces Box Set (2006) {FLAC}", 1),
+        ("Ultimate Bach: The Essential Masterpieces", 0),
+        ("Ultimate Bach: The Essential Masterpieces Box Set", 1),
+    ]
+    for index, (album, label_dirty) in enumerate(labels, start=1):
+        conn.execute(
+            """
+            INSERT INTO media (
+              path, title, sort_title, kind, library, container, mime_type, size_bytes,
+              artist, album, year, track, label_dirty, source, added_at, updated_at, last_seen_at
+            ) VALUES (?, ?, ?, 'music', 'Music', 'flac', 'audio/flac', 100, ?, ?, 2006, ?, ?, 'scan', ?, ?, ?)
+            """,
+            (
+                f"{base_path}/track-{index}.flac",
+                f"Track {index}",
+                f"track {index}",
+                "Johann Sebastian Bach",
+                album,
+                index,
+                label_dirty,
+                now,
+                now,
+                now,
+            ),
+        )
+
+    assert backfill_media_album_ids(conn) == 3
+    album_ids = {row["album_id"] for row in conn.execute("SELECT album_id FROM media").fetchall()}
+    assert len(album_ids) == 1
+    album_id = next(iter(album_ids))
+    album = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
+    assert album["title"] == "Ultimate Bach: The Essential Masterpieces"
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "split-album-user", "password": "correct horse battery"})
+        albums = client.get("/api/albums", params={"q": "Ultimate Bach"}).json()["items"]
+        assert [(item["id"], item["album"], item["track_count"]) for item in albums] == [
+            (album_id, "Ultimate Bach: The Essential Masterpieces", 3)
+        ]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
 
 
 def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
