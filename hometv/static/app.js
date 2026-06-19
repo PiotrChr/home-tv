@@ -488,7 +488,7 @@ function mergeCleanupResults(results) {
   return merged;
 }
 
-async function cleanupMediaIds(mediaIds, label = "title") {
+async function cleanupMediaIds(mediaIds, label = "title", options = {}) {
   if (!isAdmin()) {
     showToast("Admin access required", "Metadata cleanup is only available to admins.");
     return null;
@@ -499,10 +499,11 @@ async function cleanupMediaIds(mediaIds, label = "title") {
     return null;
   }
   const results = [];
+  const batchSize = Math.max(1, Math.min(256, Number(options.batchSize || (ids.length > 1 ? 16 : 256))));
   try {
     return await withLoading(`Cleaning ${label}`, async () => {
-      for (let index = 0; index < ids.length; index += 256) {
-        const batch = ids.slice(index, index + 256);
+      for (let index = 0; index < ids.length; index += batchSize) {
+        const batch = ids.slice(index, index + batchSize);
         if (batch.length === 1) {
           results.push(await api(`/api/admin/metadata-cleanup/media/${batch[0]}?apply=true`, { method: "POST" }));
         } else {
@@ -4469,7 +4470,7 @@ async function cleanupAlbum(album, options = {}) {
   try {
     const detail = album.tracks?.length ? album : await loadAlbumDetail(album);
     const ids = mediaIdsFromItems(detail.tracks || []);
-    const result = await cleanupMediaIds(ids, detail.album || album.album || "album");
+    const result = await cleanupMediaIds(ids, detail.album || album.album || "album", { batchSize: 16 });
     if (result && options.refreshDetail) {
       renderAlbumDetail(await loadAlbumDetail(detail));
     } else if (result && options.refresh !== false && state.view === "library" && state.kind === "music") {
@@ -4841,7 +4842,7 @@ async function cleanupSeries(series, options = {}) {
   if (!showTitle) return null;
   try {
     const detail = series.seasons?.length ? series : await loadSeriesDetail(showTitle);
-    const result = await cleanupMediaIds(seriesEpisodeIds(detail), detail.show_title || showTitle);
+    const result = await cleanupMediaIds(seriesEpisodeIds(detail), detail.show_title || showTitle, { batchSize: 16 });
     if (result && options.refreshDetail) {
       await openSeries(detail.show_title || showTitle, { updateRoute: false });
     } else if (result && options.refresh !== false && state.view === "series") {
