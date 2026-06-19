@@ -1852,6 +1852,11 @@ nav {
   margin: 0;
 }
 
+.metadata-cleanup-actions button.is-loading svg {
+  color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
 .metadata-cleanup-progress {
   height: 6px;
   border-radius: 999px;
