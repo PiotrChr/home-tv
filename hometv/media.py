@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Settings
-from .database import ensure_album_for_media
+from .database import ensure_album_for_media, reconcile_music_albums
 
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m2ts"}
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
@@ -1196,6 +1196,8 @@ class MediaScanner:
             scanned += 1
         report("repairing", "Repairing catalog metadata")
         repairs = repair_catalog_metadata(conn, self.settings)
+        report("albums", "Reconciling album groups")
+        album_repairs = reconcile_music_albums(conn)
         report("episodes", "Looking up episode names")
         episode_titles = enrich_tv_episode_metadata(conn, self.settings)
         report("artwork", "Propagating album artwork")
@@ -1210,6 +1212,7 @@ class MediaScanner:
             "subtitles": subtitles,
             "pruned": pruned,
             "repairs": repairs,
+            "album_repairs": album_repairs,
             "episode_titles": episode_titles,
             "duplicates": duplicates,
         }
@@ -1870,6 +1873,7 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
         subtitles += discover_subtitles(conn, media_id, path, settings)
         imported += 1
     repairs = repair_catalog_metadata(conn, settings)
+    album_repairs = reconcile_music_albums(conn)
     artwork += propagate_music_album_art(conn)
     duplicates = mark_duplicate_media(conn)
     conn.commit()
@@ -1878,6 +1882,7 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
         "subtitles": subtitles,
         "artwork": artwork,
         "repairs": repairs,
+        "album_repairs": album_repairs,
         "duplicates": duplicates,
         "db_path": str(source_db),
     }

@@ -575,9 +575,11 @@ function showCleanupResultToast(result, label) {
   const cleaned = Number(summary.ai_labels || 0);
   const errors = Number(summary.ai_label_errors || 0);
   const artwork = Number(summary.ai_label_artwork || 0);
+  const metadata = Number(summary.ai_label_metadata || 0);
   const parts = [`${formatNumber(total)} checked`, `${formatNumber(changed)} changed`];
   if (cleaned) parts.push(`${formatNumber(cleaned)} clean`);
-  if (artwork) parts.push(`${pluralize(artwork, "poster")} fetched`);
+  if (metadata) parts.push(`${pluralize(metadata, "synopsis", "synopses")} refreshed`);
+  if (artwork) parts.push(`${pluralize(artwork, "artwork item")} fetched`);
   if (errors) parts.push(`${pluralize(errors, "batch")} failed`);
   showToast(errors ? "Cleanup had errors" : "Cleanup complete", `${label}: ${parts.join(" · ")}`, errors ? 9000 : 5200);
 }
@@ -3197,7 +3199,8 @@ function metadataCleanupSummary(result) {
     `${formatNumber(result.ai_label_changes || 0)} changed`,
   ];
   if (Number(result.ai_label_uncertain || 0) > 0) parts.push(`${formatNumber(result.ai_label_uncertain)} uncertain`);
-  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${formatNumber(result.ai_label_artwork)} posters fetched`);
+  if (Number(result.ai_label_metadata || 0) > 0) parts.push(`${formatNumber(result.ai_label_metadata)} synopses refreshed`);
+  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${formatNumber(result.ai_label_artwork)} artwork fetched`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${formatNumber(result.ai_label_errors)} batches failed`);
   return parts.join(" · ");
 }
@@ -6450,6 +6453,7 @@ function scanStepLabel(step) {
     discovering: "Finding media",
     cataloging: "Cataloging media",
     repairing: "Repairing metadata",
+    albums: "Merging album splits",
     episodes: "Fetching episode names",
     artwork: "Updating artwork",
     deduplicating: "Finding duplicates",
@@ -6491,8 +6495,10 @@ function libraryJobSummary(result) {
   if (Number(result.episode_titles || 0) > 0) parts.push(`${pluralize(result.episode_titles, "episode title")} scraped`);
   if (Number(result.artwork || 0) > 0) parts.push(`${pluralize(result.artwork, "art item")} copied`);
   if (Number(result.repairs || 0) > 0) parts.push(`${pluralize(result.repairs, "catalog fix")} applied`);
+  if (Number(result.album_repairs || 0) > 0) parts.push(`${pluralize(result.album_repairs, "album split")} merged`);
   if (Number(result.ai_labels || 0) > 0) parts.push(`${pluralize(result.ai_labels, "AI label")} cleaned`);
-  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${pluralize(result.ai_label_artwork, "poster")} fetched`);
+  if (Number(result.ai_label_metadata || 0) > 0) parts.push(`${pluralize(result.ai_label_metadata, "synopsis", "synopses")} refreshed`);
+  if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${pluralize(result.ai_label_artwork, "artwork item")} fetched`);
   if (Number(result.ai_label_requeued || 0) > 0) parts.push(`${pluralize(result.ai_label_requeued, "label")} rechecked`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${pluralize(result.ai_label_errors, "AI label batch")} failed`);
   if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);

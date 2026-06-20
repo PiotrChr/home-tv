@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.config import Settings
-from hometv.database import SCHEMA, backfill_media_album_ids, init_db
+from hometv.database import SCHEMA, backfill_media_album_ids, init_db, reconcile_music_albums
 from hometv.media import (
     MediaScanner,
     clean_title,
@@ -694,6 +694,8 @@ def test_album_api_keeps_release_folders_as_album_identity() -> None:
             },
         )
 
+    assert reconcile_music_albums(conn) == 0
+
     def override_db():
         yield conn
 
@@ -718,6 +720,51 @@ def test_album_api_keeps_release_folders_as_album_identity() -> None:
         assert detail["tracks"][0]["title"] == "Toxicity"
     finally:
         app_module.app.dependency_overrides.clear()
+
+
+def test_scan_merges_duplicate_album_rows_with_same_clean_identity(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for folder, offset in [("Kid A Mnesia rip A", 0), ("Kid A Mnesia rip B", 10)]:
+        for track in range(1, 3):
+            upsert_media(
+                conn,
+                {
+                    "path": f"/music/Radiohead/{folder}/{track:02d}.flac",
+                    "title": f"Track {offset + track}",
+                    "sort_title": f"track {offset + track}",
+                    "kind": "music",
+                    "library": "Music",
+                    "container": "flac",
+                    "mime_type": "audio/flac",
+                    "size_bytes": 100,
+                    "artist": "Radiohead",
+                    "album": "Kid A Mnesia",
+                    "year": 2021,
+                    "track": offset + track,
+                    "source": "scan",
+                },
+            )
+    conn.commit()
+    before = conn.execute("SELECT COUNT(*) AS count FROM albums").fetchone()["count"]
+    assert before == 2
+
+    settings = Settings(data_dir=tmp_path / "data", music_dir=tmp_path / "music")
+    result = MediaScanner(settings).scan(conn)
+
+    assert result["album_repairs"] == 1
+    albums = conn.execute(
+        """
+        SELECT a.id, a.artist, a.title, a.year, COUNT(m.id) AS track_count
+          FROM albums a
+          JOIN media m ON m.album_id = a.id
+         GROUP BY a.id
+        """
+    ).fetchall()
+    assert [(row["artist"], row["title"], row["year"], row["track_count"]) for row in albums] == [
+        ("Radiohead", "Kid A Mnesia", 2021, 4)
+    ]
 
 
 def test_album_backfill_merges_preexisting_split_labels_by_folder() -> None:

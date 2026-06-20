@@ -517,6 +517,125 @@ def ensure_album_for_media(conn: sqlite3.Connection, item: dict[str, Any], now: 
     return int(cur.lastrowid)
 
 
+def album_row_value(album: sqlite3.Row | dict[str, Any], key: str) -> Any:
+    if isinstance(album, sqlite3.Row):
+        return album[key] if key in album.keys() else None
+    return album.get(key)
+
+
+def album_merge_identity(album: sqlite3.Row | dict[str, Any]) -> tuple[str, str, int] | None:
+    artist = normalize_album_identity_part(album_row_value(album, "artist"))
+    title = normalize_album_identity_part(album_row_value(album, "title"))
+    year_value = album_row_value(album, "year") or album_row_value(album, "merge_year")
+    try:
+        year = int(year_value)
+    except (TypeError, ValueError):
+        return None
+    if not artist or not title:
+        return None
+    return (artist, title, year)
+
+
+def reconcile_music_albums(conn: sqlite3.Connection) -> int:
+    """Merge stale split album rows once cleaned labels prove the same identity."""
+
+    rows = conn.execute(
+        """
+        SELECT a.*,
+               COUNT(m.id) AS track_count,
+               SUM(CASE WHEN COALESCE(m.label_dirty, 1) = 0 THEN 1 ELSE 0 END) AS clean_track_count,
+               COALESCE(a.year, CASE WHEN MIN(m.year) = MAX(m.year) THEN MIN(m.year) END) AS merge_year,
+               MIN(CASE WHEN m.art_path IS NOT NULL AND m.art_path != '' THEN m.id END) AS fallback_art_media_id
+          FROM albums a
+          JOIN media m ON m.album_id = a.id
+         WHERE m.kind = 'music'
+         GROUP BY a.id
+         ORDER BY a.id
+        """
+    ).fetchall()
+    by_identity: dict[tuple[str, str, int], list[sqlite3.Row]] = {}
+    for row in rows:
+        identity = album_merge_identity(row)
+        if identity is None:
+            continue
+        by_identity.setdefault(identity, []).append(row)
+
+    now = utcnow()
+    repairs = 0
+    for albums in by_identity.values():
+        if len(albums) < 2:
+            continue
+        canonical = sorted(
+            albums,
+            key=lambda row: (
+                -int(row["clean_track_count"] or 0),
+                -int(row["track_count"] or 0),
+                0 if row["art_media_id"] else 1,
+                int(row["id"]),
+            ),
+        )[0]
+        canonical_id = int(canonical["id"])
+        duplicate_ids = [int(row["id"]) for row in albums if int(row["id"]) != canonical_id]
+        if not duplicate_ids:
+            continue
+        canonical_year = canonical["year"] or canonical["merge_year"]
+        candidate_art_media_id = canonical["art_media_id"] or canonical["fallback_art_media_id"]
+        for row in albums:
+            if candidate_art_media_id:
+                break
+            candidate_art_media_id = row["art_media_id"] or row["fallback_art_media_id"]
+
+        placeholders = ",".join("?" for _ in duplicate_ids)
+        conn.execute(f"UPDATE media SET album_id = ?, updated_at = ? WHERE album_id IN ({placeholders})", [canonical_id, now, *duplicate_ids])
+        conn.execute(
+            """
+            UPDATE media
+               SET artist = COALESCE(NULLIF(?, ''), artist),
+                   album = ?,
+                   year = COALESCE(?, year),
+                   updated_at = ?
+             WHERE album_id = ?
+            """,
+            (canonical["artist"], canonical["title"], canonical_year, now, canonical_id),
+        )
+        conn.execute(
+            """
+            UPDATE albums
+               SET artist = ?,
+                   title = ?,
+                   sort_title = ?,
+                   year = ?,
+                   art_media_id = COALESCE(?, art_media_id),
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                canonical["artist"],
+                canonical["title"],
+                canonical["sort_title"],
+                canonical_year,
+                candidate_art_media_id,
+                now,
+                canonical_id,
+            ),
+        )
+        conn.execute(f"DELETE FROM albums WHERE id IN ({placeholders})", duplicate_ids)
+        repairs += len(duplicate_ids)
+
+    orphaned = conn.execute(
+        """
+        SELECT a.id
+          FROM albums a
+          LEFT JOIN media m ON m.album_id = a.id
+         WHERE m.id IS NULL
+        """
+    ).fetchall()
+    for row in orphaned:
+        conn.execute("DELETE FROM albums WHERE id = ?", (row["id"],))
+        repairs += 1
+    return repairs
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -531,6 +650,7 @@ def init_db(settings: Settings) -> None:
         ensure_media_columns(conn)
         ensure_album_schema(conn)
         backfill_media_album_ids(conn)
+        reconcile_music_albums(conn)
         ensure_user_settings_columns(conn)
         ensure_user_media_progress_columns(conn)
         ensure_user_list_columns(conn)

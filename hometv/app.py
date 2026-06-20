@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
-from .database import album_sort_title, connect, ensure_album_for_media, init_db, row_to_dict, rows_to_dicts
+from .database import album_sort_title, connect, ensure_album_for_media, init_db, reconcile_music_albums, row_to_dict, rows_to_dicts
 from .downloads import create_download, run_download
 from .media import (
     MediaScanner,
@@ -2554,15 +2554,56 @@ def tmdb_params(base: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def fetch_tmdb_poster_url(item: dict[str, Any]) -> str | None:
-    if not (settings.tmdb_api_key.strip() or settings.tmdb_read_access_token.strip()):
+def clean_remote_metadata_text(value: Any, max_length: int = 5000) -> str | None:
+    if value is None:
         return None
+    text = " ".join(str(value).strip().split())
+    return text[:max_length] or None
+
+
+def media_has_existing_art(item: dict[str, Any]) -> bool:
+    existing = item.get("art_path")
+    return bool(existing and Path(str(existing)).exists())
+
+
+def tmdb_image_url(path: Any) -> str | None:
+    image_path = str(path or "").strip()
+    if not image_path:
+        return None
+    return f"{settings.tmdb_image_base_url.rstrip('/')}{image_path}"
+
+
+def tmdb_search_result_rank(result: dict[str, Any], query: str, year: int | None, kind: str) -> tuple[int, int, float]:
+    title = str(result.get("name") if kind == "tv" else result.get("title") or result.get("name") or "").strip()
+    normalized_title = normalize_sort_title(title)
+    normalized_query = normalize_sort_title(query)
+    if normalized_title == normalized_query:
+        title_rank = 0
+    elif normalized_title.startswith(normalized_query) or normalized_query.startswith(normalized_title):
+        title_rank = 1
+    elif normalized_query and (normalized_query in normalized_title or normalized_title in normalized_query):
+        title_rank = 2
+    else:
+        title_rank = 3
+    date = str(result.get("first_air_date") if kind == "tv" else result.get("release_date") or "")
+    result_year = clean_ai_int(date[:4], 1800, 2100)
+    year_rank = 0 if year is None or result_year == year else 1
+    popularity = result.get("popularity")
+    popularity_value = float(popularity) if isinstance(popularity, int | float) else 0.0
+    return (year_rank, title_rank, -popularity_value)
+
+
+def fetch_tmdb_clean_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    if not (settings.tmdb_api_key.strip() or settings.tmdb_read_access_token.strip()):
+        return {}
     kind = str(item.get("kind") or "")
+    if kind not in {"movie", "video", "tv"}:
+        return {}
     title = str((item.get("show_title") if kind == "tv" else item.get("title")) or "").strip()
     if not title:
-        return None
+        return {}
     endpoint = "search/tv" if kind == "tv" else "search/movie"
-    params: dict[str, Any] = {"query": title, "include_adult": "false"}
+    params: dict[str, Any] = {"query": title, "include_adult": "false", "language": "en-US"}
     year = clean_ai_int(item.get("year"), 1800, 2100)
     if year:
         params["first_air_date_year" if kind == "tv" else "year"] = year
@@ -2572,41 +2613,110 @@ def fetch_tmdb_poster_url(item: dict[str, Any]) -> str | None:
             response = client.get(url, params=tmdb_params(params), headers=tmdb_headers())
             response.raise_for_status()
             payload = response.json()
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                return {}
+            candidates = [result for result in results if isinstance(result, dict)]
+            if not candidates:
+                return {}
+            result = sorted(candidates, key=lambda candidate: tmdb_search_result_rank(candidate, title, year, kind))[0]
+            summary = clean_remote_metadata_text(result.get("overview"))
+            if kind == "tv":
+                tmdb_id = clean_ai_int(result.get("id"), 1)
+                season = clean_ai_int(item.get("season_number"), 0, 999)
+                episode = clean_ai_int(item.get("episode_number"), 0, 9999)
+                if tmdb_id is not None and season is not None and episode is not None:
+                    episode_url = f"{settings.tmdb_base_url.rstrip('/')}/tv/{tmdb_id}/season/{season}/episode/{episode}"
+                    try:
+                        episode_response = client.get(
+                            episode_url,
+                            params=tmdb_params({"language": "en-US"}),
+                            headers=tmdb_headers(),
+                        )
+                        episode_response.raise_for_status()
+                        episode_payload = episode_response.json()
+                        episode_summary = clean_remote_metadata_text(
+                            episode_payload.get("overview") if isinstance(episode_payload, dict) else None
+                        )
+                        if episode_summary:
+                            summary = episode_summary
+                    except Exception:  # noqa: BLE001
+                        pass
+    except Exception:  # noqa: BLE001
+        return {}
+    metadata: dict[str, Any] = {}
+    poster_url = tmdb_image_url(result.get("poster_path"))
+    if poster_url:
+        metadata["poster_url"] = poster_url
+    if summary:
+        metadata["summary"] = summary
+    return metadata
+
+
+def fetch_tmdb_poster_url(item: dict[str, Any]) -> str | None:
+    metadata = fetch_tmdb_clean_metadata(item)
+    poster_url = metadata.get("poster_url")
+    return str(poster_url) if poster_url else None
+
+
+def fetch_itunes_music_art_url(item: dict[str, Any]) -> str | None:
+    kind = str(item.get("kind") or "")
+    if kind != "music":
+        return None
+    album = str(item.get("album") or "").strip()
+    artist = str(item.get("artist") or item.get("grandparent_title") or "").strip()
+    title = str(item.get("title") or "").strip()
+    query = " ".join(part for part in [artist, album or title] if part).strip()
+    if not query:
+        return None
+    target_album = normalize_sort_title(album)
+    target_artist = normalize_sort_title(artist)
+    target_year = clean_ai_int(item.get("year"), 1800, 2100)
+
+    def result_rank(result: dict[str, Any]) -> tuple[int, int, int]:
+        result_album = normalize_sort_title(str(result.get("collectionName") or ""))
+        result_artist = normalize_sort_title(str(result.get("artistName") or ""))
+        album_rank = 0 if target_album and result_album == target_album else 1
+        if album_rank and target_album and result_album and (target_album in result_album or result_album in target_album):
+            album_rank = 1
+        elif album_rank:
+            album_rank = 2
+        artist_rank = 0 if target_artist and result_artist == target_artist else 1
+        release_year = clean_ai_int(str(result.get("releaseDate") or "")[:4], 1800, 2100)
+        year_rank = 0 if target_year is None or release_year == target_year else 1
+        return (album_rank, artist_rank, year_rank)
+
+    try:
+        with httpx.Client(timeout=8, follow_redirects=True) as client:
+            response = client.get(
+                ITUNES_SEARCH_URL,
+                params={"term": query, "media": "music", "entity": "album", "limit": 8},
+            )
+            response.raise_for_status()
+            payload = response.json()
     except Exception:  # noqa: BLE001
         return None
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         return None
-    for result in results:
-        if not isinstance(result, dict):
-            continue
-        poster_path = str(result.get("poster_path") or "").strip()
-        if poster_path:
-            return f"{settings.tmdb_image_base_url.rstrip('/')}{poster_path}"
+    candidates = [result for result in results if isinstance(result, dict)]
+    for result in sorted(candidates, key=result_rank):
+        artwork = str(result.get("artworkUrl100") or "").strip()
+        if artwork:
+            return re.sub(r"\d+x\d+bb", "600x600bb", artwork)
     return None
 
 
-def fetch_remote_art_for_clean_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
-    kind = str(item.get("kind") or "")
-    if kind not in {"movie", "video", "tv"}:
-        return False
-    media_id = clean_ai_int(item.get("id"), 1)
-    if media_id is None:
-        return False
-    existing = item.get("art_path")
-    if existing and Path(str(existing)).exists():
-        return False
-    poster_url = fetch_tmdb_poster_url(item)
-    if not poster_url:
-        return False
+def download_remote_art(conn: sqlite3.Connection, media_id: int, image_url: str) -> bool:
     try:
         with httpx.Client(timeout=12, follow_redirects=True) as client:
-            response = client.get(poster_url)
+            response = client.get(image_url)
             response.raise_for_status()
             body = response.content
+            content_type = response.headers.get("content-type")
     except Exception:  # noqa: BLE001
         return False
-    suffix = image_extension_from_response(response.headers.get("content-type"), body)
+    suffix = image_extension_from_response(content_type, body)
     if not suffix:
         return False
     destination = settings.art_dir / f"{media_id}{suffix}"
@@ -2619,6 +2729,117 @@ def fetch_remote_art_for_clean_item(conn: sqlite3.Connection, item: dict[str, An
     destination.write_bytes(body)
     conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (str(destination), utcnow(), media_id))
     return True
+
+
+def attach_existing_album_art(conn: sqlite3.Connection, item: dict[str, Any], media_id: int) -> bool:
+    album_id = clean_ai_int(item.get("album_id"), 1)
+    if album_id is None:
+        return False
+    rows = conn.execute(
+        """
+        SELECT id, art_path
+          FROM media
+         WHERE kind = 'music'
+           AND album_id = ?
+           AND art_path IS NOT NULL
+           AND art_path != ''
+         ORDER BY CASE WHEN id = (SELECT art_media_id FROM albums WHERE id = ?) THEN 0 ELSE 1 END,
+                  id
+         LIMIT 8
+        """,
+        (album_id, album_id),
+    ).fetchall()
+    for row in rows:
+        art_path = str(row["art_path"] or "")
+        if not art_path or not Path(art_path).exists():
+            continue
+        now = utcnow()
+        conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (art_path, now, media_id))
+        conn.execute(
+            "UPDATE albums SET art_media_id = COALESCE(art_media_id, ?), updated_at = ? WHERE id = ?",
+            (media_id, now, album_id),
+        )
+        return True
+    return False
+
+
+def update_album_art_media_id(conn: sqlite3.Connection, item: dict[str, Any], media_id: int) -> None:
+    album_id = clean_ai_int(item.get("album_id"), 1)
+    if album_id is None:
+        return
+    conn.execute(
+        "UPDATE albums SET art_media_id = ?, updated_at = ? WHERE id = ?",
+        (media_id, utcnow(), album_id),
+    )
+
+
+def fetch_remote_metadata_for_clean_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
+    kind = str(item.get("kind") or "")
+    if kind not in {"movie", "video", "tv"}:
+        return False
+    media_id = clean_ai_int(item.get("id"), 1)
+    if media_id is None:
+        return False
+    if clean_remote_metadata_text(item.get("summary")):
+        return False
+    metadata = item.get("_remote_metadata")
+    if not isinstance(metadata, dict):
+        metadata = fetch_tmdb_clean_metadata(item)
+        item["_remote_metadata"] = metadata
+    summary = clean_remote_metadata_text(metadata.get("summary"))
+    if not summary:
+        return False
+    conn.execute(
+        """
+        UPDATE media
+           SET summary = ?,
+               metadata_source = COALESCE(NULLIF(metadata_source, ''), ?),
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (summary, "tmdb", utcnow(), media_id),
+    )
+    item["summary"] = summary
+    if not item.get("metadata_source"):
+        item["metadata_source"] = "tmdb"
+    return True
+
+
+def fetch_remote_art_for_clean_item(conn: sqlite3.Connection, item: dict[str, Any]) -> bool:
+    kind = str(item.get("kind") or "")
+    if kind not in {"movie", "video", "tv", "music"}:
+        return False
+    media_id = clean_ai_int(item.get("id"), 1)
+    if media_id is None:
+        return False
+    if media_has_existing_art(item):
+        return False
+    if kind == "music":
+        if attach_existing_album_art(conn, item, media_id):
+            return True
+        image_url = fetch_itunes_music_art_url(item)
+    else:
+        metadata = item.get("_remote_metadata")
+        if not isinstance(metadata, dict):
+            metadata = fetch_tmdb_clean_metadata(item)
+            item["_remote_metadata"] = metadata
+        image_url = str(metadata.get("poster_url") or "").strip()
+    if not image_url:
+        return False
+    if not download_remote_art(conn, media_id, image_url):
+        return False
+    if kind == "music":
+        update_album_art_media_id(conn, item, media_id)
+    return True
+
+
+def enrich_clean_media_item(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, int]:
+    result = {"metadata": 0, "artwork": 0}
+    if fetch_remote_metadata_for_clean_item(conn, item):
+        result["metadata"] += 1
+    if fetch_remote_art_for_clean_item(conn, item):
+        result["artwork"] += 1
+    return result
 
 
 def music_album_id_for_item(
@@ -2977,6 +3198,7 @@ def run_ai_label_cleanup_batch(
                 "ai_label_batches": 0,
                 "ai_label_errors": 0,
                 "ai_label_artwork": 0,
+                "ai_label_metadata": 0,
                 "ai_label_changes": 0,
                 "ai_label_uncertain": 0,
                 "ai_label_total": 0,
@@ -3005,6 +3227,7 @@ def run_ai_label_cleanup_batch(
                 "ai_label_batches": 1,
                 "ai_label_errors": 1,
                 "ai_label_artwork": 0,
+                "ai_label_metadata": 0,
                 "ai_label_changes": 0,
                 "ai_label_uncertain": 0,
                 "ai_label_total": len(candidates),
@@ -3018,6 +3241,7 @@ def run_ai_label_cleanup_batch(
     changes = 0
     uncertain = 0
     artwork = 0
+    metadata = 0
     cleanup_log: list[dict[str, Any]] = []
     by_id = {int(item["id"]): item for item in candidates if item.get("id") is not None}
     for label_item in label_items:
@@ -3037,8 +3261,12 @@ def run_ai_label_cleanup_batch(
                 uncertain += 1
             if clean:
                 updated += 1
-                if row and fetch_remote_art_for_clean_item(conn, after_item):
-                    artwork += 1
+                if row:
+                    enrichment = enrich_clean_media_item(conn, after_item)
+                    artwork += enrichment["artwork"]
+                    metadata += enrichment["metadata"]
+                    if entry and (enrichment["artwork"] or enrichment["metadata"]):
+                        entry["enrichment"] = enrichment
         else:
             entry = ai_label_preview_log_entry(before_item, label_item)
             if confident:
@@ -3063,6 +3291,7 @@ def run_ai_label_cleanup_batch(
             "ai_label_batches": 1,
             "ai_label_errors": 0,
             "ai_label_artwork": artwork,
+            "ai_label_metadata": metadata,
             "ai_label_changes": changes,
             "ai_label_uncertain": uncertain,
             "ai_label_total": len(candidates),
@@ -3085,6 +3314,8 @@ def run_ai_label_cleanup(
         if progress:
             progress("ai_labels", "AI label cleanup skipped; AI is not configured", None, None)
         result = {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
+        result["ai_label_artwork"] = 0
+        result["ai_label_metadata"] = 0
         if include_log:
             result["ai_label_log"] = []
         return result
@@ -3100,6 +3331,7 @@ def run_ai_label_cleanup(
             "ai_label_errors": 0,
             "ai_label_requeued": requeued,
             "ai_label_artwork": 0,
+            "ai_label_metadata": 0,
             "ai_label_changes": 0,
             "ai_label_uncertain": 0,
         }
@@ -3110,6 +3342,7 @@ def run_ai_label_cleanup(
     changes = 0
     uncertain = 0
     artwork = 0
+    metadata = 0
     errors = 0
     cleanup_log: list[dict[str, Any]] = []
     batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
@@ -3121,6 +3354,7 @@ def run_ai_label_cleanup(
             "ai_label_errors": errors,
             "ai_label_requeued": requeued,
             "ai_label_artwork": artwork,
+            "ai_label_metadata": metadata,
             "ai_label_changes": changes,
             "ai_label_uncertain": uncertain,
             "ai_label_total": len(candidates),
@@ -3169,8 +3403,12 @@ def run_ai_label_cleanup(
                         uncertain += 1
                 if clean:
                     updated += 1
-                    if row and fetch_remote_art_for_clean_item(conn, after_item):
-                        artwork += 1
+                    if row:
+                        enrichment = enrich_clean_media_item(conn, after_item)
+                        artwork += enrichment["artwork"]
+                        metadata += enrichment["metadata"]
+                        if entry and (enrichment["artwork"] or enrichment["metadata"]):
+                            entry["enrichment"] = enrichment
                 if entry:
                     append_log_entry(entry)
         except Exception as exc:  # noqa: BLE001
@@ -4264,6 +4502,7 @@ def publish_staged_catalog(
                 current += 1
                 if progress and (current == len(media_rows) + len(subtitle_rows) or current % 100 == 0):
                     progress("publishing", "Publishing subtitles", current, total)
+            album_repairs = reconcile_music_albums(live_conn)
             duplicates = mark_duplicate_media(live_conn)
             current = total
             if progress:
@@ -4272,7 +4511,7 @@ def publish_staged_catalog(
         except Exception:
             live_conn.rollback()
             raise
-    return {"published": len(media_rows), "duplicates": duplicates}
+    return {"published": len(media_rows), "album_repairs": album_repairs, "duplicates": duplicates}
 
 
 def scan_job_update(job_id: str, **updates: Any) -> None:
