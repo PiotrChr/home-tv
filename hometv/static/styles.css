@@ -1206,7 +1206,7 @@ nav {
 
 .card-cleanup-menu {
   position: absolute;
-  top: 50px;
+  top: 8px;
   right: 8px;
 }
 
@@ -1214,10 +1214,6 @@ nav {
   width: 36px;
   min-height: 36px;
   padding: 0;
-}
-
-.album-cleanup-menu {
-  top: 8px;
 }
 
 .card-copy {
