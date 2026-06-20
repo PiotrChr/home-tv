@@ -627,6 +627,46 @@ def test_repair_catalog_metadata_keeps_real_episode_marker_in_movie_root() -> No
     assert media["show_title"] == "The Boys"
 
 
+def test_media_download_endpoint_serves_file_attachment(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    movie_path = tmp_path / "Movies" / "Download Me.mkv"
+    movie_path.parent.mkdir(parents=True)
+    movie_path.write_bytes(b"movie-bytes")
+    media_id = upsert_media(
+        conn,
+        {
+            "path": str(movie_path),
+            "title": "Download Me",
+            "sort_title": "download me",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": movie_path.stat().st_size,
+            "source": "scan",
+        },
+    )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "download-user", "password": "correct horse battery"})
+        response = client.get(f"/api/media/{media_id}/download")
+        assert response.status_code == 200
+        assert response.content == b"movie-bytes"
+        disposition = response.headers["content-disposition"]
+        assert disposition.startswith("attachment;")
+        assert "Download%20Me.mkv" in disposition
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_album_api_keeps_release_folders_as_album_identity() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

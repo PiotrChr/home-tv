@@ -417,33 +417,52 @@ function showToast(title, detail = "", timeoutMs = 5200) {
   return { element: toast, update, setProgress, remove };
 }
 
-function cleanupActionMenuMarkup(label = "Cleanup metadata", className = "") {
-  if (!isAdmin()) return "";
+function actionMenuMarkup(actions, className = "") {
+  if (!actions.length) return "";
   return `
     <details class="action-menu ${className}" data-action-menu>
       <summary title="Actions" aria-label="Actions"><i data-lucide="more-horizontal"></i></summary>
       <div class="action-menu-panel" role="menu">
-        <button type="button" data-action="cleanup" role="menuitem">
-          <i data-lucide="wand-sparkles"></i><span>${escapeHtml(label)}</span>
-        </button>
+        ${actions.map((action) => `
+          <button type="button" data-action="${escapeHtml(action.name)}" role="menuitem">
+            <i data-lucide="${escapeHtml(action.icon)}"></i><span>${escapeHtml(action.label)}</span>
+          </button>
+        `).join("")}
       </div>
     </details>
   `;
 }
 
-function bindCleanupActionMenu(root, handler) {
+function cleanupActionMenuMarkup(label = "Cleanup metadata", className = "") {
+  if (!isAdmin()) return "";
+  return actionMenuMarkup([{ name: "cleanup", icon: "wand-sparkles", label }], className);
+}
+
+function mediaActionMenuMarkup(className = "") {
+  const actions = [{ name: "download", icon: "download", label: "Download media" }];
+  if (isAdmin()) actions.push({ name: "cleanup", icon: "wand-sparkles", label: "Cleanup metadata" });
+  return actionMenuMarkup(actions, className);
+}
+
+function bindActionMenu(root, handlers) {
   const menu = root.querySelector("[data-action-menu]");
   if (!menu) return;
   menu.addEventListener("click", (event) => event.stopPropagation());
   menu.addEventListener("keydown", (event) => event.stopPropagation());
-  const cleanup = menu.querySelector('[data-action="cleanup"]');
-  if (!cleanup) return;
-  cleanup.addEventListener("click", async (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    menu.removeAttribute("open");
-    await handler();
+  Object.entries(handlers).forEach(([action, handler]) => {
+    const button = menu.querySelector(`[data-action="${action}"]`);
+    if (!button) return;
+    button.addEventListener("click", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      menu.removeAttribute("open");
+      await handler();
+    });
   });
+}
+
+function bindCleanupActionMenu(root, handler) {
+  bindActionMenu(root, { cleanup: handler });
 }
 
 function closeActionMenus() {
@@ -542,6 +561,17 @@ async function cleanupMediaItem(item, options = {}) {
   const result = await cleanupMediaIds([item.id], displayTitle(item) || "title");
   if (result && options.refresh !== false) await loadCurrentView();
   return result;
+}
+
+function downloadMediaItem(item) {
+  if (!item?.id) return;
+  const link = document.createElement("a");
+  link.href = `/api/media/${item.id}/download`;
+  link.download = "";
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 async function boot() {
@@ -4064,13 +4094,16 @@ function mediaCard(item, onClick) {
         <i data-lucide="list-plus"></i>
       </button>
     </div>
-    ${cleanupActionMenuMarkup("Cleanup metadata", "card-cleanup-menu")}
+    ${mediaActionMenuMarkup("card-cleanup-menu")}
     <div class="card-copy">
       <strong>${escapeHtml(displayTitle(item))}</strong>
       <span>${escapeHtml(metaLine(item))}</span>
     </div>
   `;
-  bindCleanupActionMenu(card, () => cleanupMediaItem(item));
+  bindActionMenu(card, {
+    download: () => downloadMediaItem(item),
+    cleanup: () => cleanupMediaItem(item),
+  });
   card.querySelector(".list-action").addEventListener("click", (event) => {
     event.stopPropagation();
     openListDialog(mediaListPayload(item));

@@ -5548,6 +5548,21 @@ def stream_media(media_id: int, request: Request, user: User, conn: Db) -> Respo
     return stream_file(Path(row["path"]), request)
 
 
+@app.get("/api/media/{media_id}/download")
+def download_media(media_id: int, user: User, conn: Db) -> Response:
+    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    path = Path(row["path"])
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(
+        path,
+        media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        filename=path.name,
+    )
+
+
 @app.get("/api/media/{media_id}/art")
 def media_art(media_id: int, user: User, conn: Db) -> Response:
     row = conn.execute("SELECT path, kind, art_path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
