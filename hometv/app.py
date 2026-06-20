@@ -75,6 +75,34 @@ AVATAR_MIME_EXTENSIONS = {
 MOVIE_REQUEST_STATUSES = {"pending", "handled", "added"}
 USER_FEEDBACK_STATUSES = {"open", "seen", "handled"}
 MCP_PROTOCOL_VERSION = "2025-03-26"
+MEDIA_SORT_ORDERS = {
+    "title_asc": "sort_title COLLATE NOCASE ASC, COALESCE(year, 0) ASC, title COLLATE NOCASE ASC, id ASC",
+    "title_desc": "sort_title COLLATE NOCASE DESC, COALESCE(year, 0) DESC, title COLLATE NOCASE DESC, id DESC",
+    "newest": "added_at DESC, id DESC",
+    "oldest": "added_at ASC, id ASC",
+    "year_desc": "COALESCE(year, 0) DESC, sort_title COLLATE NOCASE ASC, id ASC",
+    "year_asc": "CASE WHEN year IS NULL THEN 1 ELSE 0 END, year ASC, sort_title COLLATE NOCASE ASC, id ASC",
+    "rating_desc": "COALESCE(audience_rating, rating, 0) DESC, sort_title COLLATE NOCASE ASC, id ASC",
+}
+ALBUM_SORT_ORDERS = {
+    "artist_asc": "COALESCE(a.artist, '') COLLATE NOCASE ASC, a.sort_title COLLATE NOCASE ASC, a.id ASC",
+    "title_asc": "a.sort_title COLLATE NOCASE ASC, COALESCE(a.artist, '') COLLATE NOCASE ASC, a.id ASC",
+    "title_desc": "a.sort_title COLLATE NOCASE DESC, COALESCE(a.artist, '') COLLATE NOCASE ASC, a.id DESC",
+    "newest": "latest_added_at DESC, a.id DESC",
+    "oldest": "earliest_added_at ASC, a.id ASC",
+    "year_desc": "COALESCE(display_year, 0) DESC, COALESCE(a.artist, '') COLLATE NOCASE ASC, a.sort_title COLLATE NOCASE ASC, a.id ASC",
+    "year_asc": "CASE WHEN display_year IS NULL THEN 1 ELSE 0 END, display_year ASC, COALESCE(a.artist, '') COLLATE NOCASE ASC, a.sort_title COLLATE NOCASE ASC, a.id ASC",
+}
+SERIES_SORT_ORDERS = {
+    "title_asc": "show_title COLLATE NOCASE ASC",
+    "title_desc": "show_title COLLATE NOCASE DESC",
+    "newest": "latest_added_at DESC, show_title COLLATE NOCASE ASC",
+    "oldest": "earliest_added_at ASC, show_title COLLATE NOCASE ASC",
+    "year_desc": "COALESCE(first_year, 0) DESC, show_title COLLATE NOCASE ASC",
+    "year_asc": "CASE WHEN first_year IS NULL THEN 1 ELSE 0 END, first_year ASC, show_title COLLATE NOCASE ASC",
+    "episodes_desc": "episode_count DESC, show_title COLLATE NOCASE ASC",
+    "rating_desc": "COALESCE(avg_rating, 0) DESC, show_title COLLATE NOCASE ASC",
+}
 
 app = FastAPI(title="Home TV", version="0.1.0", swagger_ui_parameters={"persistAuthorization": True})
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
@@ -5098,6 +5126,39 @@ def update_movie_request(
     return {"status": "ok", "request": update_movie_request_status_value(conn, request_id, payload.status, user, payload.force)}
 
 
+def movie_duplicates_need_marking(conn: sqlite3.Connection) -> bool:
+    title_variant = conn.execute(
+        """
+        SELECT 1
+          FROM media
+         WHERE duplicate_of_id IS NULL
+           AND kind IN ('movie', 'video')
+           AND sort_title IS NOT NULL
+           AND sort_title != ''
+           AND year IS NOT NULL
+         GROUP BY lower(sort_title), year
+        HAVING COUNT(*) > 1
+         LIMIT 1
+        """
+    ).fetchone()
+    if title_variant:
+        return True
+    plex_variant = conn.execute(
+        """
+        SELECT 1
+          FROM media
+         WHERE duplicate_of_id IS NULL
+           AND kind IN ('movie', 'video')
+           AND (sort_title IS NULL OR sort_title = '' OR year IS NULL)
+           AND plex_rating_key IS NOT NULL
+         GROUP BY plex_rating_key
+        HAVING COUNT(*) > 1
+         LIMIT 1
+        """
+    ).fetchone()
+    return bool(plex_variant)
+
+
 @app.get("/api/media")
 def list_media(
     user: User,
@@ -5116,7 +5177,11 @@ def list_media(
     added_within_days: int | None = Query(None, ge=1, le=3650),
     limit: int = Query(80, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    sort: str = Query("title_asc"),
 ) -> dict[str, Any]:
+    if (not kind or kind in {"all", "movie", "video"}) and movie_duplicates_need_marking(conn):
+        if mark_duplicate_media(conn):
+            conn.commit()
     clauses = ["duplicate_of_id IS NULL"]
     params: list[Any] = []
     if kind and kind != "all":
@@ -5163,17 +5228,21 @@ def list_media(
         clauses.append("added_at >= ?")
         params.append(cutoff)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    sort_key = sort if sort in MEDIA_SORT_ORDERS else "title_asc"
+    order_by = MEDIA_SORT_ORDERS[sort_key]
+    total = conn.execute(f"SELECT COUNT(*) AS count FROM media {where}", params).fetchone()["count"]
     rows = conn.execute(
         f"""
         SELECT *
           FROM media
           {where}
-         ORDER BY sort_title, COALESCE(year, 0), title
+         ORDER BY {order_by}
+         LIMIT ? OFFSET ?
         """,
-        params,
+        (*params, limit, offset),
     ).fetchall()
-    items = annotate_media_items_with_user_state(conn, int(user["id"]), dedupe_media_items(media_rows_to_dicts(rows)))
-    return {"items": items[offset : offset + limit], "total": len(items)}
+    items = annotate_media_items_with_user_state(conn, int(user["id"]), media_rows_to_dicts(rows))
+    return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
 
 
 def media_with_progress_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -5535,6 +5604,8 @@ def list_albums(
     conn: Db,
     q: str | None = None,
     limit: int = Query(120, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    sort: str = Query("artist_asc"),
 ) -> dict[str, Any]:
     if repair_music_album_index(conn):
         conn.commit()
@@ -5545,6 +5616,17 @@ def list_albums(
         like = f"%{q}%"
         params.extend([like, like])
     where = " AND ".join(clauses)
+    total = conn.execute(
+        f"""
+        SELECT COUNT(DISTINCT a.id) AS count
+          FROM albums a
+          JOIN media m ON m.album_id = a.id
+         WHERE {where}
+        """,
+        params,
+    ).fetchone()["count"]
+    sort_key = sort if sort in ALBUM_SORT_ORDERS else "artist_asc"
+    order_by = ALBUM_SORT_ORDERS[sort_key]
     rows = conn.execute(
         f"""
         SELECT a.id,
@@ -5553,19 +5635,22 @@ def list_albums(
                a.folder_key,
                COUNT(m.id) AS track_count,
                COALESCE(a.year, MIN(m.year)) AS year,
+               COALESCE(a.year, MIN(m.year)) AS display_year,
                a.folder_title,
                COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id,
-               MIN(m.sort_title) AS first_sort_title
+               MIN(m.sort_title) AS first_sort_title,
+               MIN(m.added_at) AS earliest_added_at,
+               MAX(m.added_at) AS latest_added_at
           FROM albums a
           JOIN media m ON m.album_id = a.id
          WHERE {where}
          GROUP BY a.id
-         ORDER BY COALESCE(a.artist, ''), a.title, a.id
-         LIMIT ?
+         ORDER BY {order_by}
+         LIMIT ? OFFSET ?
         """,
-        (*params, limit),
+        (*params, limit, offset),
     ).fetchall()
-    return {"items": rows_to_dicts(rows)}
+    return {"items": rows_to_dicts(rows), "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
 
 
 @app.get("/api/albums/detail")
@@ -5648,13 +5733,34 @@ def get_album(
 
 
 @app.get("/api/series")
-def list_series(user: User, conn: Db, q: str | None = None) -> dict[str, Any]:
+def list_series(
+    user: User,
+    conn: Db,
+    q: str | None = None,
+    limit: int = Query(80, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    sort: str = Query("title_asc"),
+) -> dict[str, Any]:
     clauses = ["kind = 'tv'", "show_title IS NOT NULL", "show_title != ''"]
     params: list[Any] = []
     if q:
         clauses.append("show_title LIKE ?")
         params.append(f"%{q}%")
     where = " AND ".join(clauses)
+    total = conn.execute(
+        f"""
+        SELECT COUNT(*) AS count
+          FROM (
+            SELECT show_title
+              FROM media
+             WHERE {where}
+             GROUP BY show_title
+          )
+        """,
+        params,
+    ).fetchone()["count"]
+    sort_key = sort if sort in SERIES_SORT_ORDERS else "title_asc"
+    order_by = SERIES_SORT_ORDERS[sort_key]
     rows = conn.execute(
         f"""
         SELECT show_title,
@@ -5662,15 +5768,19 @@ def list_series(user: User, conn: Db, q: str | None = None) -> dict[str, Any]:
                COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
                MIN(year) AS first_year,
                MAX(year) AS last_year,
+               AVG(COALESCE(audience_rating, rating)) AS avg_rating,
+               MIN(added_at) AS earliest_added_at,
+               MAX(added_at) AS latest_added_at,
                COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
           FROM media
          WHERE {where}
          GROUP BY show_title
-         ORDER BY show_title
+         ORDER BY {order_by}
+         LIMIT ? OFFSET ?
         """,
-        params,
+        (*params, limit, offset),
     ).fetchall()
-    return {"items": rows_to_dicts(rows)}
+    return {"items": rows_to_dicts(rows), "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
 
 
 @app.get("/api/series/{show_title:path}")

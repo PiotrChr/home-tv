@@ -190,11 +190,13 @@
 
         <section id="library-view">
           <div id="active-filters" class="active-filters hidden"></div>
+          <div id="library-list-controls" class="list-controls hidden"></div>
           <div class="library-layout">
             <div>
               <section id="music-playlists" class="music-playlists hidden"></section>
               <div id="grid" class="media-grid"></div>
               <div id="empty" class="empty hidden">No media found.</div>
+              <div id="library-load-more" class="list-load-more hidden" aria-live="polite"></div>
             </div>
             <aside id="album-detail" class="collection-detail album-detail hidden"></aside>
           </div>
@@ -421,9 +423,13 @@
         </section>
 
         <section id="series-view" class="series-view hidden">
-          <div id="series-grid" class="media-grid"></div>
+          <div>
+            <div id="series-list-controls" class="list-controls hidden"></div>
+            <div id="series-grid" class="media-grid"></div>
+            <div id="series-empty" class="empty hidden">No series found.</div>
+            <div id="series-load-more" class="list-load-more hidden" aria-live="polite"></div>
+          </div>
           <div id="series-detail" class="collection-detail series-detail hidden"></div>
-          <div id="series-empty" class="empty hidden">No series found.</div>
         </section>
 
         <section id="downloads-view" class="downloads-view hidden">

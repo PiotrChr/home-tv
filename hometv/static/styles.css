@@ -2477,6 +2477,45 @@ nav {
   padding: 0 10px;
 }
 
+.list-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.list-sort-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.list-sort-control select {
+  min-height: 36px;
+  min-width: 160px;
+  padding: 0 34px 0 10px;
+}
+
+.list-count {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: right;
+}
+
+.list-load-more {
+  min-height: 52px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .catalog-summary {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
@@ -4860,6 +4899,20 @@ video {
   #library-view.has-detail .library-layout,
   .series-view:not(.hidden) {
     grid-template-columns: 1fr;
+  }
+
+  .list-controls {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .list-sort-control,
+  .list-sort-control select {
+    width: 100%;
+  }
+
+  .list-count {
+    text-align: left;
   }
 
   .collection-detail {

@@ -863,6 +863,132 @@ def test_album_list_repairs_tracks_with_missing_album_id() -> None:
         conn.close()
 
 
+def test_album_api_paginates_album_browser_results() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for index, album in enumerate(["Alpha", "Beta", "Gamma"], start=1):
+        upsert_media(
+            conn,
+            {
+                "path": f"/music/Artist/{album}/01.flac",
+                "title": "Track",
+                "sort_title": "track",
+                "kind": "music",
+                "library": "Music",
+                "container": "flac",
+                "mime_type": "audio/flac",
+                "size_bytes": 100,
+                "artist": "Artist",
+                "album": album,
+                "year": 2000 + index,
+                "track": 1,
+                "source": "scan",
+            },
+        )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "album-page-user", "password": "correct horse battery"})
+        page = client.get("/api/albums", params={"limit": 1, "offset": 1, "sort": "title_asc"}).json()
+        assert page["total"] == 3
+        assert page["limit"] == 1
+        assert page["offset"] == 1
+        assert page["sort"] == "title_asc"
+        assert [item["album"] for item in page["items"]] == ["Beta"]
+        year_page = client.get("/api/albums", params={"limit": 2, "sort": "year_desc"}).json()
+        assert [item["album"] for item in year_page["items"]] == ["Gamma", "Beta"]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_media_api_paginates_and_sorts_results() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for title, year in [("Alpha", 2001), ("Beta", 2003), ("Gamma", 2002)]:
+        upsert_media(
+            conn,
+            {
+                "path": f"/movies/{title}.mkv",
+                "title": title,
+                "sort_title": title.lower(),
+                "kind": "movie",
+                "library": "Movies",
+                "container": "mkv",
+                "mime_type": "video/x-matroska",
+                "size_bytes": 100,
+                "year": year,
+                "source": "scan",
+            },
+        )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "media-page-user", "password": "correct horse battery"})
+        page = client.get("/api/media", params={"kind": "movie", "limit": 2, "offset": 0, "sort": "year_desc"}).json()
+        assert page["total"] == 3
+        assert page["sort"] == "year_desc"
+        assert [item["title"] for item in page["items"]] == ["Beta", "Gamma"]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_series_api_paginates_and_sorts_results() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    shows = [("Short Show", 1), ("Long Show", 3), ("Middle Show", 2)]
+    for show_title, episodes in shows:
+        for episode in range(1, episodes + 1):
+            upsert_media(
+                conn,
+                {
+                    "path": f"/tv/{show_title}/S01E{episode:02d}.mkv",
+                    "title": f"{show_title} Episode {episode}",
+                    "sort_title": f"{show_title.lower()} episode {episode}",
+                    "kind": "tv",
+                    "library": "TV",
+                    "container": "mkv",
+                    "mime_type": "video/x-matroska",
+                    "size_bytes": 100,
+                    "year": 2020,
+                    "show_title": show_title,
+                    "season_number": 1,
+                    "episode_number": episode,
+                    "source": "scan",
+                },
+            )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "series-page-user", "password": "correct horse battery"})
+        page = client.get("/api/series", params={"limit": 2, "offset": 0, "sort": "episodes_desc"}).json()
+        assert page["total"] == 3
+        assert page["sort"] == "episodes_desc"
+        assert [(item["show_title"], item["episode_count"]) for item in page["items"]] == [
+            ("Long Show", 3),
+            ("Middle Show", 2),
+        ]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_album_backfill_merges_preexisting_split_labels_by_folder() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

@@ -6,6 +6,25 @@ const state = {
   query: "",
   filters: {},
   media: [],
+  albums: [],
+  series: [],
+  listSort: {
+    all: "title_asc",
+    movie: "title_asc",
+    music: "artist_asc",
+    tv: "title_asc",
+    series: "title_asc",
+  },
+  pagedList: {
+    key: "",
+    mode: "",
+    loading: false,
+    done: true,
+    offset: 0,
+    total: 0,
+    limit: 60,
+    token: 0,
+  },
   lists: [],
   listMemberships: new Map(),
   activeListId: null,
@@ -75,8 +94,40 @@ const state = {
 };
 
 const el = (id) => document.getElementById(id);
+const LIST_PAGE_SIZE = 60;
+const LIST_SORT_OPTIONS = {
+  media: [
+    ["title_asc", "Title A-Z"],
+    ["title_desc", "Title Z-A"],
+    ["newest", "Recently added"],
+    ["oldest", "Oldest added"],
+    ["year_desc", "Newest year"],
+    ["year_asc", "Oldest year"],
+    ["rating_desc", "Top rated"],
+  ],
+  albums: [
+    ["artist_asc", "Artist A-Z"],
+    ["title_asc", "Album A-Z"],
+    ["title_desc", "Album Z-A"],
+    ["newest", "Recently added"],
+    ["oldest", "Oldest added"],
+    ["year_desc", "Newest year"],
+    ["year_asc", "Oldest year"],
+  ],
+  series: [
+    ["title_asc", "Title A-Z"],
+    ["title_desc", "Title Z-A"],
+    ["newest", "Recently added"],
+    ["oldest", "Oldest added"],
+    ["year_desc", "Newest year"],
+    ["year_asc", "Oldest year"],
+    ["episodes_desc", "Most episodes"],
+    ["rating_desc", "Top rated"],
+  ],
+};
 let activeTooltipTarget = null;
 let tooltipShowTimer = null;
+let listObserver = null;
 const debouncedMusicQueueSearch = debounce(searchMusicQueueTracks, 240);
 
 async function api(path, options = {}) {
@@ -1563,6 +1614,7 @@ async function loadCurrentView() {
 }
 
 function hideViews() {
+  disconnectListObserver();
   [
     "dashboard-view",
     "library-view",
@@ -4071,21 +4123,21 @@ function makeSocialRowClickable(row, action, label) {
 }
 
 async function loadMedia() {
-  if (shouldShowAlbumBrowser()) {
-    return loadMusicAlbums();
-  }
   return withLoading(mediaLoadingLabel(), async () => {
-    hideMusicPlaylists();
-    clearLibraryDetail();
-    const params = new URLSearchParams({ kind: state.kind, limit: "180" });
-    if (state.query) params.set("q", state.query);
-    for (const [key, value] of Object.entries(state.filters)) {
-      if (value !== undefined && value !== null && value !== "") params.set(key, value);
+    const mode = shouldShowAlbumBrowser() ? "albums" : "media";
+    resetPagedList(mode);
+    state.media = [];
+    state.albums = [];
+    prepareLibraryGrid(mode);
+    if (mode === "albums") {
+      await loadLists();
+      renderMusicPlaylists(state.lists.filter((list) => list.kind === "listening"));
+    } else {
+      hideMusicPlaylists();
     }
-    const data = await api(`/api/media?${params}`);
-    state.media = data.items;
+    clearLibraryDetail();
     renderActiveFilters();
-    renderMediaList("grid", "empty", state.media);
+    await loadNextLibraryPage();
   });
 }
 
@@ -4094,13 +4146,7 @@ function shouldShowAlbumBrowser() {
 }
 
 async function loadMusicAlbums() {
-  return withLoading("Loading albums", async () => {
-    clearLibraryDetail();
-    renderActiveFilters();
-    const [albums] = await Promise.all([api("/api/albums?limit=180"), loadLists()]);
-    renderMusicPlaylists(state.lists.filter((list) => list.kind === "listening"));
-    renderAlbumList("grid", "empty", albums.items || []);
-  });
+  return loadMedia();
 }
 
 function hideMusicPlaylists() {
@@ -4117,6 +4163,171 @@ function mediaLoadingLabel() {
   if (state.kind === "music") return "Loading music";
   if (state.kind === "tv") return "Loading episodes";
   return "Loading library";
+}
+
+function resetPagedList(mode) {
+  state.pagedList = {
+    key: currentPagedListKey(mode),
+    mode,
+    loading: false,
+    done: false,
+    offset: 0,
+    total: 0,
+    limit: LIST_PAGE_SIZE,
+    token: state.pagedList.token + 1,
+  };
+  updateListLoadMore(mode);
+}
+
+function currentPagedListKey(mode) {
+  return JSON.stringify({
+    view: state.view,
+    kind: state.kind,
+    query: state.query,
+    filters: state.filters,
+    sort: currentListSort(mode),
+  });
+}
+
+function listSortStateKey(mode) {
+  if (mode === "series") return "series";
+  if (mode === "albums") return "music";
+  return state.kind || "all";
+}
+
+function currentListSort(mode) {
+  const options = LIST_SORT_OPTIONS[mode] || LIST_SORT_OPTIONS.media;
+  const fallback = mode === "albums" ? "artist_asc" : "title_asc";
+  const value = state.listSort[listSortStateKey(mode)] || fallback;
+  return options.some(([key]) => key === value) ? value : fallback;
+}
+
+function setCurrentListSort(mode, value) {
+  state.listSort[listSortStateKey(mode)] = value;
+}
+
+function listCountLabel(mode) {
+  if (mode === "albums") return "album";
+  if (mode === "series") return "series";
+  return "title";
+}
+
+function renderListControls(id, mode, loaded, total) {
+  const container = el(id);
+  if (!container) return;
+  const options = LIST_SORT_OPTIONS[mode] || LIST_SORT_OPTIONS.media;
+  const current = currentListSort(mode);
+  container.classList.remove("hidden");
+  container.innerHTML = `
+    <label class="list-sort-control">
+      <span>Sort</span>
+      <select aria-label="Sort ${escapeHtml(listCountLabel(mode))} list">
+        ${options.map(([value, label]) => `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+      </select>
+    </label>
+    <span class="list-count">${escapeHtml(listLoadedText(mode, loaded, total))}</span>
+  `;
+  container.querySelector("select").addEventListener("change", async (event) => {
+    setCurrentListSort(mode, event.target.value);
+    if (state.view === "series") await loadCurrentView();
+    else await loadMedia();
+  });
+}
+
+function listLoadedText(mode, loaded, total) {
+  const label = listCountLabel(mode);
+  const noun = mode === "series" || Number(total) === 1 ? label : `${label}s`;
+  if (total > 0) return `${formatNumber(Math.min(loaded, total))} of ${formatNumber(total)} ${noun}`;
+  return `0 ${mode === "series" ? label : `${label}s`}`;
+}
+
+async function loadNextLibraryPage() {
+  const mode = shouldShowAlbumBrowser() ? "albums" : "media";
+  if (state.view !== "library" || state.pagedList.mode !== mode || state.pagedList.loading || state.pagedList.done) return;
+  const token = state.pagedList.token;
+  state.pagedList.loading = true;
+  updateListLoadMore(mode);
+  try {
+    const data = mode === "albums" ? await fetchAlbumPage() : await fetchMediaPage();
+    if (state.pagedList.token !== token || state.view !== "library") return;
+    const items = data.items || [];
+    state.pagedList.total = Number(data.total || 0);
+    state.pagedList.offset += items.length;
+    state.pagedList.done = !items.length || state.pagedList.offset >= state.pagedList.total || items.length < state.pagedList.limit;
+    if (mode === "albums") {
+      state.albums.push(...items);
+      appendAlbumList("grid", "empty", items, state.albums.length);
+      renderListControls("library-list-controls", mode, state.albums.length, state.pagedList.total);
+    } else {
+      state.media.push(...items);
+      appendMediaList("grid", "empty", items, state.media.length);
+      renderListControls("library-list-controls", mode, state.media.length, state.pagedList.total);
+    }
+  } finally {
+    if (state.pagedList.token === token && state.view === "library" && state.pagedList.mode === mode) {
+      state.pagedList.loading = false;
+      updateListLoadMore(mode);
+      observeListLoadMore(mode);
+    }
+  }
+}
+
+function fetchMediaPage() {
+  const params = new URLSearchParams({
+    kind: state.kind,
+    limit: String(state.pagedList.limit),
+    offset: String(state.pagedList.offset),
+    sort: currentListSort("media"),
+  });
+  if (state.query) params.set("q", state.query);
+  for (const [key, value] of Object.entries(state.filters)) {
+    if (value !== undefined && value !== null && value !== "") params.set(key, value);
+  }
+  return api(`/api/media?${params}`);
+}
+
+function fetchAlbumPage() {
+  const params = new URLSearchParams({
+    limit: String(state.pagedList.limit),
+    offset: String(state.pagedList.offset),
+    sort: currentListSort("albums"),
+  });
+  return api(`/api/albums?${params}`);
+}
+
+function listLoadMoreId(mode) {
+  return mode === "series" ? "series-load-more" : "library-load-more";
+}
+
+function updateListLoadMore(mode) {
+  const node = el(listLoadMoreId(mode));
+  if (!node) return;
+  const active = state.pagedList.mode === mode;
+  const visible = active && (state.pagedList.loading || !state.pagedList.done);
+  node.classList.toggle("hidden", !visible);
+  node.textContent = state.pagedList.loading ? "Loading more..." : "";
+}
+
+function observeListLoadMore(mode) {
+  disconnectListObserver();
+  if (state.pagedList.mode !== mode || state.pagedList.done || state.pagedList.loading) return;
+  const target = el(listLoadMoreId(mode));
+  if (!target) return;
+  if (!listObserver) {
+    listObserver = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      if (state.view === "series") {
+        loadNextSeriesPage().catch((error) => showToast("Series failed to load", error.message, 8000));
+      } else if (state.view === "library") {
+        loadNextLibraryPage().catch((error) => showToast("Library failed to load", error.message, 8000));
+      }
+    }, { rootMargin: "640px 0px" });
+  }
+  listObserver.observe(target);
+}
+
+function disconnectListObserver() {
+  if (listObserver) listObserver.disconnect();
 }
 
 function renderActiveFilters() {
@@ -4150,10 +4361,15 @@ function renderMediaList(gridId, emptyId, items) {
   const grid = el(gridId);
   grid.innerHTML = "";
   grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
-  el(emptyId).classList.toggle("hidden", items.length > 0);
-  for (const item of items) {
-    grid.appendChild(mediaCard(item, () => openMediaItem(item)));
-  }
+  appendMediaList(gridId, emptyId, items, items.length);
+}
+
+function prepareLibraryGrid(mode) {
+  const grid = el("grid");
+  grid.innerHTML = "";
+  grid.appendChild(aiRecommendTile({ album: mode === "albums", mediaKind: state.kind === "music" ? "music" : "movie" }));
+  el("empty").classList.add("hidden");
+  renderListControls("library-list-controls", mode, 0, 0);
   icons();
 }
 
@@ -4161,7 +4377,21 @@ function renderAlbumList(gridId, emptyId, albums) {
   const grid = el(gridId);
   grid.innerHTML = "";
   grid.appendChild(aiRecommendTile({ album: true, mediaKind: "music" }));
-  el(emptyId).classList.toggle("hidden", albums.length > 0);
+  appendAlbumList(gridId, emptyId, albums, albums.length);
+}
+
+function appendMediaList(gridId, emptyId, items, loadedCount = items.length) {
+  const grid = el(gridId);
+  el(emptyId).classList.toggle("hidden", loadedCount > 0);
+  for (const item of items) {
+    grid.appendChild(mediaCard(item, () => openMediaItem(item)));
+  }
+  icons();
+}
+
+function appendAlbumList(gridId, emptyId, albums, loadedCount = albums.length) {
+  const grid = el(gridId);
+  el(emptyId).classList.toggle("hidden", loadedCount > 0);
   for (const album of albums) {
     grid.appendChild(albumCard(album));
   }
@@ -5003,43 +5233,92 @@ async function showNewMovies() {
 
 async function loadSeries() {
   return withLoading(state.query ? "Searching series" : "Loading series", async () => {
-    const params = new URLSearchParams();
-    if (state.query) params.set("q", state.query);
-    const data = await api(`/api/series?${params}`);
-    const grid = el("series-grid");
-    grid.innerHTML = "";
-    grid.appendChild(aiRecommendTile({ mediaKind: "series" }));
-    el("series-empty").classList.toggle("hidden", data.items.length > 0);
+    resetPagedList("series");
+    state.series = [];
+    prepareSeriesGrid();
     el("series-detail").classList.add("hidden");
     el("series-view").classList.remove("has-detail");
-    for (const show of data.items) {
-      const card = interactiveCard(() => openSeries(show.show_title));
-      card.innerHTML = `
-        <div class="poster">
-          ${posterImageMarkup(show.art_media_id, "tv")}
-          <button type="button" class="card-action recommend-action" title="Recommend series" aria-label="Recommend ${escapeHtml(show.show_title)}">
-            <i data-lucide="send"></i>
-          </button>
-        </div>
-        ${seriesActionMenuMarkup("card-cleanup-menu")}
-        <div class="card-copy">
-          <strong>${escapeHtml(show.show_title)}</strong>
-          <span>${escapeHtml(seriesMetaLine(show))}</span>
-        </div>
-      `;
-      bindActionMenu(card, {
-        download: () => downloadSeries(show),
-        list: () => openListDialog(seriesListPayload(show)),
-        cleanup: () => cleanupSeries(show),
-      });
-      card.querySelector(".recommend-action").addEventListener("click", (event) => {
-        event.stopPropagation();
-        openRecommendDialog(seriesRecommendationPayload(show));
-      });
-      grid.appendChild(card);
-    }
-    icons();
+    await loadNextSeriesPage();
   });
+}
+
+function prepareSeriesGrid() {
+  const grid = el("series-grid");
+  grid.innerHTML = "";
+  grid.appendChild(aiRecommendTile({ mediaKind: "series" }));
+  el("series-empty").classList.add("hidden");
+  renderListControls("series-list-controls", "series", 0, 0);
+  icons();
+}
+
+async function loadNextSeriesPage() {
+  if (state.view !== "series" || state.pagedList.mode !== "series" || state.pagedList.loading || state.pagedList.done) return;
+  const token = state.pagedList.token;
+  state.pagedList.loading = true;
+  updateListLoadMore("series");
+  try {
+    const data = await fetchSeriesPage();
+    if (state.pagedList.token !== token || state.view !== "series") return;
+    const items = data.items || [];
+    state.pagedList.total = Number(data.total || 0);
+    state.pagedList.offset += items.length;
+    state.pagedList.done = !items.length || state.pagedList.offset >= state.pagedList.total || items.length < state.pagedList.limit;
+    state.series.push(...items);
+    appendSeriesList(items, state.series.length);
+    renderListControls("series-list-controls", "series", state.series.length, state.pagedList.total);
+  } finally {
+    if (state.pagedList.token === token && state.view === "series" && state.pagedList.mode === "series") {
+      state.pagedList.loading = false;
+      updateListLoadMore("series");
+      observeListLoadMore("series");
+    }
+  }
+}
+
+function fetchSeriesPage() {
+  const params = new URLSearchParams({
+    limit: String(state.pagedList.limit),
+    offset: String(state.pagedList.offset),
+    sort: currentListSort("series"),
+  });
+  if (state.query) params.set("q", state.query);
+  return api(`/api/series?${params}`);
+}
+
+function appendSeriesList(items, loadedCount = items.length) {
+  const grid = el("series-grid");
+  el("series-empty").classList.toggle("hidden", loadedCount > 0);
+  for (const show of items) {
+    grid.appendChild(seriesCard(show));
+  }
+  icons();
+}
+
+function seriesCard(show) {
+  const card = interactiveCard(() => openSeries(show.show_title));
+  card.innerHTML = `
+    <div class="poster">
+      ${posterImageMarkup(show.art_media_id, "tv")}
+      <button type="button" class="card-action recommend-action" title="Recommend series" aria-label="Recommend ${escapeHtml(show.show_title)}">
+        <i data-lucide="send"></i>
+      </button>
+    </div>
+    ${seriesActionMenuMarkup("card-cleanup-menu")}
+    <div class="card-copy">
+      <strong>${escapeHtml(show.show_title)}</strong>
+      <span>${escapeHtml(seriesMetaLine(show))}</span>
+    </div>
+  `;
+  bindActionMenu(card, {
+    download: () => downloadSeries(show),
+    list: () => openListDialog(seriesListPayload(show)),
+    cleanup: () => cleanupSeries(show),
+  });
+  card.querySelector(".recommend-action").addEventListener("click", (event) => {
+    event.stopPropagation();
+    openRecommendDialog(seriesRecommendationPayload(show));
+  });
+  return card;
 }
 
 async function openSeries(showTitle, options = {}) {
