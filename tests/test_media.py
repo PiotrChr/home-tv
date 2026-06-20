@@ -1,4 +1,6 @@
+import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -11,6 +13,7 @@ from hometv.media import (
     clean_title,
     mark_duplicate_media,
     parse_media_file,
+    probe_media,
     repair_catalog_metadata,
     upsert_media,
     upsert_subtitle,
@@ -226,6 +229,64 @@ def test_parse_media_file_canonicalizes_show_title_with_year_marker() -> None:
     assert item["show_title"] == "The Boys"
     assert item["season_number"] == 4
     assert item["episode_number"] == 1
+
+
+def test_probe_media_extracts_audio_tracks(monkeypatch) -> None:
+    payload = {
+        "format": {"duration": "120.5"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "width": 1920, "height": 1080},
+            {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "channels": 2,
+                "tags": {"language": "eng", "title": "English"},
+                "disposition": {"default": 1},
+            },
+            {
+                "index": 2,
+                "codec_type": "audio",
+                "codec_name": "ac3",
+                "channels": 6,
+                "tags": {"language": "pol"},
+                "disposition": {"default": 0},
+            },
+        ],
+    }
+
+    monkeypatch.setattr("hometv.media.shutil.which", lambda name: "/usr/bin/ffprobe" if name == "ffprobe" else None)
+    monkeypatch.setattr(
+        "hometv.media.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=json.dumps(payload), stderr=""),
+    )
+
+    result = probe_media(Path("/movies/example.mkv"))
+
+    assert result["duration_seconds"] == 120.5
+    assert result["width"] == 1920
+    assert result["height"] == 1080
+    assert result["audio_tracks"] == [
+        {
+            "index": 0,
+            "stream_index": 1,
+            "codec": "aac",
+            "language": "eng",
+            "title": "English",
+            "channels": 2,
+            "default": True,
+            "label": "English · ENG · AAC · 2ch",
+        },
+        {
+            "index": 1,
+            "stream_index": 2,
+            "codec": "ac3",
+            "language": "pol",
+            "channels": 6,
+            "default": False,
+            "label": "POL · AC3 · 6ch",
+        },
+    ]
 
 
 def test_parse_media_file_keeps_director_movie_folder_as_movie() -> None:
@@ -1088,6 +1149,7 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "tags" in columns
     assert "duplicate_of_id" in columns
     assert "external_ratings" in columns
+    assert "audio_tracks" in columns
     assert "label_dirty" in columns
     assert "label_cleaned_at" in columns
     tables = {row[0] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}

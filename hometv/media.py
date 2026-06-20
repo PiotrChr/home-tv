@@ -33,7 +33,7 @@ COVER_FILENAMES = {
     "album art",
 }
 MEDIA_LIST_FIELDS = {"genres", "tags", "collections", "countries", "directors", "writers", "actors"}
-MEDIA_JSON_FIELDS = {"external_ratings"}
+MEDIA_JSON_FIELDS = {"external_ratings", "audio_tracks"}
 TV_IDENTITY_FIELDS = {
     "show_title",
     "season_number",
@@ -60,6 +60,7 @@ MEDIA_OPTIONAL_COLUMNS = [
     "rating",
     "audience_rating",
     "external_ratings",
+    "audio_tracks",
     "originally_available_at",
     "tagline",
     "studio",
@@ -680,6 +681,50 @@ def media_part_number(path: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def audio_track_label(track: dict[str, Any]) -> str:
+    parts: list[str] = []
+    title = str(track.get("title") or "").strip()
+    language = str(track.get("language") or "").strip()
+    codec = str(track.get("codec") or "").strip()
+    channels = track.get("channels")
+    if title:
+        parts.append(title)
+    if language and language.lower() not in {"und", "unknown"}:
+        parts.append(language.upper() if len(language) <= 3 else language)
+    if codec:
+        parts.append(codec.upper())
+    if channels:
+        try:
+            channel_count = int(channels)
+        except (TypeError, ValueError):
+            channel_count = None
+        if channel_count:
+            parts.append(f"{channel_count}ch")
+    return " · ".join(parts) or f"Audio {int(track.get('index') or 0) + 1}"
+
+
+def audio_tracks_from_probe_streams(streams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    tracks: list[dict[str, Any]] = []
+    for stream in streams:
+        if stream.get("codec_type") != "audio":
+            continue
+        tags = stream.get("tags") if isinstance(stream.get("tags"), dict) else {}
+        disposition = stream.get("disposition") if isinstance(stream.get("disposition"), dict) else {}
+        track = {
+            "index": len(tracks),
+            "stream_index": stream.get("index"),
+            "codec": stream.get("codec_name"),
+            "language": tags.get("language") or tags.get("LANGUAGE") or "und",
+            "title": tags.get("title") or tags.get("TITLE"),
+            "channels": stream.get("channels"),
+            "channel_layout": stream.get("channel_layout"),
+            "default": bool(disposition.get("default")),
+        }
+        track["label"] = audio_track_label(track)
+        tracks.append({key: value for key, value in track.items() if value not in {None, ""}})
+    return tracks
+
+
 def safe_int(value: Any) -> int | None:
     if value is None or value == "":
         return None
@@ -874,7 +919,12 @@ def probe_media(path: Path) -> dict[str, Any]:
             result["track"] = int(str(tags["track"]).split("/")[0])
         except ValueError:
             pass
-    for stream in data.get("streams", []):
+    streams = data.get("streams", [])
+    if isinstance(streams, list):
+        result["audio_tracks"] = audio_tracks_from_probe_streams([stream for stream in streams if isinstance(stream, dict)])
+    else:
+        streams = []
+    for stream in streams:
         if stream.get("codec_type") == "video":
             result["width"] = stream.get("width")
             result["height"] = stream.get("height")

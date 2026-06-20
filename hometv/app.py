@@ -5827,15 +5827,18 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Media not found")
     item = media_item_to_dict(row) or {}
     apply_user_media_state(item, media_state_rows(conn, int(user["id"]), [media_id]).get(media_id))
-    if item.get("duration_seconds") is None:
+    needs_audio_probe = item.get("kind") != "music" and not item.get("audio_tracks")
+    if item.get("duration_seconds") is None or needs_audio_probe:
         updates = probe_media(Path(item["path"]))
         if updates:
+            audio_tracks_value = encode_media_value("audio_tracks", updates.get("audio_tracks")) if "audio_tracks" in updates else None
             conn.execute(
                 """
                 UPDATE media
                    SET duration_seconds = COALESCE(?, duration_seconds),
                        width = COALESCE(?, width),
                        height = COALESCE(?, height),
+                       audio_tracks = COALESCE(?, audio_tracks),
                        updated_at = ?
                  WHERE id = ?
                 """,
@@ -5843,6 +5846,7 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
                     updates.get("duration_seconds"),
                     updates.get("width"),
                     updates.get("height"),
+                    audio_tracks_value,
                     utcnow(),
                     media_id,
                 ),
@@ -6230,11 +6234,43 @@ async def download_subtitle(
 
 
 @app.post("/api/media/{media_id}/hls/start")
-def start_hls(media_id: int, user: User, conn: Db) -> dict[str, Any]:
-    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+def start_hls(
+    media_id: int,
+    user: User,
+    conn: Db,
+    audio_track: int = Query(0, ge=0, le=64),
+) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
-    return hls.start(media_id, Path(row["path"]))
+    item = media_item_to_dict(row) or {}
+    tracks = item.get("audio_tracks") or []
+    if not tracks:
+        updates = probe_media(Path(row["path"]))
+        tracks = updates.get("audio_tracks") or []
+        if "audio_tracks" in updates:
+            conn.execute(
+                "UPDATE media SET audio_tracks = ?, updated_at = ? WHERE id = ?",
+                (encode_media_value("audio_tracks", tracks), utcnow(), media_id),
+            )
+            conn.commit()
+    if tracks and audio_track >= len(tracks):
+        raise HTTPException(status_code=400, detail="Audio track not found")
+    result = hls.start(media_id, Path(row["path"]), audio_track)
+    result["manifest"] = hls_manifest_filename(audio_track)
+    return result
+
+
+def hls_manifest_filename(audio_track: int) -> str:
+    audio_track = max(0, int(audio_track or 0))
+    return "index.m3u8" if audio_track == 0 else f"audio-{audio_track}/index.m3u8"
+
+
+def parse_hls_filename(filename: str) -> tuple[int, str]:
+    match = re.match(r"^audio-(\d+)/(.*)$", filename)
+    if not match:
+        return 0, filename
+    return int(match.group(1)), match.group(2)
 
 
 @app.get("/api/media/{media_id}/hls/{filename:path}")
@@ -6242,15 +6278,16 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
     row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
-    root = hls.job_dir(media_id).resolve()
-    target = (root / filename).resolve()
+    audio_track, asset_filename = parse_hls_filename(filename)
+    root = hls.job_dir(media_id, audio_track).resolve()
+    target = (root / asset_filename).resolve()
     try:
         target.relative_to(root)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid HLS path")
-    if filename == "index.m3u8" and not target.exists():
-        hls.start(media_id, Path(row["path"]))
-        hls.wait_for_manifest(media_id)
+    if asset_filename == "index.m3u8" and not target.exists():
+        hls.start(media_id, Path(row["path"]), audio_track)
+        hls.wait_for_manifest(media_id, audio_track)
     if not target.exists():
         raise HTTPException(status_code=404, detail="HLS asset not ready")
     media_type = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"

@@ -64,6 +64,8 @@ const state = {
   metadataCleanupLogSignature: "",
   currentPlayback: null,
   selected: null,
+  selectedAudioTrackIndex: 0,
+  playbackMode: "direct",
   pendingListItem: null,
   pendingRecommendation: null,
   loadingTasks: [],
@@ -835,6 +837,7 @@ function bindEvents() {
   el("bar-fullscreen").addEventListener("click", togglePlayerFullscreen);
   el("bar-volume").addEventListener("input", (event) => setPlayerVolume(Number(event.target.value)));
   el("bar-seek").addEventListener("input", handleSeekInput);
+  el("audio-track-select").addEventListener("change", handleAudioTrackChange);
   el("direct-play").addEventListener("click", () => startDirectPlayback());
   el("hls-play").addEventListener("click", () => startHlsPlayback());
   el("music-prev").addEventListener("click", () => playPreviousMusicTrack());
@@ -5588,6 +5591,8 @@ async function openPlayer(id, options = {}) {
   state.startFreshPlayback = Boolean(options.startFresh);
   state.playerStageHover = false;
   state.selectedSubtitleId = null;
+  state.selectedAudioTrackIndex = defaultAudioTrackIndex(item);
+  state.playbackMode = "direct";
   clearPlayerStageClickTimer();
   if (item.kind === "music") {
     const existingIndex = state.musicQueue.items.findIndex((track) => track.id === item.id);
@@ -5612,6 +5617,7 @@ async function openPlayer(id, options = {}) {
   el("bar-meta").textContent = metaLine(item);
   el("subtitle-dialog-subtitle").textContent = displayTitle(item);
   renderAudioStage(item);
+  renderAudioTrackSelector(item);
   el("subtitle-languages").value = "en,pl";
   el("subtitle-results").innerHTML = "";
   el("subtitle-search-state").textContent = "";
@@ -5744,6 +5750,7 @@ async function saveSelectedTags() {
 function startDirectPlayback() {
   if (!state.selected) return;
   destroyHls();
+  state.playbackMode = "direct";
   const src = `/api/media/${state.selected.id}/stream`;
   if (state.selected.kind === "music") {
     const audio = el("audio-player");
@@ -5763,12 +5770,23 @@ function startDirectPlayback() {
   video.play().catch(() => {});
 }
 
-async function startHlsPlayback() {
+async function startHlsPlayback(options = {}) {
   if (!state.selected || state.selected.kind === "music") return;
-  await api(`/api/media/${state.selected.id}/hls/start`, { method: "POST" });
-  const manifest = `/api/media/${state.selected.id}/hls/index.m3u8`;
+  const current = currentPlayerElement();
+  const audioTrackIndex = Number(options.audioTrackIndex ?? selectedAudioTrackIndex() ?? 0);
+  const position = Number.isFinite(options.positionSeconds)
+    ? Number(options.positionSeconds)
+    : current && Number.isFinite(current.currentTime)
+      ? Number(current.currentTime || 0)
+      : Number(state.selectedProgress?.position_seconds || 0);
+  const shouldAutoplay = options.autoplay !== false;
+  const result = await api(`/api/media/${state.selected.id}/hls/start?audio_track=${audioTrackIndex}`, { method: "POST" });
+  const manifest = `/api/media/${state.selected.id}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex)}`;
   const video = el("video-player");
   destroyHls();
+  state.playbackMode = "hls";
+  state.selectedAudioTrackIndex = audioTrackIndex;
+  state.selectedProgress = { ...(state.selectedProgress || {}), position_seconds: position, completed: false };
   if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = manifest;
   } else if (window.Hls && window.Hls.isSupported()) {
@@ -5781,11 +5799,26 @@ async function startHlsPlayback() {
   attachTracks(video);
   bindPlaybackProgress(video);
   updateCustomPlayerBar();
-  video.play().catch(() => {});
+  renderAudioTrackSelector(state.selected);
+  if (shouldAutoplay) video.play().catch(() => {});
+}
+
+function hlsManifestFilename(audioTrackIndex) {
+  const index = Math.max(0, Number(audioTrackIndex || 0));
+  return index > 0 ? `audio-${index}/index.m3u8` : "index.m3u8";
 }
 
 function bindPlaybackProgress(player) {
   player.onloadedmetadata = () => {
+    if (player === el("video-player")) {
+      const applied = applyNativeAudioTrack(player);
+      if (!applied && state.playbackMode === "direct" && selectedAudioTrackIndex() > 0) {
+        const position = Number(player.currentTime || state.selectedProgress?.position_seconds || 0);
+        const shouldAutoplay = !player.paused;
+        startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: position, autoplay: shouldAutoplay }).catch(() => {});
+        return;
+      }
+    }
     const position = Number(state.selectedProgress?.position_seconds || 0);
     const duration = Number(player.duration || state.selectedProgress?.duration_seconds || 0);
     if (!state.startFreshPlayback && !state.selectedProgress?.completed && position > 20 && (!duration || position < duration - 20)) {
@@ -5934,6 +5967,71 @@ function renderAudioStage(item) {
       <small>${escapeHtml([item.album, item.year].filter(Boolean).join(" · "))}</small>
     </div>
   `;
+}
+
+function mediaAudioTracks(item = state.selected) {
+  return Array.isArray(item?.audio_tracks) ? item.audio_tracks : [];
+}
+
+function defaultAudioTrackIndex(item) {
+  const tracks = mediaAudioTracks(item);
+  const defaultTrack = tracks.find((track) => track?.default);
+  const index = Number(defaultTrack?.index);
+  return Number.isInteger(index) && index >= 0 ? index : 0;
+}
+
+function audioTrackLabel(track, index) {
+  return track?.label || [
+    track?.title,
+    track?.language && String(track.language).toLowerCase() !== "und" ? String(track.language).toUpperCase() : "",
+    track?.codec ? String(track.codec).toUpperCase() : "",
+    track?.channels ? `${track.channels}ch` : "",
+  ].filter(Boolean).join(" · ") || `Audio ${index + 1}`;
+}
+
+function renderAudioTrackSelector(item = state.selected) {
+  const control = el("audio-track-control");
+  const select = el("audio-track-select");
+  const tracks = mediaAudioTracks(item);
+  const visible = item?.kind !== "music" && tracks.length > 1;
+  control.classList.toggle("hidden", !visible);
+  select.innerHTML = "";
+  if (!visible) return;
+  for (const [index, track] of tracks.entries()) {
+    const option = document.createElement("option");
+    option.value = String(Number(track.index ?? index));
+    option.textContent = audioTrackLabel(track, index);
+    option.selected = Number(option.value) === Number(state.selectedAudioTrackIndex || 0);
+    select.appendChild(option);
+  }
+}
+
+function selectedAudioTrackIndex() {
+  const tracks = mediaAudioTracks();
+  const wanted = Number(state.selectedAudioTrackIndex || 0);
+  if (!tracks.length) return 0;
+  return tracks.some((track, index) => Number(track?.index ?? index) === wanted) ? wanted : 0;
+}
+
+function applyNativeAudioTrack(player = el("video-player")) {
+  const tracks = player?.audioTracks;
+  if (!tracks || typeof tracks.length !== "number" || tracks.length < 2) return false;
+  const selected = selectedAudioTrackIndex();
+  for (let index = 0; index < tracks.length; index += 1) {
+    tracks[index].enabled = index === selected;
+  }
+  return true;
+}
+
+async function handleAudioTrackChange(event) {
+  if (!state.selected || state.selected.kind === "music") return;
+  state.selectedAudioTrackIndex = Number(event.target.value || 0);
+  renderAudioTrackSelector(state.selected);
+  const player = currentPlayerElement();
+  const position = player && Number.isFinite(player.currentTime) ? player.currentTime : Number(state.selectedProgress?.position_seconds || 0);
+  const shouldAutoplay = player ? !player.paused : true;
+  if (applyNativeAudioTrack(player)) return;
+  await startHlsPlayback({ audioTrackIndex: state.selectedAudioTrackIndex, positionSeconds: position, autoplay: shouldAutoplay });
 }
 
 function updateCustomPlayerBar() {
@@ -6863,6 +6961,8 @@ async function closePlayer() {
   state.selectedSubtitleId = null;
   clearPlayerStageClickTimer();
   state.selected = null;
+  state.selectedAudioTrackIndex = 0;
+  state.playbackMode = "direct";
   state.selectedProgress = null;
   state.playbackStarted = false;
   state.closingPlayer = false;

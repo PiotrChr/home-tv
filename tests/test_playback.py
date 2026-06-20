@@ -79,3 +79,64 @@ def test_current_playback_survives_pause_and_clears_on_stop() -> None:
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/multiaudio.mkv",
+            "title": "Multi Audio",
+            "sort_title": "multi audio",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    audio_tracks = [
+        {"index": 0, "stream_index": 1, "label": "English", "language": "eng", "default": True},
+        {"index": 1, "stream_index": 2, "label": "Polish", "language": "pol", "default": False},
+    ]
+    monkeypatch.setattr(
+        app_module,
+        "probe_media",
+        lambda path: {"duration_seconds": 100.0, "width": 1280, "height": 720, "audio_tracks": audio_tracks},
+    )
+    hls_calls = []
+
+    def fake_hls_start(media_id_arg, source, audio_track=0):
+        hls_calls.append((media_id_arg, str(source), audio_track))
+        return {"media_id": media_id_arg, "audio_track": audio_track, "status": "started", "ready": False}
+
+    monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "audio-user", "password": "correct horse battery staple"})
+
+        detail = client.get(f"/api/media/{media_id}").json()
+        assert detail["audio_tracks"] == audio_tracks
+        stored = conn.execute("SELECT audio_tracks FROM media WHERE id = ?", (media_id,)).fetchone()["audio_tracks"]
+        assert "Polish" in stored
+
+        hls = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 1})
+        assert hls.status_code == 200
+        assert hls.json()["manifest"] == "audio-1/index.m3u8"
+        assert hls_calls == [(media_id, "/movies/multiaudio.mkv", 1)]
+
+        missing = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 2})
+        assert missing.status_code == 400
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

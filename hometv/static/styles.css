@@ -3507,6 +3507,27 @@ video {
   min-height: 18px;
 }
 
+.audio-track-control {
+  min-width: 132px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.audio-track-control select {
+  min-width: 106px;
+  max-width: 180px;
+  min-height: 34px;
+  padding: 0 28px 0 8px;
+  font-size: 12px;
+}
+
+.audio-track-control svg {
+  width: 15px;
+  height: 15px;
+}
+
 .custom-player-tools > svg {
   width: 15px;
   height: 15px;

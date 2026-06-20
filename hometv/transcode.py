@@ -10,23 +10,26 @@ from .config import Settings
 class HlsManager:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.processes: dict[int, subprocess.Popen[bytes]] = {}
+        self.processes: dict[tuple[int, int], subprocess.Popen[bytes]] = {}
 
-    def job_dir(self, media_id: int) -> Path:
-        return self.settings.transcode_dir / str(media_id)
+    def job_dir(self, media_id: int, audio_track: int = 0) -> Path:
+        root = self.settings.transcode_dir / str(media_id)
+        return root if audio_track <= 0 else root / f"audio-{audio_track}"
 
-    def manifest_path(self, media_id: int) -> Path:
-        return self.job_dir(media_id) / "index.m3u8"
+    def manifest_path(self, media_id: int, audio_track: int = 0) -> Path:
+        return self.job_dir(media_id, audio_track) / "index.m3u8"
 
-    def start(self, media_id: int, source: Path) -> dict[str, str | int | bool]:
-        job_dir = self.job_dir(media_id)
+    def start(self, media_id: int, source: Path, audio_track: int = 0) -> dict[str, str | int | bool]:
+        audio_track = max(0, int(audio_track or 0))
+        key = (media_id, audio_track)
+        job_dir = self.job_dir(media_id, audio_track)
         job_dir.mkdir(parents=True, exist_ok=True)
-        manifest = self.manifest_path(media_id)
-        proc = self.processes.get(media_id)
+        manifest = self.manifest_path(media_id, audio_track)
+        proc = self.processes.get(key)
         if proc and proc.poll() is None:
-            return {"media_id": media_id, "status": "running", "ready": manifest.exists()}
+            return {"media_id": media_id, "audio_track": audio_track, "status": "running", "ready": manifest.exists()}
         if manifest.exists():
-            return {"media_id": media_id, "status": "ready", "ready": True}
+            return {"media_id": media_id, "audio_track": audio_track, "status": "ready", "ready": True}
 
         log_path = job_dir / "ffmpeg.log"
         segment_pattern = str(job_dir / "seg%05d.ts")
@@ -40,7 +43,7 @@ class HlsManager:
             "-map",
             "0:v:0",
             "-map",
-            "0:a:0?",
+            f"0:a:{audio_track}?",
             "-c:v",
             "libx264",
             "-preset",
@@ -66,12 +69,12 @@ class HlsManager:
         log = log_path.open("ab")
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         log.close()
-        self.processes[media_id] = proc
-        return {"media_id": media_id, "status": "started", "ready": manifest.exists()}
+        self.processes[key] = proc
+        return {"media_id": media_id, "audio_track": audio_track, "status": "started", "ready": manifest.exists()}
 
-    def wait_for_manifest(self, media_id: int, seconds: float = 5.0) -> bool:
+    def wait_for_manifest(self, media_id: int, audio_track: int = 0, seconds: float = 5.0) -> bool:
         deadline = time.monotonic() + seconds
-        manifest = self.manifest_path(media_id)
+        manifest = self.manifest_path(media_id, audio_track)
         while time.monotonic() < deadline:
             if manifest.exists():
                 return True
