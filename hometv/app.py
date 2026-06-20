@@ -28,7 +28,16 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
-from .database import album_sort_title, connect, ensure_album_for_media, init_db, reconcile_music_albums, row_to_dict, rows_to_dicts
+from .database import (
+    album_sort_title,
+    backfill_media_album_ids,
+    connect,
+    ensure_album_for_media,
+    init_db,
+    reconcile_music_albums,
+    row_to_dict,
+    rows_to_dicts,
+)
 from .downloads import create_download, run_download
 from .media import (
     MediaScanner,
@@ -2842,6 +2851,10 @@ def enrich_clean_media_item(conn: sqlite3.Connection, item: dict[str, Any]) -> d
     return result
 
 
+def repair_music_album_index(conn: sqlite3.Connection) -> int:
+    return backfill_media_album_ids(conn) + reconcile_music_albums(conn)
+
+
 def music_album_id_for_item(
     conn: sqlite3.Connection,
     item: dict[str, Any],
@@ -3199,6 +3212,7 @@ def run_ai_label_cleanup_batch(
                 "ai_label_errors": 0,
                 "ai_label_artwork": 0,
                 "ai_label_metadata": 0,
+                "album_repairs": 0,
                 "ai_label_changes": 0,
                 "ai_label_uncertain": 0,
                 "ai_label_total": 0,
@@ -3228,6 +3242,7 @@ def run_ai_label_cleanup_batch(
                 "ai_label_errors": 1,
                 "ai_label_artwork": 0,
                 "ai_label_metadata": 0,
+                "album_repairs": 0,
                 "ai_label_changes": 0,
                 "ai_label_uncertain": 0,
                 "ai_label_total": len(candidates),
@@ -3242,6 +3257,7 @@ def run_ai_label_cleanup_batch(
     uncertain = 0
     artwork = 0
     metadata = 0
+    album_repairs = 0
     cleanup_log: list[dict[str, Any]] = []
     by_id = {int(item["id"]): item for item in candidates if item.get("id") is not None}
     for label_item in label_items:
@@ -3274,8 +3290,10 @@ def run_ai_label_cleanup_batch(
             else:
                 uncertain += 1
         cleanup_log.append(entry)
-    if apply_updates and commit:
-        conn.commit()
+    if apply_updates:
+        album_repairs = repair_music_album_index(conn)
+        if commit:
+            conn.commit()
     items, _ = media_items_by_ids(conn, found_ids)
     elapsed_ms = round((time.perf_counter() - started) * 1000)
     return {
@@ -3292,6 +3310,7 @@ def run_ai_label_cleanup_batch(
             "ai_label_errors": 0,
             "ai_label_artwork": artwork,
             "ai_label_metadata": metadata,
+            "album_repairs": album_repairs,
             "ai_label_changes": changes,
             "ai_label_uncertain": uncertain,
             "ai_label_total": len(candidates),
@@ -3316,6 +3335,7 @@ def run_ai_label_cleanup(
         result = {"ai_labels": 0, "ai_label_batches": 0, "ai_label_errors": 0}
         result["ai_label_artwork"] = 0
         result["ai_label_metadata"] = 0
+        result["album_repairs"] = 0
         if include_log:
             result["ai_label_log"] = []
         return result
@@ -3332,6 +3352,7 @@ def run_ai_label_cleanup(
             "ai_label_requeued": requeued,
             "ai_label_artwork": 0,
             "ai_label_metadata": 0,
+            "album_repairs": 0,
             "ai_label_changes": 0,
             "ai_label_uncertain": 0,
         }
@@ -3343,6 +3364,7 @@ def run_ai_label_cleanup(
     uncertain = 0
     artwork = 0
     metadata = 0
+    album_repairs = 0
     errors = 0
     cleanup_log: list[dict[str, Any]] = []
     batches = [candidates[index : index + AI_LABEL_BATCH_SIZE] for index in range(0, len(candidates), AI_LABEL_BATCH_SIZE)]
@@ -3355,6 +3377,7 @@ def run_ai_label_cleanup(
             "ai_label_requeued": requeued,
             "ai_label_artwork": artwork,
             "ai_label_metadata": metadata,
+            "album_repairs": album_repairs,
             "ai_label_changes": changes,
             "ai_label_uncertain": uncertain,
             "ai_label_total": len(candidates),
@@ -3414,6 +3437,7 @@ def run_ai_label_cleanup(
         except Exception as exc:  # noqa: BLE001
             errors += 1
             append_log_entry(ai_label_error_log_entry(batch_index, batch, exc))
+        album_repairs += repair_music_album_index(conn)
         if commit:
             conn.commit()
         if progress:
@@ -5512,6 +5536,8 @@ def list_albums(
     q: str | None = None,
     limit: int = Query(120, ge=1, le=500),
 ) -> dict[str, Any]:
+    if repair_music_album_index(conn):
+        conn.commit()
     clauses = ["m.kind = 'music'"]
     params: list[Any] = []
     if q:
@@ -5551,22 +5577,30 @@ def get_album(
     album: str | None = None,
     folder_key: str | None = None,
 ) -> dict[str, Any]:
+    if repair_music_album_index(conn):
+        conn.commit()
     album_row: sqlite3.Row | None = None
+    rows: list[sqlite3.Row] = []
     if album_id is not None:
         album_row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
-        if not album_row:
-            raise HTTPException(status_code=404, detail="Album not found")
-        rows = conn.execute(
-            """
-            SELECT *
-              FROM media
-             WHERE kind = 'music'
-               AND album_id = ?
-             ORDER BY sort_title, title
-            """,
-            (album_id,),
-        ).fetchall()
-    else:
+        if album_row:
+            rows = conn.execute(
+                """
+                SELECT *
+                  FROM media
+                 WHERE kind = 'music'
+                   AND album_id = ?
+                 ORDER BY sort_title, title
+                """,
+                (album_id,),
+            ).fetchall()
+        if not album_row or not rows:
+            if album is None or artist is None:
+                raise HTTPException(status_code=404, detail="Album not found")
+            album_row = None
+            album_id = None
+            folder_key = None
+    if album_id is None:
         if album is None or artist is None:
             raise HTTPException(status_code=422, detail="album_id or artist and album are required")
         clauses = [

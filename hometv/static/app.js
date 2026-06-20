@@ -576,10 +576,12 @@ function showCleanupResultToast(result, label) {
   const errors = Number(summary.ai_label_errors || 0);
   const artwork = Number(summary.ai_label_artwork || 0);
   const metadata = Number(summary.ai_label_metadata || 0);
+  const albumRepairs = Number(summary.album_repairs || 0);
   const parts = [`${formatNumber(total)} checked`, `${formatNumber(changed)} changed`];
   if (cleaned) parts.push(`${formatNumber(cleaned)} clean`);
   if (metadata) parts.push(`${pluralize(metadata, "synopsis", "synopses")} refreshed`);
   if (artwork) parts.push(`${pluralize(artwork, "artwork item")} fetched`);
+  if (albumRepairs) parts.push(`${pluralize(albumRepairs, "album split")} merged`);
   if (errors) parts.push(`${pluralize(errors, "batch")} failed`);
   showToast(errors ? "Cleanup had errors" : "Cleanup complete", `${label}: ${parts.join(" · ")}`, errors ? 9000 : 5200);
 }
@@ -3201,6 +3203,7 @@ function metadataCleanupSummary(result) {
   if (Number(result.ai_label_uncertain || 0) > 0) parts.push(`${formatNumber(result.ai_label_uncertain)} uncertain`);
   if (Number(result.ai_label_metadata || 0) > 0) parts.push(`${formatNumber(result.ai_label_metadata)} synopses refreshed`);
   if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${formatNumber(result.ai_label_artwork)} artwork fetched`);
+  if (Number(result.album_repairs || 0) > 0) parts.push(`${formatNumber(result.album_repairs)} album splits merged`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${formatNumber(result.ai_label_errors)} batches failed`);
   return parts.join(" · ");
 }
@@ -4687,10 +4690,7 @@ async function openAlbum(album) {
 
 function albumDetailParams(album) {
   const params = new URLSearchParams();
-  if (album.id) {
-    params.set("album_id", album.id);
-    return params;
-  }
+  if (album.id) params.set("album_id", album.id);
   params.set("artist", album.artist || "");
   params.set("album", album.album || "");
   if (Object.prototype.hasOwnProperty.call(album, "folder_key")) params.set("folder_key", album.folder_key || "");
@@ -4708,7 +4708,7 @@ async function cleanupAlbum(album, options = {}) {
     const ids = mediaIdsFromItems(detail.tracks || []);
     const result = await cleanupMediaIds(ids, detail.album || album.album || "album", { batchSize: 16 });
     if (result && options.refreshDetail) {
-      renderAlbumDetail(await loadAlbumDetail(detail));
+      renderAlbumDetail(await loadAlbumDetail(albumFromCleanupResult(result, detail)));
     } else if (result && options.refresh !== false && state.view === "library" && state.kind === "music") {
       await loadMusicAlbums();
     }
@@ -4717,6 +4717,17 @@ async function cleanupAlbum(album, options = {}) {
     showToast("Cleanup failed", error.message, 9000);
     return null;
   }
+}
+
+function albumFromCleanupResult(result, fallback = {}) {
+  const track = (result?.items || []).find((item) => item?.kind === "music" && item.album_id && item.album);
+  if (!track) return fallback;
+  return {
+    id: track.album_id,
+    artist: track.artist || fallback.artist || "",
+    album: track.album || fallback.album || "",
+    folder_key: track.parent_title || fallback.folder_key || "",
+  };
 }
 
 async function downloadAlbum(album) {

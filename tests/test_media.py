@@ -767,6 +767,102 @@ def test_scan_merges_duplicate_album_rows_with_same_clean_identity(tmp_path: Pat
     ]
 
 
+def test_album_detail_falls_back_after_album_id_is_merged() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    for folder, offset in [("The Division Bell rip A", 0), ("The Division Bell rip B", 10)]:
+        for track in range(1, 3):
+            upsert_media(
+                conn,
+                {
+                    "path": f"/music/Pink Floyd/{folder}/{track:02d}.flac",
+                    "title": f"Track {offset + track}",
+                    "sort_title": f"track {offset + track}",
+                    "kind": "music",
+                    "library": "Music",
+                    "container": "flac",
+                    "mime_type": "audio/flac",
+                    "size_bytes": 100,
+                    "artist": "Pink Floyd",
+                    "album": "The Division Bell",
+                    "year": 1994,
+                    "track": offset + track,
+                    "source": "scan",
+                },
+            )
+    album_ids = [row["id"] for row in conn.execute("SELECT id FROM albums ORDER BY id").fetchall()]
+    stale_album_id = album_ids[-1]
+    assert reconcile_music_albums(conn) == 1
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "merged-album-user", "password": "correct horse battery"})
+        detail = client.get(
+            "/api/albums/detail",
+            params={
+                "album_id": stale_album_id,
+                "artist": "Pink Floyd",
+                "album": "The Division Bell",
+                "folder_key": "The Division Bell rip B",
+            },
+        )
+        assert detail.status_code == 200
+        body = detail.json()
+        assert body["id"] != stale_album_id
+        assert body["album"] == "The Division Bell"
+        assert body["track_count"] == 4
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_album_list_repairs_tracks_with_missing_album_id() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/music/Pink Floyd/The Division Bell/01.flac",
+            "title": "Cluster One",
+            "sort_title": "cluster one",
+            "kind": "music",
+            "library": "Music",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 100,
+            "artist": "Pink Floyd",
+            "album": "The Division Bell",
+            "year": 1994,
+            "track": 1,
+            "source": "scan",
+        },
+    )
+    conn.execute("UPDATE media SET album_id = NULL WHERE id = ?", (media_id,))
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "album-repair-user", "password": "correct horse battery"})
+        albums = client.get("/api/albums", params={"q": "Division Bell"}).json()["items"]
+        assert [(album["artist"], album["album"], album["track_count"]) for album in albums] == [
+            ("Pink Floyd", "The Division Bell", 1)
+        ]
+        media = conn.execute("SELECT album_id FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert media["album_id"] is not None
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_album_backfill_merges_preexisting_split_labels_by_folder() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
