@@ -1133,6 +1133,7 @@ nav {
   display: inline-flex;
   align-items: center;
   z-index: 8;
+  user-select: none;
 }
 
 .action-menu summary {
@@ -1168,7 +1169,7 @@ nav {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  min-width: 178px;
+  min-width: 120px;
   padding: 6px;
   border: 1px solid rgba(73, 91, 97, 0.86);
   border-radius: 8px;
@@ -1187,8 +1188,8 @@ nav {
   border-color: transparent;
   background: transparent;
   color: var(--text);
-  font-size: 13px;
-  font-weight: 800;
+  font-size: 12px;
+  font-weight: 400;
 }
 
 .action-menu-panel button:hover,
@@ -2391,7 +2392,8 @@ nav {
   max-width: 980px;
 }
 
-.movie-request-row {
+.movie-request-row,
+.feedback-row {
   grid-template-columns: 44px minmax(0, 1fr) auto auto;
 }
 
@@ -2414,8 +2416,25 @@ nav {
   color: var(--accent-2);
 }
 
-.movie-request-row.status-added .request-status {
+.movie-request-row.status-added .request-status,
+.feedback-row.status-handled .request-status {
   color: var(--accent);
+}
+
+.feedback-row.status-open .request-status {
+  color: var(--accent-2);
+}
+
+.feedback-row.status-seen .request-status {
+  color: var(--muted);
+}
+
+.feedback-message {
+  margin: 8px 0 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
 }
 
 .toggle-row {
@@ -4119,6 +4138,50 @@ video {
   flex: 0 0 40px;
 }
 
+.feedback-dialog {
+  width: min(560px, calc(100vw - 32px));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #101314;
+  color: var(--text);
+  padding: 0;
+}
+
+.feedback-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.66);
+}
+
+.feedback-form {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+}
+
+.dialog-heading,
+.dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dialog-heading h3 {
+  margin: 0;
+  font-size: 24px;
+}
+
+.feedback-form label {
+  display: grid;
+  gap: 8px;
+  color: var(--muted);
+  font-weight: 800;
+}
+
+.feedback-form textarea {
+  resize: vertical;
+  min-height: 150px;
+}
+
 .list-options {
   display: grid;
   gap: 8px;
@@ -4340,7 +4403,7 @@ video {
 
   .topbar-actions {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) repeat(3, var(--topbar-control-size));
+    grid-template-columns: minmax(0, 1fr) repeat(4, var(--topbar-control-size));
     align-items: stretch;
   }
 
@@ -4834,7 +4897,7 @@ video {
 
 @media (max-width: 380px) {
   .topbar-actions {
-    grid-template-columns: minmax(0, 1fr) repeat(3, var(--topbar-control-size));
+    grid-template-columns: minmax(0, 1fr) repeat(4, var(--topbar-control-size));
     justify-content: stretch;
   }
 

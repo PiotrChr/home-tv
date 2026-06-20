@@ -128,3 +128,57 @@ def test_movie_requests_can_be_created_and_marked_by_admin() -> None:
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_user_feedback_can_be_triaged_and_handled_by_admin() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        admin = TestClient(app_module.app)
+        regular = TestClient(app_module.app)
+        assert admin.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple"}).status_code == 200
+
+        created = regular.post("/api/feedback", json={"message": "The subtitle button does nothing on my phone."})
+        assert created.status_code == 200
+        feedback_id = created.json()["feedback"]["id"]
+        assert created.json()["feedback"]["status"] == "open"
+
+        forbidden = regular.get("/api/admin/feedback")
+        assert forbidden.status_code == 403
+
+        sidebar = admin.get("/api/sidebar").json()["counts"]
+        assert sidebar["feedback"] == 1
+
+        listed = admin.get("/api/admin/feedback").json()
+        assert listed["counts"]["open"] == 1
+        assert listed["items"][0]["id"] == feedback_id
+        assert listed["items"][0]["user"]["username"] == "viewer"
+
+        seen = admin.patch(f"/api/admin/feedback/{feedback_id}", json={"status": "seen"})
+        assert seen.status_code == 200
+        assert seen.json()["feedback"]["status"] == "seen"
+        assert seen.json()["feedback"]["handled_by_user"] is None
+
+        handled = admin.patch(f"/api/admin/feedback/{feedback_id}", json={"status": "handled"})
+        assert handled.status_code == 200
+        assert handled.json()["feedback"]["status"] == "handled"
+        assert handled.json()["feedback"]["handled_by_user"]["username"] == "owner"
+
+        unresolved = admin.get("/api/admin/feedback").json()
+        assert unresolved["items"] == []
+        assert unresolved["counts"]["handled"] == 1
+
+        notifications = regular.get("/api/notifications").json()
+        assert notifications["unread_count"] >= 1
+        assert notifications["items"][0]["event_type"] == "feedback_handled"
+        assert notifications["items"][0]["metadata"]["feedback_id"] == feedback_id
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

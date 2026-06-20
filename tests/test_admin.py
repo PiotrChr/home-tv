@@ -35,6 +35,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert client.get("/api/admin/catalog").status_code == 403
         assert client.get("/api/admin/catalog/search", params={"q": "matrix"}).status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
+        assert client.get("/api/admin/feedback").status_code == 403
         assert client.get("/api/admin/movie-requests").status_code == 403
 
         login_owner = client.post("/api/auth/login", json={"username": "owner", "password": "correct horse battery staple"})

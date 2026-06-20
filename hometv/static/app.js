@@ -168,6 +168,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   }
   if (section === "notifications") return { ...route, view: "notifications", title: "Notifications" };
   if (section === "settings") return { ...route, view: "settings", title: "Settings" };
+  if (section === "feedback") return { ...route, view: "feedback", title: "Feedback" };
   if (section === "requests") return { ...route, view: "movie-requests", title: "Requests" };
   if (section === "metrics") return { ...route, view: "metrics", title: "Metrics" };
   if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
@@ -205,6 +206,7 @@ function routeForState() {
   if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
   if (state.view === "notifications") return "/notifications";
   if (state.view === "settings") return "/settings";
+  if (state.view === "feedback") return "/feedback";
   if (state.view === "movie-requests") return "/requests";
   if (state.view === "metrics") return "/metrics";
   if (state.view === "downloads") return "/imports";
@@ -672,6 +674,13 @@ function bindEvents() {
   el("mark-notifications-read").addEventListener("click", markNotificationsRead);
   el("mark-page-notifications-read").addEventListener("click", markNotificationsRead);
   el("all-notifications-link").addEventListener("click", showNotificationsPage);
+  el("feedback-open").addEventListener("click", openFeedbackDialog);
+  el("feedback-close").addEventListener("click", closeFeedbackDialog);
+  el("feedback-cancel").addEventListener("click", closeFeedbackDialog);
+  el("feedback-form").addEventListener("submit", submitFeedback);
+  el("feedback-dialog").addEventListener("click", (event) => {
+    if (event.target === el("feedback-dialog")) closeFeedbackDialog();
+  });
   document.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
     if (!event.target.closest("#notification-panel") && !event.target.closest("#notification-bell")) {
@@ -1430,6 +1439,7 @@ function notificationIcon(type) {
     friend_request: "user-plus",
     friend_request_accepted: "user-check",
     download_queued: "download",
+    feedback_handled: "message-square-check",
   }[type] || "bell";
 }
 
@@ -1469,6 +1479,22 @@ async function loadCurrentView() {
     }
     el("metrics-view").classList.remove("hidden");
     await loadAppMetrics();
+    return;
+  }
+  if (state.view === "feedback") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Feedback is only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
+    el("feedback-view").classList.remove("hidden");
+    await loadFeedback();
     return;
   }
   if (state.view === "movie-requests") {
@@ -1543,6 +1569,7 @@ function hideViews() {
     "people-view",
     "user-profile-view",
     "settings-view",
+    "feedback-view",
     "movie-requests-view",
     "metrics-view",
     "notifications-view",
@@ -3573,6 +3600,48 @@ async function clearAvatar() {
   }
 }
 
+function openFeedbackDialog() {
+  const dialog = el("feedback-dialog");
+  el("feedback-message").value = "";
+  el("feedback-status").textContent = "";
+  dialog.showModal();
+  updateOverlayScrollLock();
+  icons();
+  el("feedback-message").focus();
+}
+
+function closeFeedbackDialog() {
+  const dialog = el("feedback-dialog");
+  if (dialog.open) dialog.close();
+  updateOverlayScrollLock();
+}
+
+async function submitFeedback(event) {
+  event.preventDefault();
+  const message = el("feedback-message").value.trim();
+  if (message.length < 3) {
+    el("feedback-status").textContent = "Add a little more detail.";
+    return;
+  }
+  const button = el("feedback-form").querySelector('button[type="submit"]');
+  button.disabled = true;
+  el("feedback-status").textContent = "Sending...";
+  try {
+    await api("/api/feedback", {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    });
+    closeFeedbackDialog();
+    showToast("Feedback sent", "Thanks, it is now visible to admins.");
+    await loadSidebarCounts();
+  } catch (error) {
+    el("feedback-status").textContent = error.message;
+    showToast("Feedback failed", error.message, 8000);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function saveMovieTaste() {
   const button = el("settings-save-taste");
   button.disabled = true;
@@ -3593,6 +3662,89 @@ async function saveMovieTaste() {
     showToast("Taste save failed", error.message, 8000);
   } finally {
     button.disabled = false;
+  }
+}
+
+async function loadFeedback() {
+  return withLoading("Loading feedback", async () => {
+    const data = await api("/api/admin/feedback");
+    renderFeedback(data);
+  });
+}
+
+function renderFeedback(data) {
+  const counts = data.counts || {};
+  el("feedback-summary").innerHTML = `
+    ${metricsSummaryCard("Open", counts.open || 0, "Needs review")}
+    ${metricsSummaryCard("Seen", counts.seen || 0, "Reviewed")}
+    ${metricsSummaryCard("Handled", counts.handled || 0, "Resolved")}
+  `;
+  const container = el("feedback-list");
+  const items = data.items || [];
+  container.innerHTML = "";
+  el("feedback-empty").classList.toggle("hidden", items.length > 0);
+  for (const item of items) {
+    const row = document.createElement("article");
+    row.className = `social-row feedback-row status-${item.status || "open"}`;
+    row.innerHTML = `
+      <span class="social-avatar"><i data-lucide="message-square-warning"></i></span>
+      <span class="social-copy">
+        <strong>${escapeHtml(item.user?.username || "Unknown user")}</strong>
+        <small>${escapeHtml(feedbackLine(item))}</small>
+        <p class="feedback-message">${escapeHtml(item.message || "")}</p>
+      </span>
+      <span class="request-status">${escapeHtml(feedbackStatusLabel(item.status))}</span>
+      <span class="social-actions"></span>
+    `;
+    const actions = row.querySelector(".social-actions");
+    if (item.status === "open") {
+      actions.appendChild(feedbackActionButton(item, "seen", "eye", "Seen"));
+      actions.appendChild(feedbackActionButton(item, "handled", "check-circle", "Handled"));
+    } else if (item.status === "seen") {
+      actions.appendChild(feedbackActionButton(item, "open", "rotate-ccw", "Reopen"));
+      actions.appendChild(feedbackActionButton(item, "handled", "check-circle", "Handled"));
+    }
+    container.appendChild(row);
+  }
+  icons();
+}
+
+function feedbackLine(item) {
+  const parts = [];
+  if (item.created_at) parts.push(formatDateTime(item.created_at));
+  if (item.handled_by_user?.username && item.handled_at) {
+    parts.push(`${feedbackStatusLabel(item.status)} by ${item.handled_by_user.username} ${formatDate(item.handled_at)}`);
+  }
+  return parts.join(" · ");
+}
+
+function feedbackStatusLabel(status) {
+  return { open: "Open", seen: "Seen", handled: "Handled" }[status] || "Open";
+}
+
+function feedbackActionButton(item, status, icon, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "icon-button";
+  button.dataset.tooltip = label;
+  button.setAttribute("aria-label", `${label} feedback`);
+  button.innerHTML = `<i data-lucide="${icon}"></i>`;
+  button.addEventListener("click", async () => {
+    await updateFeedbackStatus(item, status);
+  });
+  return button;
+}
+
+async function updateFeedbackStatus(item, status) {
+  try {
+    await api(`/api/admin/feedback/${item.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    showToast(status === "handled" ? "Feedback handled" : "Feedback updated");
+    await Promise.all([loadFeedback(), loadSidebarCounts()]);
+  } catch (error) {
+    showToast("Feedback update failed", error.message, 8000);
   }
 }
 

@@ -64,6 +64,7 @@ AVATAR_MIME_EXTENSIONS = {
     "image/gif": ".gif",
 }
 MOVIE_REQUEST_STATUSES = {"pending", "handled", "added"}
+USER_FEEDBACK_STATUSES = {"open", "seen", "handled"}
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 app = FastAPI(title="Home TV", version="0.1.0", swagger_ui_parameters={"persistAuthorization": True})
@@ -185,6 +186,14 @@ class MovieRequestCreate(BaseModel):
 class MovieRequestStatusUpdate(BaseModel):
     status: str = Field(max_length=24)
     force: bool = False
+
+
+class UserFeedbackCreate(BaseModel):
+    message: str = Field(min_length=3, max_length=4000)
+
+
+class UserFeedbackStatusUpdate(BaseModel):
+    status: str = Field(max_length=24)
 
 
 class AiRecommendationRequest(BaseModel):
@@ -1566,6 +1575,55 @@ def update_movie_request_status_value(
     conn.commit()
     updated = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (request_id,)).fetchone()
     return serialize_movie_request(conn, updated)
+
+
+def serialize_user_feedback(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    data = row_to_dict(row) or {}
+    user_id = data.get("user_id")
+    handled_by_user_id = data.get("handled_by_user_id")
+    data["user"] = public_user(get_public_user(conn, int(user_id))) if user_id else None
+    data["handled_by_user"] = public_user(get_public_user(conn, int(handled_by_user_id))) if handled_by_user_id else None
+    return data
+
+
+def update_user_feedback_status_value(
+    conn: sqlite3.Connection,
+    feedback_id: int,
+    status: str,
+    actor: dict[str, Any],
+) -> dict[str, Any]:
+    cleaned_status = status.strip().lower()
+    if cleaned_status not in USER_FEEDBACK_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported feedback status")
+    row = conn.execute("SELECT * FROM user_feedback WHERE id = ?", (feedback_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Feedback not found")
+    now = utcnow()
+    handled_by = int(actor["id"]) if cleaned_status == "handled" else None
+    handled_at = now if cleaned_status == "handled" else None
+    conn.execute(
+        """
+        UPDATE user_feedback
+           SET status = ?,
+               handled_by_user_id = ?,
+               handled_at = ?,
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (cleaned_status, handled_by, handled_at, now, feedback_id),
+    )
+    if cleaned_status == "handled" and row["status"] != "handled" and row["user_id"]:
+        create_notification(
+            conn,
+            int(row["user_id"]),
+            "feedback_handled",
+            "Feedback handled",
+            "An admin marked your feedback as handled.",
+            {"feedback_id": feedback_id},
+        )
+    conn.commit()
+    updated = conn.execute("SELECT * FROM user_feedback WHERE id = ?", (feedback_id,)).fetchone()
+    return serialize_user_feedback(conn, updated)
 
 
 def ai_chat_completions_url() -> str:
@@ -3904,6 +3962,9 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
     movie_request_count = conn.execute(
         "SELECT COUNT(*) AS count FROM movie_requests WHERE status = 'pending'"
     ).fetchone()["count"]
+    feedback_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_feedback WHERE status != 'handled'"
+    ).fetchone()["count"]
     media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
     movie_like_count = media_counts.get("movie", 0) + media_counts.get("video", 0)
     catalog_total = sum(media_counts.values())
@@ -3917,6 +3978,7 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
             "lists": int(list_count or 0),
             "people": int(people_count or 0),
             "downloads": int(import_count or 0),
+            "feedback": int(feedback_count or 0) if user.get("role") == "admin" else 0,
             "movie_requests": int(movie_request_count or 0) if user.get("role") == "admin" else 0,
             "notifications": notification_unread_count(conn, user_id),
         }
@@ -4642,6 +4704,81 @@ def create_movie_request(payload: MovieRequestCreate, user: User, conn: Db) -> d
     conn.commit()
     row = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (cur.lastrowid,)).fetchone()
     return {"status": "ok", "created": True, "request": serialize_movie_request(conn, row)}
+
+
+@app.post("/api/feedback")
+def create_user_feedback(payload: UserFeedbackCreate, user: User, conn: Db) -> dict[str, Any]:
+    message = " ".join(payload.message.strip().split())
+    if len(message) < 3:
+        raise HTTPException(status_code=400, detail="Feedback is required")
+    now = utcnow()
+    cur = conn.execute(
+        """
+        INSERT INTO user_feedback (user_id, message, status, created_at, updated_at)
+        VALUES (?, ?, 'open', ?, ?)
+        """,
+        (int(user["id"]), message, now, now),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM user_feedback WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return {"status": "ok", "feedback": serialize_user_feedback(conn, row)}
+
+
+@app.get("/api/admin/feedback")
+def list_user_feedback(
+    user: User,
+    conn: Db,
+    status: str | None = None,
+    include_handled: bool = False,
+    limit: int = Query(100, ge=1, le=250),
+) -> dict[str, Any]:
+    require_admin(user)
+    status_filter = status.strip().lower() if status else None
+    if status_filter and status_filter not in USER_FEEDBACK_STATUSES:
+        raise HTTPException(status_code=400, detail="Unsupported feedback status")
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status_filter:
+        clauses.append("status = ?")
+        params.append(status_filter)
+    elif not include_handled:
+        clauses.append("status != 'handled'")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM user_feedback
+          {where}
+         ORDER BY CASE status
+                    WHEN 'open' THEN 0
+                    WHEN 'seen' THEN 1
+                    WHEN 'handled' THEN 2
+                    ELSE 3
+                  END,
+                  updated_at DESC,
+                  id DESC
+         LIMIT ?
+        """,
+        (*params, limit),
+    ).fetchall()
+    count_rows = conn.execute(
+        "SELECT status AS name, COUNT(*) AS count FROM user_feedback GROUP BY status"
+    ).fetchall()
+    return {
+        "items": [serialize_user_feedback(conn, row) for row in rows],
+        "counts": group_count_rows(count_rows),
+    }
+
+
+@app.patch("/api/admin/feedback/{feedback_id}")
+def update_user_feedback(
+    feedback_id: int,
+    payload: UserFeedbackStatusUpdate,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_admin(user)
+    return {"status": "ok", "feedback": update_user_feedback_status_value(conn, feedback_id, payload.status, user)}
 
 
 @app.get("/api/admin/movie-requests")

@@ -191,6 +191,24 @@ CREATE TABLE IF NOT EXISTS user_notifications (
 CREATE INDEX IF NOT EXISTS idx_user_notifications_user_recent
   ON user_notifications(user_id, read_at, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS user_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  handled_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  handled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (status IN ('open', 'seen', 'handled'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_feedback_status
+  ON user_feedback(status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_feedback_user
+  ON user_feedback(user_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS user_playback_state (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,

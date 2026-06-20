@@ -63,6 +63,9 @@
             <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
               <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
             </button>
+            <button class="nav" data-view="feedback" data-count-key="feedback" data-admin-only="true" data-tooltip="User feedback" title="User feedback">
+              <i data-lucide="message-square-warning"></i><span>Feedback</span><small class="nav-count hidden"></small>
+            </button>
             <button class="nav" data-view="movie-requests" data-count-key="movie_requests" data-admin-only="true" data-tooltip="Movie requests" title="Movie requests">
               <i data-lucide="inbox"></i><span>Requests</span><small class="nav-count hidden"></small>
             </button>
@@ -112,6 +115,9 @@
             </div>
             <button id="scan" class="icon-button topbar-icon-action" type="button" data-admin-only="true" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
               <i data-lucide="scan-line"></i>
+            </button>
+            <button id="feedback-open" class="icon-button topbar-icon-action" type="button" data-tooltip="Leave feedback" title="Leave feedback" aria-label="Leave feedback">
+              <i data-lucide="message-square-plus"></i>
             </button>
             <button id="notification-bell" class="icon-button notification-bell" type="button" data-tooltip="Notifications" title="Notifications" aria-label="Notifications" aria-expanded="false">
               <i data-lucide="bell"></i>
@@ -358,6 +364,21 @@
           </section>
         </section>
 
+        <section id="feedback-view" class="metrics-view hidden">
+          <section class="catalog-header">
+            <div>
+              <p class="eyebrow">Admin</p>
+              <h3>User feedback</h3>
+              <p class="section-subtitle">Bug reports, rough edges, and suggestions from users.</p>
+            </div>
+            <div id="feedback-summary" class="catalog-summary"></div>
+          </section>
+          <section class="dashboard-section movie-requests-panel">
+            <div id="feedback-list" class="social-list"></div>
+            <div id="feedback-empty" class="empty compact-empty hidden">No unresolved feedback.</div>
+          </section>
+        </section>
+
         <section id="movie-requests-view" class="metrics-view hidden">
           <section class="catalog-header">
             <div>
@@ -435,6 +456,28 @@
     <div id="resume-bar" class="resume-bar hidden" role="region" aria-label="Resume playback"></div>
     <div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
     <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+
+    <dialog id="feedback-dialog" class="feedback-dialog">
+      <form id="feedback-form" class="feedback-form" method="dialog">
+        <div class="dialog-heading">
+          <div>
+            <p class="eyebrow">Feedback</p>
+            <h3>Tell us what needs attention</h3>
+          </div>
+          <button id="feedback-close" class="icon-button" type="button" aria-label="Close feedback"><i data-lucide="x"></i></button>
+        </div>
+        <label>
+          Message
+          <textarea id="feedback-message" rows="6" maxlength="4000" required placeholder="Bug, rough edge, or idea..."></textarea>
+        </label>
+        <p id="feedback-status" class="section-subtitle"></p>
+        <div class="dialog-actions">
+          <button type="button" id="feedback-cancel"><span>Cancel</span></button>
+          <button type="submit"><i data-lucide="send"></i><span>Submit</span></button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="mini-player" class="mini-player hidden" role="region" aria-label="Mini player">
       <div id="mini-player-stage" class="mini-player-stage"></div>
       <div class="mini-player-overlay">
