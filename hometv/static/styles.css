@@ -2529,6 +2529,20 @@ nav {
   padding: 14px;
 }
 
+.metric-button {
+  width: 100%;
+  min-height: 0;
+  display: block;
+  text-align: left;
+  cursor: pointer;
+}
+
+.metric-button:hover,
+.metric-button:focus-visible {
+  border-color: rgba(82, 183, 136, 0.66);
+  background: #17231f;
+}
+
 .metric strong {
   display: block;
   font-size: 28px;
@@ -2596,18 +2610,20 @@ nav {
 }
 
 .catalog-sections {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  align-items: start;
-  gap: 16px;
+  column-width: 320px;
+  column-gap: 16px;
 }
 
 .catalog-section {
+  display: inline-block;
+  width: 100%;
+  margin: 0 0 16px;
+  break-inside: avoid;
+  page-break-inside: avoid;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--panel);
   padding: 14px;
-  align-self: start;
 }
 
 .metrics-sections {
@@ -4261,6 +4277,12 @@ video {
   padding: 0;
 }
 
+.admin-detail-dialog {
+  width: min(880px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
 .feedback-dialog::backdrop {
   background: rgba(0, 0, 0, 0.66);
 }
@@ -4269,6 +4291,24 @@ video {
   display: grid;
   gap: 14px;
   padding: 18px;
+}
+
+.admin-detail-shell {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  max-height: calc(100dvh - 34px);
+  overflow: hidden;
+}
+
+.admin-detail-list {
+  max-height: min(62dvh, 620px);
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.preview-row {
+  cursor: default;
 }
 
 .dialog-heading,

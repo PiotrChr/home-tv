@@ -743,6 +743,10 @@ function bindEvents() {
   el("feedback-dialog").addEventListener("click", (event) => {
     if (event.target === el("feedback-dialog")) closeFeedbackDialog();
   });
+  el("admin-detail-close").addEventListener("click", closeAdminDetailDialog);
+  el("admin-detail-dialog").addEventListener("click", (event) => {
+    if (event.target === el("admin-detail-dialog")) closeAdminDetailDialog();
+  });
   document.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
     if (!event.target.closest("#notification-panel") && !event.target.closest("#notification-bell")) {
@@ -3753,8 +3757,9 @@ function renderFeedback(data) {
   el("feedback-summary").innerHTML = `
     ${metricsSummaryCard("Open", counts.open || 0, "Needs review")}
     ${metricsSummaryCard("Seen", counts.seen || 0, "Reviewed")}
-    ${metricsSummaryCard("Handled", counts.handled || 0, "Resolved")}
+    ${metricsSummaryCard("Handled", counts.handled || 0, "Resolved", "feedback-status", "handled")}
   `;
+  bindFeedbackSummaryCards();
   const container = el("feedback-list");
   const items = data.items || [];
   container.innerHTML = "";
@@ -3762,6 +3767,8 @@ function renderFeedback(data) {
   for (const item of items) {
     const row = document.createElement("article");
     row.className = `social-row feedback-row status-${item.status || "open"}`;
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
     row.innerHTML = `
       <span class="social-avatar"><i data-lucide="message-square-warning"></i></span>
       <span class="social-copy">
@@ -3780,9 +3787,25 @@ function renderFeedback(data) {
       actions.appendChild(feedbackActionButton(item, "open", "rotate-ccw", "Reopen"));
       actions.appendChild(feedbackActionButton(item, "handled", "check-circle", "Handled"));
     }
+    row.addEventListener("click", (event) => {
+      if (isInteractiveTarget(event.target)) return;
+      openFeedbackDetail(item);
+    });
+    row.addEventListener("keydown", (event) => {
+      if (isInteractiveTarget(event.target)) return;
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      openFeedbackDetail(item);
+    });
     container.appendChild(row);
   }
   icons();
+}
+
+function bindFeedbackSummaryCards() {
+  el("feedback-summary").querySelectorAll("[data-feedback-status]").forEach((button) => {
+    button.addEventListener("click", () => openFeedbackStatusPreview(button.dataset.feedbackStatus));
+  });
 }
 
 function feedbackLine(item) {
@@ -3805,7 +3828,8 @@ function feedbackActionButton(item, status, icon, label) {
   button.dataset.tooltip = label;
   button.setAttribute("aria-label", `${label} feedback`);
   button.innerHTML = `<i data-lucide="${icon}"></i>`;
-  button.addEventListener("click", async () => {
+  button.addEventListener("click", async (event) => {
+    event.stopPropagation();
     await updateFeedbackStatus(item, status);
   });
   return button;
@@ -3824,6 +3848,69 @@ async function updateFeedbackStatus(item, status) {
   }
 }
 
+async function openFeedbackStatusPreview(status) {
+  if (!status) return;
+  try {
+    const data = await api(`/api/admin/feedback?status=${encodeURIComponent(status)}&include_handled=true&limit=250`);
+    openFeedbackDetailList(data.items || [], {
+      title: `${feedbackStatusLabel(status)} feedback`,
+      subtitle: `${pluralize((data.items || []).length, "item")} in this bucket`,
+    });
+  } catch (error) {
+    showToast("Feedback preview failed", error.message, 8000);
+  }
+}
+
+function openFeedbackDetail(item) {
+  openFeedbackDetailList([item], {
+    title: "Feedback detail",
+    subtitle: feedbackLine(item),
+  });
+}
+
+function openFeedbackDetailList(items, options = {}) {
+  openAdminDetailDialog({
+    eyebrow: "Feedback",
+    title: options.title || "Feedback",
+    subtitle: options.subtitle || "",
+    empty: "No feedback in this bucket.",
+    items,
+    renderItem: renderFeedbackPreviewRow,
+  });
+}
+
+function renderFeedbackPreviewRow(item) {
+  const row = document.createElement("article");
+  row.className = `social-row feedback-row preview-row status-${item.status || "open"}`;
+  row.innerHTML = `
+    <span class="social-avatar"><i data-lucide="message-square-warning"></i></span>
+    <span class="social-copy">
+      <strong>${escapeHtml(item.user?.username || "Unknown user")}</strong>
+      <small>${escapeHtml(feedbackLine(item))}</small>
+      <p class="feedback-message">${escapeHtml(item.message || "")}</p>
+    </span>
+    <span class="request-status">${escapeHtml(feedbackStatusLabel(item.status))}</span>
+    <span class="social-actions"></span>
+  `;
+  const actions = row.querySelector(".social-actions");
+  if (item.status === "handled") {
+    actions.appendChild(feedbackPreviewActionButton(item, "open", "rotate-ccw", "Reopen"));
+  } else if (item.status === "open") {
+    actions.appendChild(feedbackPreviewActionButton(item, "seen", "eye", "Seen"));
+    actions.appendChild(feedbackPreviewActionButton(item, "handled", "check-circle", "Handled"));
+  } else if (item.status === "seen") {
+    actions.appendChild(feedbackPreviewActionButton(item, "open", "rotate-ccw", "Reopen"));
+    actions.appendChild(feedbackPreviewActionButton(item, "handled", "check-circle", "Handled"));
+  }
+  return row;
+}
+
+function feedbackPreviewActionButton(item, status, icon, label) {
+  const button = feedbackActionButton(item, status, icon, label);
+  button.addEventListener("click", closeAdminDetailDialog, { once: true });
+  return button;
+}
+
 async function loadMovieRequests() {
   return withLoading("Loading movie requests", async () => {
     const data = await api("/api/admin/movie-requests");
@@ -3836,9 +3923,10 @@ function renderMovieRequests(data) {
   const counts = data.counts || {};
   el("movie-requests-summary").innerHTML = `
     ${metricsSummaryCard("Pending", counts.pending || 0, "Needs review")}
-    ${metricsSummaryCard("Added", counts.added || 0, "In library")}
-    ${metricsSummaryCard("In progress", counts.handled || 0, "Being handled")}
+    ${metricsSummaryCard("Added", counts.added || 0, "In library", "request-status", "added")}
+    ${metricsSummaryCard("In progress", counts.handled || 0, "Being handled", "request-status", "handled")}
   `;
+  bindMovieRequestSummaryCards();
   const container = el("movie-requests-list");
   const requests = data.items || [];
   container.innerHTML = "";
@@ -3846,6 +3934,8 @@ function renderMovieRequests(data) {
   for (const request of requests) {
     const row = document.createElement("article");
     row.className = `social-row movie-request-row status-${request.status || "pending"}`;
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
     row.innerHTML = `
       <span class="social-avatar movie-request-art">${movieRequestArt(request)}</span>
       <span class="social-copy">
@@ -3863,7 +3953,10 @@ function renderMovieRequests(data) {
       open.dataset.tooltip = "Open source";
       open.setAttribute("aria-label", `Open ${request.title}`);
       open.innerHTML = '<i data-lucide="external-link"></i>';
-      open.addEventListener("click", () => window.open(request.external_url, "_blank", "noopener"));
+      open.addEventListener("click", (event) => {
+        event.stopPropagation();
+        window.open(request.external_url, "_blank", "noopener");
+      });
       actions.appendChild(open);
     }
     if (request.status === "pending") {
@@ -3872,9 +3965,25 @@ function renderMovieRequests(data) {
     } else {
       actions.appendChild(movieRequestActionButton(request, "pending", "rotate-ccw", "Reopen"));
     }
+    row.addEventListener("click", (event) => {
+      if (isInteractiveTarget(event.target)) return;
+      openMovieRequestDetail(request);
+    });
+    row.addEventListener("keydown", (event) => {
+      if (isInteractiveTarget(event.target)) return;
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      openMovieRequestDetail(request);
+    });
     container.appendChild(row);
   }
   icons();
+}
+
+function bindMovieRequestSummaryCards() {
+  el("movie-requests-summary").querySelectorAll("[data-request-status]").forEach((button) => {
+    button.addEventListener("click", () => openMovieRequestStatusPreview(button.dataset.requestStatus));
+  });
 }
 
 function movieRequestArt(request) {
@@ -3905,7 +4014,10 @@ function movieRequestActionButton(request, status, icon, label) {
   button.type = "button";
   button.className = "social-action";
   button.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(label)}</span>`;
-  button.addEventListener("click", () => updateMovieRequestStatus(request.id, status, button));
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    updateMovieRequestStatus(request.id, status, button);
+  });
   return button;
 }
 
@@ -3940,6 +4052,99 @@ function patchMovieRequestStatus(id, status, force = false) {
     method: "PATCH",
     body: JSON.stringify({ status, force }),
   });
+}
+
+async function openMovieRequestStatusPreview(status) {
+  if (!status) return;
+  try {
+    const data = await api(`/api/admin/movie-requests?status=${encodeURIComponent(status)}&limit=250`);
+    openMovieRequestDetailList(data.items || [], {
+      title: `${requestStatusLabel(status)} requests`,
+      subtitle: `${pluralize((data.items || []).length, "request")} in this bucket`,
+    });
+  } catch (error) {
+    showToast("Request preview failed", error.message, 8000);
+  }
+}
+
+function openMovieRequestDetail(request) {
+  openMovieRequestDetailList([request], {
+    title: "Request detail",
+    subtitle: movieRequestLine(request),
+  });
+}
+
+function openMovieRequestDetailList(items, options = {}) {
+  openAdminDetailDialog({
+    eyebrow: "Requests",
+    title: options.title || "Movie requests",
+    subtitle: options.subtitle || "",
+    empty: "No requests in this bucket.",
+    items,
+    renderItem: renderMovieRequestPreviewRow,
+  });
+}
+
+function renderMovieRequestPreviewRow(request) {
+  const row = document.createElement("article");
+  row.className = `social-row movie-request-row preview-row status-${request.status || "pending"}`;
+  row.innerHTML = `
+    <span class="social-avatar movie-request-art">${movieRequestArt(request)}</span>
+    <span class="social-copy">
+      <strong>${escapeHtml(request.title || "Untitled")}</strong>
+      <small>${escapeHtml(movieRequestLine(request))}</small>
+      ${request.subtitle ? `<p class="feedback-message">${escapeHtml(request.subtitle)}</p>` : ""}
+    </span>
+    <span class="request-status">${escapeHtml(requestStatusLabel(request.status))}</span>
+    <span class="social-actions"></span>
+  `;
+  const actions = row.querySelector(".social-actions");
+  if (request.external_url) {
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "icon-button";
+    open.dataset.tooltip = "Open source";
+    open.setAttribute("aria-label", `Open ${request.title}`);
+    open.innerHTML = '<i data-lucide="external-link"></i>';
+    open.addEventListener("click", () => window.open(request.external_url, "_blank", "noopener"));
+    actions.appendChild(open);
+  }
+  if (request.status === "pending") {
+    actions.appendChild(movieRequestPreviewActionButton(request, "added", "library", "Added"));
+    actions.appendChild(movieRequestPreviewActionButton(request, "handled", "hand", "Handle"));
+  } else {
+    actions.appendChild(movieRequestPreviewActionButton(request, "pending", "rotate-ccw", "Reopen"));
+  }
+  return row;
+}
+
+function movieRequestPreviewActionButton(request, status, icon, label) {
+  const button = movieRequestActionButton(request, status, icon, label);
+  button.addEventListener("click", closeAdminDetailDialog, { once: true });
+  return button;
+}
+
+function openAdminDetailDialog({ eyebrow, title, subtitle, empty, items, renderItem }) {
+  const dialog = el("admin-detail-dialog");
+  el("admin-detail-eyebrow").textContent = eyebrow || "Admin";
+  el("admin-detail-title").textContent = title || "Preview";
+  el("admin-detail-subtitle").textContent = subtitle || "";
+  const body = el("admin-detail-body");
+  body.innerHTML = "";
+  if (!items?.length) {
+    body.innerHTML = `<div class="empty compact-empty">${escapeHtml(empty || "No items.")}</div>`;
+  } else {
+    for (const item of items) body.appendChild(renderItem(item));
+  }
+  dialog.showModal();
+  updateOverlayScrollLock();
+  icons();
+}
+
+function closeAdminDetailDialog() {
+  const dialog = el("admin-detail-dialog");
+  if (dialog?.open) dialog.close();
+  updateOverlayScrollLock();
 }
 
 async function loadAppMetrics() {
@@ -3987,8 +4192,10 @@ function renderAppMetrics(metrics) {
   icons();
 }
 
-function metricsSummaryCard(label, value, detail) {
-  return `<div class="metric"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</div>`;
+function metricsSummaryCard(label, value, detail, dataName = "", dataValue = "") {
+  const body = `<strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}`;
+  if (!dataName) return `<div class="metric">${body}</div>`;
+  return `<button type="button" class="metric metric-button" data-${escapeHtml(dataName)}="${escapeHtml(dataValue)}">${body}</button>`;
 }
 
 function metricsPanel(title, icon, body) {
