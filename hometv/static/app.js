@@ -62,6 +62,12 @@ const state = {
   metadataCleanupResult: null,
   metadataCleanupError: "",
   metadataCleanupLogSignature: "",
+  metadataCleanupQueue: {
+    items: [],
+    running: false,
+    active: null,
+    sequence: 0,
+  },
   currentPlayback: null,
   selected: null,
   selectedAudioTrackIndex: 0,
@@ -591,7 +597,25 @@ function mergeCleanupResults(results) {
   return merged;
 }
 
-async function cleanupMediaIds(mediaIds, label = "title", options = {}) {
+async function executeCleanupMediaIds(mediaIds, options = {}) {
+  const ids = mediaIdsFromItems(mediaIds.map((id) => ({ id })));
+  const results = [];
+  const batchSize = Math.max(1, Math.min(256, Number(options.batchSize || (ids.length > 1 ? 16 : 256))));
+  for (let index = 0; index < ids.length; index += batchSize) {
+    const batch = ids.slice(index, index + batchSize);
+    if (batch.length === 1) {
+      results.push(await api(`/api/admin/metadata-cleanup/media/${batch[0]}?apply=true`, { method: "POST" }));
+    } else {
+      results.push(await api("/api/admin/metadata-cleanup/batch", {
+        method: "POST",
+        body: JSON.stringify({ media_ids: batch, apply: true }),
+      }));
+    }
+  }
+  return mergeCleanupResults(results);
+}
+
+function cleanupMediaIds(mediaIds, label = "title", options = {}) {
   if (!isAdmin()) {
     showToast("Admin access required", "Metadata cleanup is only available to admins.");
     return null;
@@ -601,32 +625,78 @@ async function cleanupMediaIds(mediaIds, label = "title", options = {}) {
     showToast("Nothing to clean", "No media IDs were available for this title.");
     return null;
   }
-  const results = [];
-  const batchSize = Math.max(1, Math.min(256, Number(options.batchSize || (ids.length > 1 ? 16 : 256))));
+  return enqueueMetadataCleanup({ ...options, ids, label });
+}
+
+function enqueueMetadataCleanup(task) {
+  const queue = state.metadataCleanupQueue;
+  return new Promise((resolve) => {
+    const queuedTask = {
+      id: ++queue.sequence,
+      ids: task.ids,
+      label: task.label || "title",
+      batchSize: task.batchSize,
+      onStart: task.onStart,
+      onComplete: task.onComplete,
+      onError: task.onError,
+      resolve,
+      toast: showToast("Cleanup queued", metadataCleanupQueuedDetail(task.label || "title", queue.items.length + 1), 0),
+    };
+    queue.items.push(queuedTask);
+    updateMetadataCleanupQueueToasts();
+    void processMetadataCleanupQueue();
+  });
+}
+
+function metadataCleanupQueuedDetail(label, position) {
+  return `${label} · ${position === 1 ? "next" : `position ${position}`} in queue`;
+}
+
+function updateMetadataCleanupQueueToasts() {
+  state.metadataCleanupQueue.items.forEach((task, index) => {
+    task.toast?.update("Cleanup queued", metadataCleanupQueuedDetail(task.label, index + 1));
+    task.toast?.setProgress(false);
+  });
+}
+
+async function processMetadataCleanupQueue() {
+  const queue = state.metadataCleanupQueue;
+  if (queue.running) return;
+  queue.running = true;
   try {
-    return await withLoading(`Cleaning ${label}`, async () => {
-      for (let index = 0; index < ids.length; index += batchSize) {
-        const batch = ids.slice(index, index + batchSize);
-        if (batch.length === 1) {
-          results.push(await api(`/api/admin/metadata-cleanup/media/${batch[0]}?apply=true`, { method: "POST" }));
-        } else {
-          results.push(await api("/api/admin/metadata-cleanup/batch", {
-            method: "POST",
-            body: JSON.stringify({ media_ids: batch, apply: true }),
-          }));
-        }
+    while (queue.items.length) {
+      const task = queue.items.shift();
+      queue.active = task;
+      updateMetadataCleanupQueueToasts();
+      task.toast?.update("Cleaning meta", `${task.label} · ${pluralize(task.ids.length, "item")}`);
+      task.toast?.setProgress(null);
+      try {
+        await task.onStart?.();
+        const result = await executeCleanupMediaIds(task.ids, { batchSize: task.batchSize });
+        await task.onComplete?.(result);
+        const errors = Number(result?.summary?.ai_label_errors || 0);
+        task.toast?.update(errors ? "Cleanup had errors" : "Cleanup complete", `${task.label}: ${cleanupResultDetail(result)}`);
+        task.toast?.setProgress(100);
+        window.setTimeout(() => task.toast?.remove(), errors ? 9000 : 5200);
+        task.resolve(result);
+      } catch (error) {
+        await task.onError?.(error);
+        task.toast?.update("Cleanup failed", `${task.label}: ${error.message}`);
+        task.toast?.setProgress(false);
+        window.setTimeout(() => task.toast?.remove(), 9000);
+        task.resolve(null);
+      } finally {
+        queue.active = null;
+        updateMetadataCleanupQueueToasts();
       }
-      const result = mergeCleanupResults(results);
-      showCleanupResultToast(result, label);
-      return result;
-    });
-  } catch (error) {
-    showToast("Cleanup failed", error.message, 9000);
-    return null;
+    }
+  } finally {
+    queue.running = false;
+    queue.active = null;
   }
 }
 
-function showCleanupResultToast(result, label) {
+function cleanupResultDetail(result) {
   const summary = result?.summary || {};
   const total = Number(summary.ai_label_total || result?.found || 0);
   const changed = Number(summary.ai_label_changes || 0);
@@ -641,14 +711,28 @@ function showCleanupResultToast(result, label) {
   if (artwork) parts.push(`${pluralize(artwork, "artwork item")} fetched`);
   if (albumRepairs) parts.push(`${pluralize(albumRepairs, "album split")} merged`);
   if (errors) parts.push(`${pluralize(errors, "batch")} failed`);
-  showToast(errors ? "Cleanup had errors" : "Cleanup complete", `${label}: ${parts.join(" · ")}`, errors ? 9000 : 5200);
+  return parts.join(" · ");
 }
 
 async function cleanupMediaItem(item, options = {}) {
   if (!item?.id) return null;
-  const result = await cleanupMediaIds([item.id], displayTitle(item) || "title");
-  if (result && options.refresh !== false) await loadCurrentView();
-  return result;
+  const card = options.card || null;
+  return cleanupMediaIds([item.id], displayTitle(item) || "title", {
+    ...options,
+    onStart: async () => {
+      card?.classList.add("is-cleanup-running");
+      await options.onStart?.();
+    },
+    onComplete: async (result) => {
+      card?.classList.remove("is-cleanup-running");
+      if (card?.isConnected) await refreshMediaCard(card, item.id);
+      await options.onComplete?.(result);
+    },
+    onError: async (error) => {
+      card?.classList.remove("is-cleanup-running");
+      await options.onError?.(error);
+    },
+  });
 }
 
 function downloadMediaId(id) {
@@ -4756,13 +4840,28 @@ function mediaCard(item, onClick) {
   bindActionMenu(card, {
     download: () => downloadMediaItem(item),
     list: () => openListDialog(mediaListPayload(item)),
-    cleanup: () => cleanupMediaItem(item),
+    cleanup: () => cleanupMediaItem(item, { card }),
   });
   card.querySelector(".recommend-action").addEventListener("click", (event) => {
     event.stopPropagation();
     openRecommendDialog(mediaRecommendationPayload(item));
   });
   return card;
+}
+
+async function refreshMediaCard(card, mediaId) {
+  const updated = await api(`/api/media/${mediaId}`);
+  if (!card?.isConnected) return updated;
+  replaceCleanupCard(card, mediaCard(updated, () => openMediaItem(updated)));
+  return updated;
+}
+
+function replaceCleanupCard(card, nextCard) {
+  nextCard.classList.add("cleanup-complete-flash");
+  card.replaceWith(nextCard);
+  icons();
+  window.setTimeout(() => nextCard.classList.remove("cleanup-complete-flash"), 1500);
+  return nextCard;
 }
 
 function openMediaItem(item, options = {}) {
@@ -4801,7 +4900,10 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
   const playLabel = progress?.position_seconds > 20 ? "Resume" : "Play";
   const playTooltip = playLabel === "Resume" ? "Resume from your last saved position" : "Start playback";
   content.innerHTML = `
-    <button type="button" class="media-detail-close icon-button" data-action="close" data-tooltip="Close details" aria-label="Close"><i data-lucide="x"></i></button>
+    <div class="media-detail-top-actions">
+      ${mediaActionMenuMarkup("detail-action-menu")}
+      <button type="button" class="media-detail-close icon-button" data-action="close" data-tooltip="Close details" aria-label="Close"><i data-lucide="x"></i></button>
+    </div>
     <div class="media-detail-copy">
       <div>
         <h2>${escapeHtml(item.title || "Untitled")}</h2>
@@ -4815,7 +4917,6 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
         <button type="button" class="primary-play" data-action="play" data-tooltip="${escapeHtml(playTooltip)}"><i data-lucide="play"></i><span>${escapeHtml(playLabel)}</span></button>
         <button type="button" class="icon-button" data-action="watched" data-tooltip="Mark as watched" aria-label="Mark as watched"><i data-lucide="check-circle"></i></button>
         <button type="button" class="icon-button" data-action="recommend" data-tooltip="Recommend to friends" aria-label="Recommend to friends"><i data-lucide="send"></i></button>
-        ${mediaActionMenuMarkup("detail-action-menu")}
       </div>
       <p class="media-detail-summary">${escapeHtml(summary)}</p>
       <dl class="media-detail-technical">
@@ -5001,7 +5102,7 @@ function albumCard(album) {
   `;
   bindActionMenu(card, {
     download: () => downloadAlbum(album),
-    cleanup: () => cleanupAlbum(album),
+    cleanup: () => cleanupAlbum(album, { card }),
   });
   return card;
 }
@@ -5161,13 +5262,24 @@ async function cleanupAlbum(album, options = {}) {
   try {
     const detail = album.tracks?.length ? album : await loadAlbumDetail(album);
     const ids = mediaIdsFromItems(detail.tracks || []);
-    const result = await cleanupMediaIds(ids, detail.album || album.album || "album", { batchSize: 16 });
-    if (result && options.refreshDetail) {
-      renderAlbumDetail(await loadAlbumDetail(albumFromCleanupResult(result, detail)));
-    } else if (result && options.refresh !== false && state.view === "library" && state.kind === "music") {
-      await loadMusicAlbums();
-    }
-    return result;
+    const card = options.card || null;
+    return cleanupMediaIds(ids, detail.album || album.album || "album", {
+      batchSize: 16,
+      onStart: () => {
+        card?.classList.add("is-cleanup-running");
+      },
+      onComplete: async (result) => {
+        card?.classList.remove("is-cleanup-running");
+        const refreshed = card?.isConnected || options.refreshDetail
+          ? await loadAlbumDetail(albumFromCleanupResult(result, detail))
+          : null;
+        if (card?.isConnected && refreshed) replaceCleanupCard(card, albumCard(refreshed));
+        if (options.refreshDetail && refreshed) renderAlbumDetail(refreshed);
+      },
+      onError: () => {
+        card?.classList.remove("is-cleanup-running");
+      },
+    });
   } catch (error) {
     showToast("Cleanup failed", error.message, 9000);
     return null;
@@ -5537,7 +5649,7 @@ function seriesCard(show) {
   bindActionMenu(card, {
     download: () => downloadSeries(show),
     list: () => openListDialog(seriesListPayload(show)),
-    cleanup: () => cleanupSeries(show),
+    cleanup: () => cleanupSeries(show, { card }),
   });
   card.querySelector(".recommend-action").addEventListener("click", (event) => {
     event.stopPropagation();
@@ -5609,17 +5721,32 @@ async function cleanupSeries(series, options = {}) {
   if (!showTitle) return null;
   try {
     const detail = series.seasons?.length ? series : await loadSeriesDetail(showTitle);
-    const result = await cleanupMediaIds(seriesEpisodeIds(detail), detail.show_title || showTitle, { batchSize: 16 });
-    if (result && options.refreshDetail) {
-      await openSeries(detail.show_title || showTitle, { updateRoute: false });
-    } else if (result && options.refresh !== false && state.view === "series") {
-      await loadSeries();
-    }
-    return result;
+    const card = options.card || null;
+    return cleanupMediaIds(seriesEpisodeIds(detail), detail.show_title || showTitle, {
+      batchSize: 16,
+      onStart: () => {
+        card?.classList.add("is-cleanup-running");
+      },
+      onComplete: async (result) => {
+        card?.classList.remove("is-cleanup-running");
+        const nextTitle = seriesTitleFromCleanupResult(result, detail.show_title || showTitle);
+        const refreshed = card?.isConnected ? await loadSeriesDetail(nextTitle) : null;
+        if (card?.isConnected && refreshed) replaceCleanupCard(card, seriesCard(refreshed));
+        if (options.refreshDetail) await openSeries(nextTitle, { updateRoute: false });
+      },
+      onError: () => {
+        card?.classList.remove("is-cleanup-running");
+      },
+    });
   } catch (error) {
     showToast("Cleanup failed", error.message, 9000);
     return null;
   }
+}
+
+function seriesTitleFromCleanupResult(result, fallback) {
+  const item = (result?.items || []).find((entry) => entry?.kind === "tv" && entry.show_title);
+  return item?.show_title || fallback;
 }
 
 async function downloadSeries(series) {
@@ -6928,17 +7055,20 @@ function subtitleDisplayTitle(subtitle) {
   const languagePattern = language ? escapeRegExp(language) : "[a-z]{2,3}";
   const sourcePattern = source ? escapeRegExp(source) : ".+";
   const generic = new RegExp(`^${languagePattern}\\s*-\\s*${sourcePattern}$`, "i");
-  if (label && !generic.test(label)) return label;
+  if (label && !generic.test(label) && !/^\d+$/.test(label)) return label;
   const filename = subtitlePathName(subtitle);
   if (filename) {
-    return filename
+    const cleaned = filename
       .replace(/\.(srt|vtt|ass|ssa)$/i, "")
       .replace(/^\d+\.[a-z0-9_-]+\.[a-z0-9_-]+\./i, "")
       .replace(/[._]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
+    if (cleaned && !/^\d+$/.test(cleaned)) return cleaned;
   }
-  return label || `${(language || "und").toUpperCase()} subtitle`;
+  const provider = subtitleSourceLabel(source);
+  const identifier = label || subtitle?.id;
+  return identifier ? `${provider} #${identifier}` : `${(language || "und").toUpperCase()} subtitle`;
 }
 
 function subtitleSourceLabel(source) {
