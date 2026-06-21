@@ -28,7 +28,6 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert regular.json()["role"] == "user"
 
         assert client.get("/api/downloads").status_code == 403
-        assert client.post("/api/libraries/scan").status_code == 403
         assert client.post("/api/admin/metadata-cleanup").status_code == 403
         assert client.post("/api/admin/metadata-cleanup/media/1").status_code == 403
         assert client.post("/api/admin/metadata-cleanup/batch", json={"media_ids": [1]}).status_code == 403
@@ -83,6 +82,32 @@ def test_library_scan_result_includes_new_movie_count(monkeypatch) -> None:
         assert body["media"] == 1
         assert body["new_movies"] == 1
     finally:
+        conn.close()
+
+
+def test_scan_endpoint_allows_regular_users(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    monkeypatch.setattr(app_module, "start_scan_job", lambda: {"status": "running", "job_id": "scan"})
+    try:
+        client = TestClient(app_module.app)
+        owner = client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"})
+        assert owner.status_code == 200
+        regular = client.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple"})
+        assert regular.status_code == 200
+
+        response = client.post("/api/libraries/scan")
+
+        assert response.status_code == 200
+        assert response.json()["job_id"] == "scan"
+    finally:
+        app_module.app.dependency_overrides.clear()
         conn.close()
 
 

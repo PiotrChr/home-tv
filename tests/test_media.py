@@ -18,7 +18,7 @@ from hometv.media import (
     upsert_media,
     upsert_subtitle,
 )
-from hometv.subtitles import subtitle_body, srt_to_vtt
+from hometv.subtitles import rank_subtitle_items, subtitle_body, srt_to_vtt
 
 
 def make_sparse_file(path: Path, size: int) -> None:
@@ -322,6 +322,34 @@ def test_subtitle_body_decodes_polish_cp1250(tmp_path: Path) -> None:
     assert media_type == "text/vtt; charset=utf-8"
     assert "Zawsze będę twoją matką." in body
     assert "�" not in body
+
+
+def test_subtitle_ranking_marks_best_release_match() -> None:
+    context = {
+        "kind": "tv",
+        "title": "S09E04 A Ricker Runs Through It",
+        "show_title": "Rick and Morty",
+        "season_number": 9,
+        "episode_number": 4,
+        "width": 1920,
+        "path": "/tv/Rick.and.Morty.S09E04.A.Ricker.Runs.Through.It.1080p.AMZN.WEB-DL.DDP5.1.H.264.mkv",
+    }
+    items = [
+        {"provider": "subdl", "release": "Rick.and.Morty.S09E04.WEB", "downloads": None, "from_trusted": None},
+        {
+            "provider": "opensubtitles",
+            "release": "Rick.and.Morty.S09E04.A.Ricker.Runs.Through.It.1080p.AMZN.WEB-DL.DDP5.1.H.264-E.N.D",
+            "downloads": 1200,
+            "from_trusted": True,
+        },
+    ]
+
+    ranked = rank_subtitle_items(context, items)
+
+    assert ranked[0]["provider"] == "opensubtitles"
+    assert ranked[0]["best_match"] is True
+    assert ranked[0]["match_score"] > ranked[1]["match_score"]
+    assert any("S09E04" in reason for reason in ranked[0]["match_reasons"])
 
 
 def test_upsert_subtitle_returns_saved_row_id(tmp_path: Path) -> None:

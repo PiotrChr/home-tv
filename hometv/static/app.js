@@ -93,6 +93,11 @@ const state = {
     shuffle: false,
     source: "",
   },
+  playbackQueue: {
+    items: [],
+    index: -1,
+    source: "",
+  },
 };
 
 const el = (id) => document.getElementById(id);
@@ -800,10 +805,6 @@ function bindEvents() {
   });
   el("profile-back").addEventListener("click", showPeoplePage);
   el("scan").addEventListener("click", () => {
-    if (!isAdmin()) {
-      showToast("Admin access required", "Scanning is only available to admins.");
-      return;
-    }
     runLibraryJob("/api/libraries/scan", "Scan complete");
   });
   el("new-movies-link").addEventListener("click", () => showNewMovies());
@@ -831,8 +832,10 @@ function bindEvents() {
   el("mini-player-play").addEventListener("click", toggleCurrentPlayback);
   el("mini-player-close").addEventListener("click", closePlayer);
   el("bar-play").addEventListener("click", toggleCurrentPlayback);
+  el("bar-prev-item").addEventListener("click", () => playPreviousPlaybackItem());
   el("bar-back").addEventListener("click", () => seekRelative(-10));
   el("bar-forward").addEventListener("click", () => seekRelative(30));
+  el("bar-next-item").addEventListener("click", () => playNextPlaybackItem());
   el("bar-stop").addEventListener("click", closePlayer);
   el("bar-fullscreen").addEventListener("click", togglePlayerFullscreen);
   el("bar-volume").addEventListener("input", (event) => setPlayerVolume(Number(event.target.value)));
@@ -1982,12 +1985,13 @@ function renderListPageDetail(list) {
     memberList.innerHTML = '<div class="muted-row">No items in this list yet.</div>';
     return;
   }
+  const queueItems = (list.items || []).map((item) => item.media).filter((media) => media?.id);
   for (const item of list.items || []) {
-    memberList.appendChild(listDetailRow(list, item));
+    memberList.appendChild(listDetailRow(list, item, queueItems));
   }
 }
 
-function listDetailRow(list, item) {
+function listDetailRow(list, item, queueItems = []) {
   const row = document.createElement("div");
   row.className = "member-row list-detail-row";
   const isSeries = item.item_type === "series";
@@ -2008,7 +2012,18 @@ function listDetailRow(list, item) {
   `;
   row.querySelector('[data-action="open"]').addEventListener("click", () => {
     if (isSeries) showSeriesDetail(series.show_title);
-    else if (media.id) openMediaItem(media);
+    else if (media.id && media.kind === "music") {
+      const tracks = musicTracks(queueItems);
+      const index = Math.max(0, tracks.findIndex((track) => Number(track.id) === Number(media.id)));
+      startMusicQueue(tracks.length ? tracks : [media], index, false, list.name);
+    } else if (media.id) {
+      const videos = playbackQueueItems(queueItems);
+      openMediaItem(media, {
+        queueItems: videos.length ? videos : [media],
+        queueIndex: Math.max(0, videos.findIndex((video) => Number(video.id) === Number(media.id))),
+        queueSource: list.name,
+      });
+    }
   });
   row.querySelector('[data-action="remove"]').addEventListener("click", () => removeListItem(list.id, item.id));
   return row;
@@ -4543,13 +4558,13 @@ function mediaCard(item, onClick) {
   return card;
 }
 
-function openMediaItem(item) {
+function openMediaItem(item, options = {}) {
   if (!item?.id) return;
   if (["movie", "video"].includes(item.kind)) {
-    openMediaDetail(item.id);
+    openMediaDetail(item.id, options);
     return;
   }
-  openPlayer(item.id);
+  openPlayer(item.id, options);
 }
 
 async function openMediaById(id) {
@@ -4557,21 +4572,21 @@ async function openMediaById(id) {
   openMediaItem(item);
 }
 
-async function openMediaDetail(id) {
+async function openMediaDetail(id, playOptions = {}) {
   return withLoading("Loading movie details", async () => {
     const [item, progress, subtitles] = await Promise.all([
       api(`/api/media/${id}`),
       api(`/api/media/${id}/progress`),
       api(`/api/media/${id}/subtitles`).catch(() => ({ items: [] })),
     ]);
-    renderMediaDetail(item, progress, subtitles.items || []);
+    renderMediaDetail(item, progress, subtitles.items || [], playOptions);
     el("media-detail-dialog").showModal();
     updateOverlayScrollLock();
     icons();
   });
 }
 
-function renderMediaDetail(item, progress, subtitles) {
+function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
   const content = el("media-detail-content");
   content.style.setProperty("--detail-art", `url("/api/media/${item.id}/art")`);
   const directorLine = item.directors?.length ? `Directed by ${item.directors.slice(0, 2).join(", ")}` : item.studio || "";
@@ -4604,7 +4619,7 @@ function renderMediaDetail(item, progress, subtitles) {
   content.querySelector('[data-action="close"]').addEventListener("click", () => el("media-detail-dialog").close());
   content.querySelector('[data-action="play"]').addEventListener("click", () => {
     el("media-detail-dialog").close();
-    openPlayer(item.id);
+    openPlayer(item.id, playOptions);
   });
   content.querySelector('[data-action="save-rating"]').addEventListener("click", async () => {
     const value = content.querySelector('[data-field="user-rating"]').value;
@@ -4614,7 +4629,7 @@ function renderMediaDetail(item, progress, subtitles) {
     });
     item.user_rating = updated.user_rating;
     item.user_seen = Boolean(updated.completed);
-    renderMediaDetail(item, updated, subtitles);
+    renderMediaDetail(item, updated, subtitles, playOptions);
     showToast("Rating saved");
   });
   content.querySelector('[data-action="toggle-seen"]').addEventListener("click", async () => {
@@ -4626,7 +4641,7 @@ function renderMediaDetail(item, progress, subtitles) {
     item.user_rating = updated.user_rating;
     item.user_seen = Boolean(updated.completed);
     item.seen_at = updated.seen_at;
-    renderMediaDetail(item, updated, subtitles);
+    renderMediaDetail(item, updated, subtitles, playOptions);
     showToast(nextSeen ? "Marked as seen" : "Marked as unseen");
   });
   content.querySelector('[data-action="recommend"]').addEventListener("click", () => openRecommendDialog(mediaRecommendationPayload(item)));
@@ -4641,7 +4656,7 @@ function renderMediaDetail(item, progress, subtitles) {
         api(`/api/media/${item.id}/progress`),
         api(`/api/media/${item.id}/subtitles`).catch(() => ({ items: [] })),
       ]);
-      renderMediaDetail(updated, updatedProgress, updatedSubtitles.items || []);
+      renderMediaDetail(updated, updatedProgress, updatedSubtitles.items || [], playOptions);
     },
   });
   content.querySelector('[data-action="watched"]').addEventListener("click", async () => {
@@ -5356,6 +5371,7 @@ async function openSeries(showTitle, options = {}) {
       list: () => openListDialog(seriesListPayload(data)),
       cleanup: () => cleanupSeries(data, { refreshDetail: true }),
     });
+    const episodeQueue = (data.seasons || []).flatMap((season) => season.episodes || []);
     for (const season of data.seasons) {
       const section = document.createElement("section");
       section.className = "season-section";
@@ -5363,7 +5379,8 @@ async function openSeries(showTitle, options = {}) {
       const list = document.createElement("div");
       list.className = "member-list episode-list";
       for (const episode of season.episodes) {
-        list.appendChild(episodeRow(episode));
+        const queueIndex = episodeQueue.findIndex((item) => Number(item.id) === Number(episode.id));
+        list.appendChild(episodeRow(episode, episodeQueue, queueIndex, data.show_title || showTitle));
       }
       section.appendChild(list);
       detail.appendChild(section);
@@ -5410,13 +5427,17 @@ async function downloadSeries(series) {
   }
 }
 
-function episodeRow(episode) {
+function episodeRow(episode, queueItems = [], queueIndex = -1, queueSource = "") {
   const row = document.createElement("div");
   row.className = "member-row episode-row";
   row.tabIndex = 0;
   row.setAttribute("role", "button");
   const title = episode.episode_title || episode.title || "Episode";
-  const playEpisode = () => openPlayer(episode.id);
+  const playEpisode = () => openPlayer(episode.id, {
+    queueItems,
+    queueIndex,
+    queueSource: queueSource || episode.show_title || "Series",
+  });
   row.innerHTML = `
     <span class="member-index">${escapeHtml(formatEpisodeCode(episode))}</span>
     <span class="member-copy">
@@ -5492,6 +5513,80 @@ function musicTracks(items) {
   return (items || []).filter((item) => item?.id && item.kind === "music");
 }
 
+function playbackQueueItems(items) {
+  return (items || []).filter((item) => item?.id && item.kind !== "music");
+}
+
+function setPlaybackQueue(item, options = {}) {
+  if (!item || item.kind === "music") {
+    state.playbackQueue = { items: [], index: -1, source: "" };
+    return;
+  }
+  const items = playbackQueueItems(options.queueItems);
+  if (!items.length) {
+    state.playbackQueue = { items: [item], index: 0, source: "" };
+    return;
+  }
+  const requestedIndex = Number(options.queueIndex);
+  const matchedIndex = items.findIndex((queueItem) => Number(queueItem.id) === Number(item.id));
+  const index = Number.isInteger(requestedIndex) && requestedIndex >= 0 && requestedIndex < items.length
+    ? requestedIndex
+    : Math.max(0, matchedIndex);
+  state.playbackQueue = {
+    items,
+    index,
+    source: options.queueSource || "",
+  };
+}
+
+function currentPlaybackQueueIndex() {
+  if (state.selected?.kind === "music") return currentQueueTrackIndex();
+  if (!state.selected?.id) return -1;
+  const matchedIndex = state.playbackQueue.items.findIndex((item) => Number(item.id) === Number(state.selected.id));
+  return matchedIndex >= 0 ? matchedIndex : state.playbackQueue.index;
+}
+
+async function playPlaybackQueueIndex(index, startFresh = true) {
+  const items = state.playbackQueue.items;
+  if (index < 0 || index >= items.length) return;
+  const player = currentPlayerElement();
+  if (player && state.selected?.kind !== "music" && !Number.isNaN(player.currentTime)) {
+    await savePlaybackProgress("skip", player);
+  }
+  state.playbackQueue.index = index;
+  await openPlayer(items[index].id, {
+    queueItems: items,
+    queueIndex: index,
+    queueSource: state.playbackQueue.source,
+    startFresh,
+  });
+}
+
+async function playNextPlaybackItem() {
+  if (state.selected?.kind === "music") {
+    await playNextMusicTrack();
+    return;
+  }
+  const index = currentPlaybackQueueIndex();
+  if (index < 0 || index >= state.playbackQueue.items.length - 1) return;
+  await playPlaybackQueueIndex(index + 1);
+}
+
+async function playPreviousPlaybackItem() {
+  if (state.selected?.kind === "music") {
+    await playPreviousMusicTrack();
+    return;
+  }
+  const player = currentPlayerElement();
+  if (player && player.currentTime > 5) {
+    player.currentTime = 0;
+    return;
+  }
+  const index = currentPlaybackQueueIndex();
+  if (index <= 0) return;
+  await playPlaybackQueueIndex(index - 1);
+}
+
 function shuffledTracks(items, startIndex = 0) {
   const tracks = musicTracks(items);
   if (!tracks.length) return [];
@@ -5521,7 +5616,7 @@ function startMusicQueue(items, index = 0, shuffle = false, source = "Music") {
 
 function currentQueueTrackIndex() {
   if (!state.selected?.id) return -1;
-  return state.musicQueue.items.findIndex((item) => item.id === state.selected.id);
+  return state.musicQueue.items.findIndex((item) => Number(item.id) === Number(state.selected.id));
 }
 
 async function playMusicQueueIndex(index, startFresh = true) {
@@ -5570,7 +5665,19 @@ function toggleMusicShuffle() {
 
 async function handlePlaybackEnded(player) {
   await savePlaybackProgress("ended", player);
-  if (state.selected?.kind !== "music") return;
+  if (state.selected?.kind !== "music") {
+    const index = currentPlaybackQueueIndex();
+    if (index >= 0 && index < state.playbackQueue.items.length - 1) {
+      state.playbackQueue.index = index + 1;
+      await openPlayer(state.playbackQueue.items[state.playbackQueue.index].id, {
+        queueItems: state.playbackQueue.items,
+        queueIndex: state.playbackQueue.index,
+        queueSource: state.playbackQueue.source,
+        startFresh: true,
+      });
+    }
+    return;
+  }
   const index = currentQueueTrackIndex();
   if (index >= 0 && index < state.musicQueue.items.length - 1) {
     state.musicQueue.index = index + 1;
@@ -5594,6 +5701,7 @@ async function openPlayer(id, options = {}) {
   state.selectedAudioTrackIndex = defaultAudioTrackIndex(item);
   state.playbackMode = "direct";
   clearPlayerStageClickTimer();
+  setPlaybackQueue(item, options);
   if (item.kind === "music") {
     const existingIndex = state.musicQueue.items.findIndex((track) => track.id === item.id);
     if (options.preserveMusicQueue && existingIndex >= 0) {
@@ -5696,12 +5804,13 @@ function mergedChipValues(...groups) {
 
 function metadataTagEditor(item) {
   if (!["movie", "video", "tv"].includes(item.kind)) return "";
+  const genres = (item.genres || []).length ? (item.genres || []).join(", ") : "No genres";
   return `
     <div class="tag-editor">
-      <label>
-        Genres
-        <input id="metadata-genres" value="${escapeHtml((item.genres || []).join(", "))}" placeholder="Drama, Crime" />
-      </label>
+      <div class="tag-editor-group">
+        <span>Genres</span>
+        <div class="metadata-readonly-value">${escapeHtml(genres)}</div>
+      </div>
       <label>
         Tags
         <input id="metadata-tags" value="${escapeHtml((item.tags || []).join(", "))}" placeholder="Slow burn, Family night" />
@@ -5731,7 +5840,7 @@ async function saveSelectedTags() {
     const updated = await api(`/api/media/${state.selected.id}/tags`, {
       method: "PATCH",
       body: JSON.stringify({
-        genres: parseTagInput(el("metadata-genres").value),
+        genres: state.selected.genres || [],
         tags: parseTagInput(el("metadata-tags").value),
       }),
     });
@@ -5975,9 +6084,21 @@ function mediaAudioTracks(item = state.selected) {
 
 function defaultAudioTrackIndex(item) {
   const tracks = mediaAudioTracks(item);
+  const englishTrackPosition = tracks.findIndex(isEnglishAudioTrack);
+  if (englishTrackPosition >= 0) {
+    const englishIndex = Number(tracks[englishTrackPosition]?.index ?? englishTrackPosition);
+    if (Number.isInteger(englishIndex) && englishIndex >= 0) return englishIndex;
+  }
   const defaultTrack = tracks.find((track) => track?.default);
   const index = Number(defaultTrack?.index);
   return Number.isInteger(index) && index >= 0 ? index : 0;
+}
+
+function isEnglishAudioTrack(track) {
+  const candidates = [track?.language, track?.title, track?.label]
+    .map((value) => String(value || "").trim().toLowerCase())
+    .filter(Boolean);
+  return candidates.some((value) => value === "en" || value === "eng" || /\benglish\b/.test(value));
 }
 
 function audioTrackLabel(track, index) {
@@ -6048,6 +6169,7 @@ function updateCustomPlayerBar() {
   el("bar-forward").disabled = !hasPlayer;
   el("bar-stop").disabled = !hasPlayer;
   el("bar-fullscreen").classList.toggle("hidden", state.selected?.kind === "music");
+  updatePlaybackQueueControls();
   if (!player) {
     current.textContent = "0:00";
     duration.textContent = "0:00";
@@ -6465,6 +6587,7 @@ function renderMusicPlayerControls() {
   if (playerDialog) playerDialog.classList.toggle("music-player-active", isMusic);
   if (!isMusic) {
     panel.innerHTML = "";
+    updatePlaybackQueueControls();
     return;
   }
   const index = currentQueueTrackIndex();
@@ -6497,7 +6620,27 @@ function renderMusicPlayerControls() {
       playMusicQueueIndex(Number(button.dataset.index || 0));
     });
   });
+  updatePlaybackQueueControls();
   icons();
+}
+
+function updatePlaybackQueueControls() {
+  const previous = el("bar-prev-item");
+  const next = el("bar-next-item");
+  if (!previous || !next) return;
+  const isMusic = state.selected?.kind === "music";
+  const items = isMusic ? state.musicQueue.items : state.playbackQueue.items;
+  const index = currentPlaybackQueueIndex();
+  const visible = Boolean(state.selected) && items.length > 1;
+  previous.classList.toggle("hidden", !visible);
+  next.classList.toggle("hidden", !visible);
+  previous.disabled = !visible || index <= 0;
+  next.disabled = !visible || index < 0 || index >= items.length - 1;
+  const label = isMusic ? "track" : "title";
+  previous.title = `Previous ${label}`;
+  previous.setAttribute("aria-label", `Previous ${label}`);
+  next.title = `Next ${label}`;
+  next.setAttribute("aria-label", `Next ${label}`);
 }
 
 function destroyHls() {
@@ -6534,11 +6677,13 @@ async function renderSubtitles() {
     const row = document.createElement("div");
     row.className = `subtitle-row ${active ? "active" : ""}`;
     row.dataset.subtitleId = String(subtitle.id);
+    const title = subtitleDisplayTitle(subtitle);
+    const meta = subtitleMetaParts(subtitle);
     row.innerHTML = `
       <div>
-        <strong>${escapeHtml(subtitle.label)}</strong>
+        <strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
         <small>
-          <span>${escapeHtml(subtitle.source)} · ${escapeHtml(subtitle.format)}</span>
+          ${meta.map((part) => `<span>${escapeHtml(part)}</span>`).join("")}
           <span class="subtitle-status">${active ? "Selected" : ""}</span>
         </small>
       </div>
@@ -6560,12 +6705,58 @@ function currentSubtitle() {
   return subtitles.find((subtitle) => String(subtitle.id) === String(state.selectedSubtitleId || "")) || null;
 }
 
+function subtitlePathName(subtitle) {
+  const path = String(subtitle?.path || "").trim();
+  return path ? path.split(/[\\/]/).pop() : "";
+}
+
+function escapeRegExp(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function subtitleDisplayTitle(subtitle) {
+  const label = String(subtitle?.label || "").trim();
+  const source = String(subtitle?.source || "").trim();
+  const language = String(subtitle?.language || "").trim();
+  const languagePattern = language ? escapeRegExp(language) : "[a-z]{2,3}";
+  const sourcePattern = source ? escapeRegExp(source) : ".+";
+  const generic = new RegExp(`^${languagePattern}\\s*-\\s*${sourcePattern}$`, "i");
+  if (label && !generic.test(label)) return label;
+  const filename = subtitlePathName(subtitle);
+  if (filename) {
+    return filename
+      .replace(/\.(srt|vtt|ass|ssa)$/i, "")
+      .replace(/^\d+\.[a-z0-9_-]+\.[a-z0-9_-]+\./i, "")
+      .replace(/[._]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return label || `${(language || "und").toUpperCase()} subtitle`;
+}
+
+function subtitleSourceLabel(source) {
+  const value = String(source || "").trim();
+  if (!value) return "Local";
+  if (value.toLowerCase() === "opensubtitles") return "OpenSubtitles";
+  if (value.toLowerCase() === "subdl") return "SubDL";
+  return value;
+}
+
+function subtitleMetaParts(subtitle) {
+  return [
+    String(subtitle?.language || "und").toUpperCase(),
+    subtitleSourceLabel(subtitle?.source),
+    subtitle?.format ? String(subtitle.format).toUpperCase() : "",
+    subtitle?.created_at ? `Saved ${formatDate(subtitle.created_at)}` : "",
+  ].filter(Boolean);
+}
+
 function subtitleSummaryText() {
   if (!state.selected || state.selected.kind === "music") return "No subtitle selected";
   const subtitle = currentSubtitle();
   if (subtitle) {
-    const detail = [subtitle.source, subtitle.format].filter(Boolean).join(" · ");
-    return detail ? `${subtitle.label} · ${detail}` : subtitle.label;
+    const detail = subtitleMetaParts(subtitle).slice(1).join(" · ");
+    return detail ? `${subtitleDisplayTitle(subtitle)} · ${detail}` : subtitleDisplayTitle(subtitle);
   }
   return (state.selected.subtitles || []).length ? "No subtitle selected" : "No downloaded subtitles";
 }
@@ -6628,7 +6819,7 @@ function attachTracks(video) {
     if (!subtitleCanAttach(subtitle)) return;
     const track = document.createElement("track");
     track.kind = "subtitles";
-    track.label = subtitle.label;
+    track.label = subtitleDisplayTitle(subtitle);
     track.srclang = subtitle.language;
     track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content`;
     track.dataset.subtitleId = String(subtitle.id);
@@ -6688,24 +6879,28 @@ async function searchSubtitles(event) {
   }
   for (const result of results.items) {
     const row = document.createElement("div");
-    row.className = "subtitle-result";
+    row.className = `subtitle-result ${result.best_match ? "best-match" : ""}`;
     const release = result.release || "Untitled subtitle";
     const downloads = formatSubtitleDownloads(result.downloads);
     const trusted = result.from_trusted ? "trusted" : result.from_trusted === false ? "unverified" : "";
     const rating = result.ratings ? `rating ${result.ratings}` : "";
+    const matchReasons = Array.isArray(result.match_reasons) ? result.match_reasons.slice(0, 3) : [];
     const meta = [
+      result.best_match ? "Best match" : "",
       result.provider_label || result.provider || "Provider",
       result.language || "und",
       downloads,
       rating,
       trusted,
+      result.match_score ? `score ${result.match_score}` : "",
     ].filter(Boolean);
     row.innerHTML = `
       <div class="subtitle-result-copy">
         <div class="subtitle-result-meta">
-          ${meta.map((part, index) => `<span class="${index === 2 ? "subtitle-download-count" : ""}">${escapeHtml(part)}</span>`).join("")}
+          ${meta.map((part) => `<span class="${part === "Best match" ? "subtitle-best-match" : part.endsWith(" dl") ? "subtitle-download-count" : ""}">${escapeHtml(part)}</span>`).join("")}
         </div>
         <small class="subtitle-result-title" title="${escapeHtml(release)}">${escapeHtml(release)}</small>
+        ${matchReasons.length ? `<small class="subtitle-match-reasons">${matchReasons.map(escapeHtml).join(" · ")}</small>` : ""}
       </div>
       <button type="button" class="icon-button subtitle-download-button" title="Save subtitle" aria-label="Save subtitle">
         <i data-lucide="download"></i>

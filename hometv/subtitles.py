@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import math
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +42,121 @@ def decode_subtitle_bytes(body: bytes) -> str:
     if detected:
         return str(detected)
     return body.decode("utf-8", errors="replace")
+
+
+def subtitle_match_tokens(value: Any) -> set[str]:
+    text = str(value or "").lower()
+    replacements = {
+        r"web[\s._-]?dl": " webdl ",
+        r"web[\s._-]?rip": " webrip ",
+        r"blu[\s._-]?ray": " bluray ",
+        r"b[\s._-]?d[\s._-]?rip": " bdrip ",
+        r"h[\s._-]?264": " h264 ",
+        r"h[\s._-]?265": " h265 ",
+        r"x[\s._-]?264": " x264 ",
+        r"x[\s._-]?265": " x265 ",
+        r"ddp[\s._-]?5[\s._-]?1": " ddp51 ",
+        r"dd[\s._-]?5[\s._-]?1": " dd51 ",
+    }
+    for pattern, replacement in replacements.items():
+        text = re.sub(pattern, replacement, text)
+    tokens = {
+        token
+        for token in re.split(r"[^a-z0-9]+", text)
+        if len(token) > 1 and token not in {"the", "and", "with", "from", "proper", "repack", "extended"}
+    }
+    episode = re.search(r"s(\d{1,2})\s*e(\d{1,2})", text, flags=re.I)
+    if episode:
+        tokens.add(f"s{int(episode.group(1)):02d}e{int(episode.group(2)):02d}")
+    return tokens
+
+
+def subtitle_context_tokens(context: dict[str, Any]) -> set[str]:
+    values: list[Any] = [
+        context.get("path"),
+        Path(context.get("path") or "").stem,
+        context.get("title"),
+        context.get("show_title"),
+        context.get("episode_title"),
+        context.get("container"),
+        context.get("library"),
+        context.get("year"),
+    ]
+    try:
+        width = int(context.get("width") or 0)
+    except (TypeError, ValueError):
+        width = 0
+    if width >= 3800:
+        values.append("2160p")
+    elif width >= 1800:
+        values.append("1080p")
+    elif width >= 1200:
+        values.append("720p")
+    season = context.get("season_number")
+    episode = context.get("episode_number")
+    if season is not None and episode is not None:
+        try:
+            values.append(f"s{int(season):02d}e{int(episode):02d}")
+        except (TypeError, ValueError):
+            pass
+    tokens: set[str] = set()
+    for value in values:
+        tokens.update(subtitle_match_tokens(value))
+    return tokens
+
+
+def subtitle_download_count(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def rank_subtitle_items(context: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    context_tokens = subtitle_context_tokens(context)
+    ranked: list[dict[str, Any]] = []
+    for item in items:
+        release_tokens = subtitle_match_tokens(item.get("release"))
+        overlap = sorted(context_tokens & release_tokens)
+        score = len(overlap) * 12
+        reasons: list[str] = []
+        episode_tokens = [token for token in overlap if re.fullmatch(r"s\d{2}e\d{2}", token)]
+        if episode_tokens:
+            score += 40
+            reasons.append(f"episode {episode_tokens[0].upper()}")
+        quality_tokens = [token for token in overlap if token in {"2160p", "1080p", "720p", "webdl", "webrip", "bluray", "bdrip", "h264", "h265", "x264", "x265", "ddp51", "dd51", "amzn", "nf"}]
+        if quality_tokens:
+            score += min(30, len(quality_tokens) * 6)
+            reasons.append("matches " + ", ".join(token.upper() for token in quality_tokens[:4]))
+        year = str(context.get("year") or "")
+        if year and year in release_tokens:
+            score += 10
+            reasons.append(f"year {year}")
+        if item.get("from_trusted"):
+            score += 8
+            reasons.append("trusted")
+        downloads = subtitle_download_count(item.get("downloads"))
+        if downloads > 0:
+            score += min(18, int(math.log10(downloads + 1) * 5))
+        if overlap and not reasons:
+            reasons.append("title overlap")
+        next_item = dict(item)
+        next_item["match_score"] = score
+        next_item["match_reasons"] = reasons
+        next_item["best_match"] = False
+        ranked.append(next_item)
+    ranked.sort(
+        key=lambda item: (
+            -int(item.get("match_score") or 0),
+            not bool(item.get("from_trusted")),
+            -subtitle_download_count(item.get("downloads")),
+            str(item.get("provider_label") or item.get("provider") or ""),
+            str(item.get("release") or ""),
+        )
+    )
+    if ranked:
+        ranked[0]["best_match"] = True
+    return ranked
 
 
 def subtitle_body(path: Path) -> tuple[str, str]:
@@ -284,7 +401,7 @@ class SubtitleProviderManager:
                 items.extend(await provider.search(context, languages))
             except Exception as exc:  # noqa: BLE001 - provider-specific errors are returned to the UI.
                 errors.append({"provider": provider.name, "detail": str(exc)})
-        items.sort(key=lambda item: (item.get("language") or "", -(item.get("downloads") or 0)))
+        items = rank_subtitle_items(context, items)
         return {"items": items[:50], "providers": self.status(), "errors": errors}
 
     async def download(self, provider_name: str, file_id: str) -> SubtitleDownload:

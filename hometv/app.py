@@ -4653,13 +4653,11 @@ def scan_libraries(
     user: User,
     background: bool = Query(True),
 ) -> dict[str, Any]:
-    require_admin(user)
     return start_scan_job()
 
 
 @app.get("/api/libraries/scan/jobs/{job_id}")
 def scan_job_status(job_id: str, user: User) -> dict[str, Any]:
-    require_admin(user)
     with SCAN_JOB_LOCK:
         job = dict(SCAN_JOBS.get(job_id) or {})
     if not job:
@@ -6228,6 +6226,11 @@ async def download_subtitle(
     subtitle_path = target_dir / f"{media_id}.{safe_lang or 'und'}.{payload.provider}.{safe_id}.{subtitle.extension}"
     subtitle_path.write_bytes(subtitle.body)
     subtitle_id = upsert_subtitle(conn, media_id, subtitle_path, source=payload.provider, language=safe_lang or "und")
+    if payload.release:
+        release_label = re.sub(r"\s+", " ", payload.release).strip()[:180]
+        if release_label:
+            language_label = (safe_lang or "und").upper()
+            conn.execute("UPDATE subtitles SET label = ? WHERE id = ?", (f"{language_label} · {release_label}", subtitle_id))
     conn.commit()
     saved = conn.execute("SELECT * FROM subtitles WHERE id = ?", (subtitle_id,)).fetchone()
     return {"status": "ok", "path": str(subtitle_path), "subtitle": row_to_dict(saved)}

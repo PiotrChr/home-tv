@@ -113,7 +113,7 @@
               </label>
               <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
             </div>
-            <button id="scan" class="icon-button topbar-icon-action" type="button" data-admin-only="true" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
+            <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
               <i data-lucide="scan-line"></i>
             </button>
             <button id="feedback-open" class="icon-button topbar-icon-action" type="button" data-tooltip="Leave feedback" title="Leave feedback" aria-label="Leave feedback">
@@ -524,9 +524,11 @@
               <small id="bar-meta"></small>
             </div>
             <div class="custom-player-transport">
+              <button id="bar-prev-item" type="button" class="icon-button hidden" title="Previous title" aria-label="Previous title"><i data-lucide="skip-back"></i></button>
               <button id="bar-back" type="button" class="icon-button" title="Back 10 seconds" aria-label="Back 10 seconds"><i data-lucide="rotate-ccw"></i></button>
               <button id="bar-play" type="button" class="bar-play" title="Play or pause" aria-label="Play or pause"><i data-lucide="play"></i></button>
               <button id="bar-forward" type="button" class="icon-button" title="Forward 30 seconds" aria-label="Forward 30 seconds"><i data-lucide="rotate-cw"></i></button>
+              <button id="bar-next-item" type="button" class="icon-button hidden" title="Next title" aria-label="Next title"><i data-lucide="skip-forward"></i></button>
               <button id="bar-stop" type="button" class="icon-button" title="Stop" aria-label="Stop"><i data-lucide="square"></i></button>
             </div>
             <div class="custom-player-progress">
@@ -535,13 +537,9 @@
               <span id="bar-duration">0:00</span>
             </div>
             <div class="custom-player-tools">
-              <button id="bar-fullscreen" type="button" class="icon-button" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
-              <label id="audio-track-control" class="audio-track-control hidden">
-                <i data-lucide="languages"></i>
-                <select id="audio-track-select" aria-label="Audio track"></select>
-              </label>
               <i data-lucide="volume-2"></i>
               <input id="bar-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
+              <button id="bar-fullscreen" type="button" class="icon-button" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
             </div>
           </div>
           <div class="player-actions">
@@ -560,6 +558,13 @@
           <div id="metadata-panel" class="metadata-panel"></div>
           <div id="music-queue-panel" class="music-queue-panel hidden"></div>
           <div id="subtitle-sidebar" class="subtitle-sidebar">
+            <label id="audio-track-control" class="subtitle-sidebar-button audio-track-control hidden">
+              <span class="subtitle-sidebar-icon"><i data-lucide="languages"></i></span>
+              <span class="subtitle-sidebar-copy">
+                <strong>Audio</strong>
+                <select id="audio-track-select" aria-label="Audio track"></select>
+              </span>
+            </label>
             <button id="open-subtitle-dialog" class="subtitle-sidebar-button" type="button">
               <span class="subtitle-sidebar-icon"><i data-lucide="captions"></i></span>
               <span class="subtitle-sidebar-copy">
