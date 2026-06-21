@@ -2,9 +2,10 @@
 
 Home TV is a small self-hosted media server for personal libraries. It catalogs
 movie, TV, and music folders, streams files with HTTP range support, can start
-HLS transcodes with ffmpeg, imports Plex library database entries, manages local
-subtitles, supports music playlists with queue/shuffle playback, and supports
-direct HTTP(S) imports for media you are allowed to use.
+HLS transcodes with ffmpeg, imports Plex library database entries, manages
+downloaded and searched subtitles, supports audio track selection, builds music
+playlists with queue/shuffle playback, and supports direct HTTP(S) imports for
+media you are allowed to use.
 
 It is intentionally not a torrent or piracy automation tool. Magnet links and
 `.torrent` inputs are rejected.
@@ -28,6 +29,33 @@ library connected.
 
 More rollout screenshots are available in
 [`docs/media/screenshots`](docs/media/screenshots).
+
+## 1.0 feature set
+
+- Responsive library browsing for movies, series, music, downloads, lists,
+  people, catalog filters, metrics, and settings.
+- Localized UI with user-selectable English, Polish, German, French, Italian,
+  Spanish, Chinese, and Japanese labels.
+- Background library scans with progress toasts, duplicate cleanup, subtitle
+  discovery, album reconciliation, generated artwork tracking, and atomic
+  publishing so the existing catalog remains browsable while a scan runs.
+- AI recommendations for movies, series, and music using user taste notes,
+  watched/listened history, lists, and the current library.
+- Admin metadata cleanup powered by an OpenAI-compatible chat completion API,
+  including per-title cleanup, queued cleanup actions, batch cleanup APIs,
+  verbose logs, and artwork/synopsis refresh after labels are cleaned.
+- AI list and temporary music playlist creation with refinement before commit.
+- Subtitle manager with downloaded subtitles, provider search, ranked best
+  matches, immediate activation after download, and OpenSubtitles/SubDL support.
+- Custom playback controls with keyboard/mouse handling, fullscreen behavior,
+  next/previous queue controls, subtitle selection display, and selectable audio
+  tracks when media exposes multiple tracks.
+- Social features for friends, recommendations, shared activity/taste privacy,
+  user profiles, avatars, notifications, and user feedback.
+- Admin pages for feedback, movie requests, metrics, imports, and metadata
+  cleanup, with resolved/handled previews where applicable.
+- API tokens, Swagger/OpenAPI access, and MCP tools for list management,
+  preferences, AI recommendation, and admin movie-request review.
 
 ## Local run
 
@@ -54,9 +82,10 @@ docker run --rm -p 8099:8099 \
   home-tv:local
 ```
 
-After the first run or library path changes, run a scan from the UI. Scans
-catalog new files, discover sidecar subtitles, import music covers from album
-folders, and mark duplicate movie rows so they do not appear as duplicate cards.
+After the first run or library path changes, run a scan from the UI. A scan
+catalogs new files, discovers sidecar subtitles, imports music covers from album
+folders, reconciles albums, and marks duplicate movie rows so they do not appear
+as duplicate cards.
 
 ## API and MCP access
 
@@ -72,7 +101,9 @@ The OpenAPI schema is available at `/openapi.json`, and the Swagger UI is linked
 from settings as `/api/docs` (redirecting to `/docs`). Token-authenticated API
 access supports normal user list management endpoints such as `/api/lists`,
 `/api/lists/{list_id}`, and `/api/lists/{list_id}/items`. Admin tokens can also
-read and update movie requests through `/api/admin/movie-requests`.
+read and update movie requests through `/api/admin/movie-requests`, run metadata
+cleanup through `/api/admin/metadata-cleanup`, and inspect the catalog through
+`/api/admin/catalog`, `/api/admin/catalog-json`, and `/api/admin/catalog/search`.
 
 MCP clients can use the `/mcp` endpoint with the same bearer token. The endpoint
 accepts JSON-RPC requests over HTTP and exposes tools for list management plus
@@ -96,13 +127,17 @@ the settings page exposes movie/series and music taste description fields.
 Movie, series, and music sections show scoped AI recommendation buttons that ask
 the configured OpenAI-compatible model for a library title using the user's
 taste, watched or listened history, lists, and section-specific candidates.
+Admins can also use AI cleanup endpoints to normalize media labels and refresh
+metadata/artwork.
 
 ## Useful environment
 
 - `HOME_TV_SECRET_KEY`: required in production.
 - `HOME_TV_ADMIN_USERS`: optional comma-separated usernames that should be
   promoted to admin on startup/login/registration. The first registered user is
-  still admin by default. Admins can scan libraries and use direct imports.
+  still admin by default. Direct imports, metadata cleanup, metrics, feedback
+  review, and request handling are admin-only; basic library scans are available
+  to authenticated users.
 - `HOME_TV_DATA_DIR`: app database, posters, subtitles, and transcode cache.
 - `HOME_TV_MOVIES_DIR`, `HOME_TV_TV_DIR`, `HOME_TV_MUSIC_DIR`: library roots.
 - `HOME_TV_DOWNLOADS_DIR`: direct import target.
@@ -132,4 +167,4 @@ taste, watched or listened history, lists, and section-specific candidates.
 - `AI_API_URL`, `AI_API_KEY`, `AI_API_MODEL`: optional OpenAI-compatible chat
   completion endpoint, bearer key, and model name. When all three are set,
   Home TV enables taste settings and AI recommendations for movies, series, and
-  music.
+  music, AI list creation, and admin metadata cleanup.

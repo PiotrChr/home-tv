@@ -6513,18 +6513,22 @@ function renderMetadata(item) {
 function renderPlayerActionMenu(item) {
   const host = el("player-action-menu");
   if (!host) return;
-  host.innerHTML = cleanupActionMenuMarkup("Fix meta", "player-cleanup-menu");
-  bindCleanupActionMenu(host, async () => {
-    const result = await cleanupMediaItem(item, { refresh: false });
-    if (!result) return;
-    const updated = await api(`/api/media/${item.id}`);
-    state.selected = { ...state.selected, ...updated };
-    el("player-title").textContent = displayTitle(state.selected);
-    el("bar-title").textContent = displayTitle(state.selected);
-    el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
-    updateCustomPlayerBar();
-    renderMetadata(state.selected);
-    renderPlayerActionMenu(state.selected);
+  host.innerHTML = mediaActionMenuMarkup("player-cleanup-menu");
+  bindActionMenu(host, {
+    download: () => downloadMediaItem(item),
+    list: () => openListDialog(mediaListPayload(item)),
+    cleanup: async () => {
+      const result = await cleanupMediaItem(item, { refresh: false });
+      if (!result) return;
+      const updated = await api(`/api/media/${item.id}`);
+      state.selected = { ...state.selected, ...updated };
+      el("player-title").textContent = displayTitle(state.selected);
+      el("bar-title").textContent = displayTitle(state.selected);
+      el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
+      updateCustomPlayerBar();
+      renderMetadata(state.selected);
+      renderPlayerActionMenu(state.selected);
+    },
   });
   icons();
 }
