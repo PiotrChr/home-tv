@@ -1859,27 +1859,20 @@ nav {
 
 .settings-view:not(.hidden) {
   display: grid;
-  grid-template-columns: minmax(320px, 0.95fr) minmax(420px, 1.05fr);
+  grid-template-columns: minmax(380px, 0.95fr) minmax(420px, 1.05fr);
   gap: 18px;
   align-items: start;
 }
 
+.settings-column {
+  display: grid;
+  gap: 18px;
+  align-content: start;
+  min-width: 0;
+}
+
 .settings-view .dashboard-section {
   margin-top: 0;
-}
-
-.settings-view .settings-panel:nth-of-type(1),
-.settings-view .settings-panel:nth-of-type(2) {
-  grid-column: 1;
-}
-
-.settings-view .metadata-cleanup-panel,
-.settings-view .settings-panel:nth-of-type(4) {
-  grid-column: 2;
-}
-
-.settings-view .metadata-cleanup-panel {
-  grid-row: 1 / span 2;
 }
 
 .profile-settings-row {
@@ -1902,6 +1895,15 @@ nav {
 
 .settings-profile-copy small {
   color: var(--muted);
+}
+
+.settings-language-field {
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 220px);
+  align-items: center;
+}
+
+.settings-language-field select {
+  min-height: 44px;
 }
 
 .profile-avatar-actions {
@@ -3384,6 +3386,19 @@ nav {
   gap: 12px;
 }
 
+.player-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.player-heading-actions .action-menu summary,
+.player-heading-actions .icon-button {
+  width: 54px;
+  min-height: 54px;
+  height: 54px;
+}
+
 .icon-button {
   width: 40px;
   padding: 0;
@@ -4809,12 +4824,8 @@ video {
     grid-template-columns: 1fr;
   }
 
-  .settings-view .settings-panel:nth-of-type(1),
-  .settings-view .settings-panel:nth-of-type(2),
-  .settings-view .metadata-cleanup-panel,
-  .settings-view .settings-panel:nth-of-type(4) {
-    grid-column: auto;
-    grid-row: auto;
+  .settings-language-field {
+    grid-template-columns: 1fr;
   }
 
   #settings-ai-taste-row {

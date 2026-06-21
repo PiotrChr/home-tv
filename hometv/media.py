@@ -78,6 +78,7 @@ MEDIA_OPTIONAL_COLUMNS = [
     "parent_title",
     "grandparent_title",
     "art_path",
+    "art_source",
     "label_dirty",
     "label_cleaned_at",
 ]
@@ -1239,8 +1240,8 @@ class MediaScanner:
                     art_path = discover_music_art(media_id, path, self.settings)
                 if art_path:
                     conn.execute(
-                        "UPDATE media SET art_path = COALESCE(art_path, ?), updated_at = ? WHERE id = ?",
-                        (art_path, utcnow(), media_id),
+                        "UPDATE media SET art_path = COALESCE(art_path, ?), art_source = COALESCE(art_source, ?), updated_at = ? WHERE id = ?",
+                        (art_path, "local", utcnow(), media_id),
                     )
             subtitles += discover_subtitles(conn, media_id, path, self.settings)
             scanned += 1
@@ -1647,13 +1648,20 @@ def discover_music_art(media_id: int, media_path: Path, settings: Settings) -> s
 def propagate_music_album_art(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
         """
-        SELECT artist, album, MIN(art_path) AS art_path
-          FROM media
-         WHERE kind = 'music'
-           AND artist IS NOT NULL
-           AND album IS NOT NULL
-           AND art_path IS NOT NULL
-         GROUP BY artist, album
+        SELECT m.artist,
+               m.album,
+               m.art_path,
+               COALESCE(NULLIF(m.art_source, ''), 'propagated') AS art_source
+          FROM media m
+          JOIN (
+                SELECT artist, album, MIN(id) AS id
+                  FROM media
+                 WHERE kind = 'music'
+                   AND artist IS NOT NULL
+                   AND album IS NOT NULL
+                   AND art_path IS NOT NULL
+                 GROUP BY artist, album
+          ) picked ON picked.id = m.id
         """
     ).fetchall()
     updated = 0
@@ -1662,13 +1670,13 @@ def propagate_music_album_art(conn: sqlite3.Connection) -> int:
         cur = conn.execute(
             """
             UPDATE media
-               SET art_path = ?, updated_at = ?
+               SET art_path = ?, art_source = ?, updated_at = ?
              WHERE kind = 'music'
                AND artist = ?
                AND album = ?
                AND art_path IS NULL
             """,
-            (row["art_path"], now, row["artist"], row["album"]),
+            (row["art_path"], row["art_source"], now, row["artist"], row["album"]),
         )
         updated += cur.rowcount
     return updated
@@ -1918,7 +1926,7 @@ def import_plex(conn: sqlite3.Connection, settings: Settings) -> dict[str, int |
         media_id = upsert_media(conn, item)
         art_path = copy_plex_art(settings, media_id, plex_art_sources(row, kind))
         if art_path:
-            conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (art_path, utcnow(), media_id))
+            conn.execute("UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?", (art_path, "plex", utcnow(), media_id))
             artwork += 1
         subtitles += discover_subtitles(conn, media_id, path, settings)
         imported += 1

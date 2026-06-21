@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   show_activity INTEGER NOT NULL DEFAULT 0,
   show_taste INTEGER NOT NULL DEFAULT 0,
+  language TEXT NOT NULL DEFAULT 'en',
   avatar_path TEXT,
   movie_taste_description TEXT,
   music_taste_description TEXT,
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS media (
   parent_title TEXT,
   grandparent_title TEXT,
   art_path TEXT,
+  art_source TEXT,
   label_dirty INTEGER NOT NULL DEFAULT 1,
   label_cleaned_at TEXT,
   duplicate_of_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
@@ -360,6 +362,7 @@ MEDIA_COLUMN_DEFINITIONS = {
     "parent_title": "TEXT",
     "grandparent_title": "TEXT",
     "art_path": "TEXT",
+    "art_source": "TEXT",
     "label_dirty": "INTEGER NOT NULL DEFAULT 1",
     "label_cleaned_at": "TEXT",
     "duplicate_of_id": "INTEGER REFERENCES media(id) ON DELETE SET NULL",
@@ -367,6 +370,7 @@ MEDIA_COLUMN_DEFINITIONS = {
 
 USER_SETTINGS_COLUMN_DEFINITIONS = {
     "show_taste": "INTEGER NOT NULL DEFAULT 0",
+    "language": "TEXT NOT NULL DEFAULT 'en'",
     "avatar_path": "TEXT",
     "movie_taste_description": "TEXT",
     "music_taste_description": "TEXT",

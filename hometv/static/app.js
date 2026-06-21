@@ -138,6 +138,374 @@ const LIST_SORT_OPTIONS = {
     ["rating_desc", "Top rated"],
   ],
 };
+const SUPPORTED_LANGUAGES = [
+  ["en", "English"],
+  ["pl", "Polski"],
+  ["de", "Deutsch"],
+  ["fr", "Français"],
+  ["it", "Italiano"],
+  ["es", "Español"],
+  ["zh", "中文"],
+  ["ja", "日本語"],
+];
+const UI_TRANSLATIONS = {
+  "Loading Home TV": { pl: "Ładowanie Home TV", de: "Home TV wird geladen", fr: "Chargement de Home TV", it: "Caricamento di Home TV", es: "Cargando Home TV", zh: "正在加载 Home TV", ja: "Home TV を読み込み中" },
+  "Could not load Home TV": { pl: "Nie można załadować Home TV", de: "Home TV konnte nicht geladen werden", fr: "Impossible de charger Home TV", it: "Impossibile caricare Home TV", es: "No se pudo cargar Home TV", zh: "无法加载 Home TV", ja: "Home TV を読み込めませんでした" },
+  "Sign in": { pl: "Zaloguj się", de: "Anmelden", fr: "Se connecter", it: "Accedi", es: "Iniciar sesión", zh: "登录", ja: "サインイン" },
+  "Create account": { pl: "Utwórz konto", de: "Konto erstellen", fr: "Créer un compte", it: "Crea account", es: "Crear cuenta", zh: "创建帐户", ja: "アカウント作成" },
+  "Use your Home TV account.": { pl: "Użyj swojego konta Home TV.", de: "Verwende dein Home-TV-Konto.", fr: "Utilisez votre compte Home TV.", it: "Usa il tuo account Home TV.", es: "Usa tu cuenta de Home TV.", zh: "使用你的 Home TV 帐户。", ja: "Home TV アカウントを使用してください。" },
+  "Open registration is enabled.": { pl: "Otwarta rejestracja jest włączona.", de: "Offene Registrierung ist aktiviert.", fr: "L'inscription ouverte est activée.", it: "La registrazione aperta è attiva.", es: "El registro abierto está activado.", zh: "已启用开放注册。", ja: "オープン登録が有効です。" },
+  "Authentication mode": { pl: "Tryb uwierzytelniania", de: "Authentifizierungsmodus", fr: "Mode d'authentification", it: "Modalità di autenticazione", es: "Modo de autenticación", zh: "身份验证模式", ja: "認証モード" },
+  "Username": { pl: "Nazwa użytkownika", de: "Benutzername", fr: "Nom d'utilisateur", it: "Nome utente", es: "Usuario", zh: "用户名", ja: "ユーザー名" },
+  "Password": { pl: "Hasło", de: "Passwort", fr: "Mot de passe", it: "Password", es: "Contraseña", zh: "密码", ja: "パスワード" },
+  "Enter a username.": { pl: "Wpisz nazwę użytkownika.", de: "Gib einen Benutzernamen ein.", fr: "Saisissez un nom d'utilisateur.", it: "Inserisci un nome utente.", es: "Introduce un usuario.", zh: "请输入用户名。", ja: "ユーザー名を入力してください。" },
+  "Username must be at least 2 characters.": { pl: "Nazwa użytkownika musi mieć co najmniej 2 znaki.", de: "Der Benutzername muss mindestens 2 Zeichen lang sein.", fr: "Le nom d'utilisateur doit contenir au moins 2 caractères.", it: "Il nome utente deve avere almeno 2 caratteri.", es: "El usuario debe tener al menos 2 caracteres.", zh: "用户名至少需要 2 个字符。", ja: "ユーザー名は 2 文字以上必要です。" },
+  "Enter a password.": { pl: "Wpisz hasło.", de: "Gib ein Passwort ein.", fr: "Saisissez un mot de passe.", it: "Inserisci una password.", es: "Introduce una contraseña.", zh: "请输入密码。", ja: "パスワードを入力してください。" },
+  "Password must be at least 8 characters.": { pl: "Hasło musi mieć co najmniej 8 znaków.", de: "Das Passwort muss mindestens 8 Zeichen lang sein.", fr: "Le mot de passe doit contenir au moins 8 caractères.", it: "La password deve avere almeno 8 caratteri.", es: "La contraseña debe tener al menos 8 caracteres.", zh: "密码至少需要 8 个字符。", ja: "パスワードは 8 文字以上必要です。" },
+  "Dashboard": { pl: "Panel", de: "Übersicht", fr: "Tableau de bord", it: "Dashboard", es: "Panel", zh: "仪表盘", ja: "ダッシュボード" },
+  "Settings": { pl: "Ustawienia", de: "Einstellungen", fr: "Paramètres", it: "Impostazioni", es: "Ajustes", zh: "设置", ja: "設定" },
+  "Metrics": { pl: "Metryki", de: "Metriken", fr: "Métriques", it: "Metriche", es: "Métricas", zh: "指标", ja: "指標" },
+  "Feedback": { pl: "Opinie", de: "Feedback", fr: "Retours", it: "Feedback", es: "Comentarios", zh: "反馈", ja: "フィードバック" },
+  "Requests": { pl: "Prośby", de: "Anfragen", fr: "Demandes", it: "Richieste", es: "Solicitudes", zh: "请求", ja: "リクエスト" },
+  "Imports": { pl: "Importy", de: "Importe", fr: "Imports", it: "Importazioni", es: "Importaciones", zh: "导入", ja: "インポート" },
+  "Resume": { pl: "Wznów", de: "Fortsetzen", fr: "Reprendre", it: "Riprendi", es: "Reanudar", zh: "继续", ja: "再開" },
+  "Movies": { pl: "Filmy", de: "Filme", fr: "Films", it: "Film", es: "Películas", zh: "电影", ja: "映画" },
+  "New Movies": { pl: "Nowe filmy", de: "Neue Filme", fr: "Nouveaux films", it: "Nuovi film", es: "Películas nuevas", zh: "新电影", ja: "新着映画" },
+  "Series": { pl: "Seriale", de: "Serien", fr: "Séries", it: "Serie", es: "Series", zh: "剧集", ja: "シリーズ" },
+  "Music": { pl: "Muzyka", de: "Musik", fr: "Musique", it: "Musica", es: "Música", zh: "音乐", ja: "音楽" },
+  "Catalog": { pl: "Katalog", de: "Katalog", fr: "Catalogue", it: "Catalogo", es: "Catálogo", zh: "目录", ja: "カタログ" },
+  "Library": { pl: "Biblioteka", de: "Bibliothek", fr: "Bibliothèque", it: "Libreria", es: "Biblioteca", zh: "媒体库", ja: "ライブラリ" },
+  "Lists": { pl: "Listy", de: "Listen", fr: "Listes", it: "Liste", es: "Listas", zh: "列表", ja: "リスト" },
+  "People": { pl: "Ludzie", de: "Personen", fr: "Personnes", it: "Persone", es: "Personas", zh: "用户", ja: "ユーザー" },
+  "Notifications": { pl: "Powiadomienia", de: "Benachrichtigungen", fr: "Notifications", it: "Notifiche", es: "Notificaciones", zh: "通知", ja: "通知" },
+  "Profile": { pl: "Profil", de: "Profil", fr: "Profil", it: "Profilo", es: "Perfil", zh: "个人资料", ja: "プロフィール" },
+  "Search": { pl: "Szukaj", de: "Suchen", fr: "Rechercher", it: "Cerca", es: "Buscar", zh: "搜索", ja: "検索" },
+  "Search results": { pl: "Wyniki wyszukiwania", de: "Suchergebnisse", fr: "Résultats de recherche", it: "Risultati di ricerca", es: "Resultados de búsqueda", zh: "搜索结果", ja: "検索結果" },
+  "Scan media folders": { pl: "Skanuj foldery mediów", de: "Medienordner scannen", fr: "Analyser les dossiers médias", it: "Scansiona cartelle multimediali", es: "Escanear carpetas multimedia", zh: "扫描媒体文件夹", ja: "メディアフォルダをスキャン" },
+  "Leave feedback": { pl: "Zostaw opinię", de: "Feedback geben", fr: "Laisser un retour", it: "Lascia feedback", es: "Enviar comentarios", zh: "留下反馈", ja: "フィードバックを送る" },
+  "Sign out": { pl: "Wyloguj", de: "Abmelden", fr: "Se déconnecter", it: "Esci", es: "Cerrar sesión", zh: "退出登录", ja: "サインアウト" },
+  "Collapse sidebar": { pl: "Zwiń pasek boczny", de: "Seitenleiste einklappen", fr: "Réduire la barre latérale", it: "Comprimi barra laterale", es: "Contraer barra lateral", zh: "折叠侧边栏", ja: "サイドバーを折りたたむ" },
+  "Dashboard overview": { pl: "Przegląd panelu", de: "Übersicht des Dashboards", fr: "Vue du tableau de bord", it: "Panoramica dashboard", es: "Vista del panel", zh: "仪表盘概览", ja: "ダッシュボード概要" },
+  "User preferences": { pl: "Preferencje użytkownika", de: "Benutzereinstellungen", fr: "Préférences utilisateur", it: "Preferenze utente", es: "Preferencias de usuario", zh: "用户偏好", ja: "ユーザー設定" },
+  "App metrics": { pl: "Metryki aplikacji", de: "App-Metriken", fr: "Métriques de l'application", it: "Metriche app", es: "Métricas de la app", zh: "应用指标", ja: "アプリ指標" },
+  "User feedback": { pl: "Opinie użytkowników", de: "Benutzerfeedback", fr: "Retours utilisateurs", it: "Feedback utenti", es: "Comentarios de usuarios", zh: "用户反馈", ja: "ユーザーフィードバック" },
+  "Movie requests": { pl: "Prośby o filmy", de: "Filmanfragen", fr: "Demandes de films", it: "Richieste film", es: "Solicitudes de películas", zh: "电影请求", ja: "映画リクエスト" },
+  "Direct URL imports": { pl: "Importy z URL", de: "Direkte URL-Importe", fr: "Imports URL directs", it: "Import URL diretti", es: "Importaciones por URL", zh: "直接 URL 导入", ja: "直接 URL インポート" },
+  "Resume the current item": { pl: "Wznów bieżący tytuł", de: "Aktuellen Titel fortsetzen", fr: "Reprendre l'élément actuel", it: "Riprendi elemento corrente", es: "Reanudar elemento actual", zh: "继续当前项目", ja: "現在の項目を再開" },
+  "Movies in your library": { pl: "Filmy w bibliotece", de: "Filme in deiner Bibliothek", fr: "Films dans votre bibliothèque", it: "Film nella libreria", es: "Películas en tu biblioteca", zh: "媒体库中的电影", ja: "ライブラリ内の映画" },
+  "Series grouped by show": { pl: "Seriale pogrupowane według tytułu", de: "Serien nach Show gruppiert", fr: "Séries regroupées par titre", it: "Serie raggruppate per show", es: "Series agrupadas por título", zh: "按剧集分组的系列", ja: "番組ごとにまとめたシリーズ" },
+  "Songs and albums": { pl: "Utwory i albumy", de: "Songs und Alben", fr: "Morceaux et albums", it: "Brani e album", es: "Canciones y álbumes", zh: "歌曲和专辑", ja: "曲とアルバム" },
+  "Browse filters and tags": { pl: "Przeglądaj filtry i tagi", de: "Filter und Tags durchsuchen", fr: "Parcourir filtres et tags", it: "Sfoglia filtri e tag", es: "Explorar filtros y etiquetas", zh: "浏览筛选器和标签", ja: "フィルターとタグを閲覧" },
+  "Watchlists and playlists": { pl: "Listy oglądania i playlisty", de: "Watchlists und Playlists", fr: "Listes de visionnage et playlists", it: "Watchlist e playlist", es: "Listas y playlists", zh: "片单和播放列表", ja: "ウォッチリストとプレイリスト" },
+  "Friends and recommendations": { pl: "Znajomi i rekomendacje", de: "Freunde und Empfehlungen", fr: "Amis et recommandations", it: "Amici e consigli", es: "Amigos y recomendaciones", zh: "好友和推荐", ja: "友達とおすすめ" },
+  "Loading": { pl: "Ładowanie", de: "Laden", fr: "Chargement", it: "Caricamento", es: "Cargando", zh: "加载中", ja: "読み込み中" },
+  "Loading settings": { pl: "Ładowanie ustawień", de: "Einstellungen werden geladen", fr: "Chargement des paramètres", it: "Caricamento impostazioni", es: "Cargando ajustes", zh: "正在加载设置", ja: "設定を読み込み中" },
+  "Loading imports": { pl: "Ładowanie importów", de: "Importe werden geladen", fr: "Chargement des imports", it: "Caricamento importazioni", es: "Cargando importaciones", zh: "正在加载导入", ja: "インポートを読み込み中" },
+  "Queueing import": { pl: "Dodawanie importu", de: "Import wird eingereiht", fr: "Mise en file de l'import", it: "Import in coda", es: "Encolando importación", zh: "正在排队导入", ja: "インポートをキューに追加中" },
+  "Some data failed to load": { pl: "Nie udało się załadować części danych", de: "Einige Daten konnten nicht geladen werden", fr: "Certaines données n'ont pas chargé", it: "Alcuni dati non sono stati caricati", es: "Algunos datos no se cargaron", zh: "部分数据加载失败", ja: "一部データの読み込みに失敗しました" },
+  "Refresh to try again.": { pl: "Odśwież, aby spróbować ponownie.", de: "Aktualisieren, um es erneut zu versuchen.", fr: "Actualisez pour réessayer.", it: "Aggiorna per riprovare.", es: "Actualiza para intentarlo de nuevo.", zh: "刷新后重试。", ja: "再試行するには更新してください。" },
+  "Admin access required": { pl: "Wymagany dostęp admina", de: "Adminzugriff erforderlich", fr: "Accès admin requis", it: "Accesso admin richiesto", es: "Se requiere acceso admin", zh: "需要管理员权限", ja: "管理者権限が必要です" },
+  "Imports are only available to admins.": { pl: "Importy są dostępne tylko dla adminów.", de: "Importe sind nur für Admins verfügbar.", fr: "Les imports sont réservés aux admins.", it: "Le importazioni sono disponibili solo agli admin.", es: "Las importaciones solo están disponibles para admins.", zh: "导入仅管理员可用。", ja: "インポートは管理者のみ利用できます。" },
+  "Metrics are only available to admins.": { pl: "Metryki są dostępne tylko dla adminów.", de: "Metriken sind nur für Admins verfügbar.", fr: "Les métriques sont réservées aux admins.", it: "Le metriche sono disponibili solo agli admin.", es: "Las métricas solo están disponibles para admins.", zh: "指标仅管理员可用。", ja: "指標は管理者のみ利用できます。" },
+  "Feedback is only available to admins.": { pl: "Opinie są dostępne tylko dla adminów.", de: "Feedback ist nur für Admins verfügbar.", fr: "Les retours sont réservés aux admins.", it: "Il feedback è disponibile solo agli admin.", es: "Los comentarios solo están disponibles para admins.", zh: "反馈仅管理员可用。", ja: "フィードバックは管理者のみ利用できます。" },
+  "Movie requests are only available to admins.": { pl: "Prośby o filmy są dostępne tylko dla adminów.", de: "Filmanfragen sind nur für Admins verfügbar.", fr: "Les demandes de films sont réservées aux admins.", it: "Le richieste film sono disponibili solo agli admin.", es: "Las solicitudes de películas solo están disponibles para admins.", zh: "电影请求仅管理员可用。", ja: "映画リクエストは管理者のみ利用できます。" },
+  "Scan complete": { pl: "Skanowanie zakończone", de: "Scan abgeschlossen", fr: "Analyse terminée", it: "Scansione completata", es: "Escaneo completo", zh: "扫描完成", ja: "スキャン完了" },
+  "Scanning libraries": { pl: "Skanowanie bibliotek", de: "Bibliotheken werden gescannt", fr: "Analyse des bibliothèques", it: "Scansione librerie", es: "Escaneando bibliotecas", zh: "正在扫描媒体库", ja: "ライブラリをスキャン中" },
+  "Dismiss": { pl: "Zamknij", de: "Schließen", fr: "Fermer", it: "Chiudi", es: "Cerrar", zh: "关闭", ja: "閉じる" },
+  "Close": { pl: "Zamknij", de: "Schließen", fr: "Fermer", it: "Chiudi", es: "Cerrar", zh: "关闭", ja: "閉じる" },
+  "Actions": { pl: "Akcje", de: "Aktionen", fr: "Actions", it: "Azioni", es: "Acciones", zh: "操作", ja: "操作" },
+  "Create": { pl: "Utwórz", de: "Erstellen", fr: "Créer", it: "Crea", es: "Crear", zh: "创建", ja: "作成" },
+  "New list": { pl: "Nowa lista", de: "Neue Liste", fr: "Nouvelle liste", it: "Nuova lista", es: "Nueva lista", zh: "新列表", ja: "新規リスト" },
+  "New list name": { pl: "Nazwa nowej listy", de: "Name der neuen Liste", fr: "Nom de la nouvelle liste", it: "Nome nuova lista", es: "Nombre de la nueva lista", zh: "新列表名称", ja: "新しいリスト名" },
+  "No lists yet.": { pl: "Brak list.", de: "Noch keine Listen.", fr: "Aucune liste pour l'instant.", it: "Ancora nessuna lista.", es: "Aún no hay listas.", zh: "还没有列表。", ja: "リストはまだありません。" },
+  "Now playing": { pl: "Teraz odtwarzane", de: "Aktuelle Wiedergabe", fr: "Lecture en cours", it: "In riproduzione", es: "Reproduciendo", zh: "正在播放", ja: "再生中" },
+  "Nothing in progress.": { pl: "Nic nie jest w toku.", de: "Nichts in Bearbeitung.", fr: "Rien en cours.", it: "Niente in corso.", es: "Nada en curso.", zh: "没有进行中的项目。", ja: "進行中のものはありません。" },
+  "New movies": { pl: "Nowe filmy", de: "Neue Filme", fr: "Nouveaux films", it: "Nuovi film", es: "Películas nuevas", zh: "新电影", ja: "新着映画" },
+  "Last 7 days": { pl: "Ostatnie 7 dni", de: "Letzte 7 Tage", fr: "7 derniers jours", it: "Ultimi 7 giorni", es: "Últimos 7 días", zh: "最近 7 天", ja: "過去7日" },
+  "No new movies in the last week.": { pl: "Brak nowych filmów w ostatnim tygodniu.", de: "Keine neuen Filme in der letzten Woche.", fr: "Aucun nouveau film cette semaine.", it: "Nessun nuovo film nell'ultima settimana.", es: "No hay películas nuevas en la última semana.", zh: "最近一周没有新电影。", ja: "過去1週間の新着映画はありません。" },
+  "Recently watched": { pl: "Ostatnio oglądane", de: "Zuletzt gesehen", fr: "Regardé récemment", it: "Visti di recente", es: "Visto recientemente", zh: "最近观看", ja: "最近視聴" },
+  "No watch history yet.": { pl: "Brak historii oglądania.", de: "Noch kein Verlauf.", fr: "Aucun historique pour l'instant.", it: "Nessuna cronologia.", es: "Aún no hay historial.", zh: "还没有观看历史。", ja: "視聴履歴はまだありません。" },
+  "No media found.": { pl: "Nie znaleziono mediów.", de: "Keine Medien gefunden.", fr: "Aucun média trouvé.", it: "Nessun contenuto trovato.", es: "No se encontraron medios.", zh: "未找到媒体。", ja: "メディアが見つかりません。" },
+  "Library map": { pl: "Mapa biblioteki", de: "Bibliothekskarte", fr: "Carte de la bibliothèque", it: "Mappa libreria", es: "Mapa de biblioteca", zh: "媒体库地图", ja: "ライブラリマップ" },
+  "Use these filters to jump into slices of your movies, series, and music.": { pl: "Użyj filtrów, aby przejść do wycinków filmów, seriali i muzyki.", de: "Nutze diese Filter, um Bereiche deiner Filme, Serien und Musik zu öffnen.", fr: "Utilisez ces filtres pour explorer vos films, séries et musiques.", it: "Usa questi filtri per esplorare film, serie e musica.", es: "Usa estos filtros para explorar películas, series y música.", zh: "使用这些筛选器浏览电影、剧集和音乐。", ja: "これらのフィルターで映画、シリーズ、音楽を絞り込めます。" },
+  "Newest users": { pl: "Najnowsi użytkownicy", de: "Neueste Benutzer", fr: "Nouveaux utilisateurs", it: "Utenti più recenti", es: "Usuarios nuevos", zh: "最新用户", ja: "新しいユーザー" },
+  "Friend activity": { pl: "Aktywność znajomych", de: "Freundesaktivität", fr: "Activité des amis", it: "Attività amici", es: "Actividad de amigos", zh: "好友动态", ja: "友達のアクティビティ" },
+  "No users found.": { pl: "Nie znaleziono użytkowników.", de: "Keine Benutzer gefunden.", fr: "Aucun utilisateur trouvé.", it: "Nessun utente trovato.", es: "No se encontraron usuarios.", zh: "未找到用户。", ja: "ユーザーが見つかりません。" },
+  "No shared friend activity yet.": { pl: "Brak udostępnionej aktywności znajomych.", de: "Noch keine geteilte Aktivität.", fr: "Aucune activité partagée.", it: "Nessuna attività condivisa.", es: "Aún no hay actividad compartida.", zh: "还没有共享的好友动态。", ja: "共有された友達のアクティビティはまだありません。" },
+  "No recommendations yet.": { pl: "Brak rekomendacji.", de: "Noch keine Empfehlungen.", fr: "Aucune recommandation.", it: "Ancora nessun consiglio.", es: "Aún no hay recomendaciones.", zh: "还没有推荐。", ja: "おすすめはまだありません。" },
+  "Profile settings": { pl: "Ustawienia profilu", de: "Profileinstellungen", fr: "Paramètres du profil", it: "Impostazioni profilo", es: "Ajustes de perfil", zh: "个人资料设置", ja: "プロフィール設定" },
+  "JPEG, PNG, WebP, or GIF up to 2 MB.": { pl: "JPEG, PNG, WebP lub GIF do 2 MB.", de: "JPEG, PNG, WebP oder GIF bis 2 MB.", fr: "JPEG, PNG, WebP ou GIF jusqu'à 2 Mo.", it: "JPEG, PNG, WebP o GIF fino a 2 MB.", es: "JPEG, PNG, WebP o GIF hasta 2 MB.", zh: "JPEG、PNG、WebP 或 GIF，最大 2 MB。", ja: "JPEG、PNG、WebP、GIF、最大 2 MB。" },
+  "Upload avatar": { pl: "Prześlij avatar", de: "Avatar hochladen", fr: "Téléverser un avatar", it: "Carica avatar", es: "Subir avatar", zh: "上传头像", ja: "アバターをアップロード" },
+  "Remove avatar": { pl: "Usuń avatar", de: "Avatar entfernen", fr: "Supprimer l'avatar", it: "Rimuovi avatar", es: "Eliminar avatar", zh: "移除头像", ja: "アバターを削除" },
+  "User settings": { pl: "Ustawienia użytkownika", de: "Benutzereinstellungen", fr: "Paramètres utilisateur", it: "Impostazioni utente", es: "Ajustes de usuario", zh: "用户设置", ja: "ユーザー設定" },
+  "Show others my activity": { pl: "Pokaż innym moją aktywność", de: "Anderen meine Aktivität zeigen", fr: "Montrer mon activité aux autres", it: "Mostra agli altri la mia attività", es: "Mostrar mi actividad a otros", zh: "向他人显示我的动态", ja: "自分のアクティビティを表示" },
+  "Friends can see recently watched movies and episodes.": { pl: "Znajomi widzą ostatnio oglądane filmy i odcinki.", de: "Freunde können kürzlich gesehene Filme und Folgen sehen.", fr: "Vos amis voient les films et épisodes récents.", it: "Gli amici vedono film ed episodi visti di recente.", es: "Tus amigos pueden ver películas y episodios recientes.", zh: "好友可以看到最近观看的电影和剧集。", ja: "友達は最近視聴した映画やエピソードを見られます。" },
+  "Show others my taste": { pl: "Pokaż innym mój gust", de: "Anderen meinen Geschmack zeigen", fr: "Montrer mes goûts aux autres", it: "Mostra agli altri i miei gusti", es: "Mostrar mis gustos a otros", zh: "向他人显示我的偏好", ja: "自分の好みを表示" },
+  "Friends can see your movie, series, and music taste notes.": { pl: "Znajomi widzą notatki o Twoim guście filmowym, serialowym i muzycznym.", de: "Freunde sehen deine Notizen zu Film-, Serien- und Musikgeschmack.", fr: "Vos amis voient vos notes de goûts films, séries et musique.", it: "Gli amici vedono le note sui tuoi gusti per film, serie e musica.", es: "Tus amigos ven tus notas de películas, series y música.", zh: "好友可以看到你的电影、剧集和音乐偏好备注。", ja: "友達は映画、シリーズ、音楽の好みメモを見られます。" },
+  "Language": { pl: "Język", de: "Sprache", fr: "Langue", it: "Lingua", es: "Idioma", zh: "语言", ja: "言語" },
+  "Choose the interface language.": { pl: "Wybierz język interfejsu.", de: "Wähle die Sprache der Oberfläche.", fr: "Choisissez la langue de l'interface.", it: "Scegli la lingua dell'interfaccia.", es: "Elige el idioma de la interfaz.", zh: "选择界面语言。", ja: "インターフェース言語を選択します。" },
+  "Movie and series taste": { pl: "Gust filmowy i serialowy", de: "Film- und Seriengeschmack", fr: "Goûts films et séries", it: "Gusti per film e serie", es: "Gustos de películas y series", zh: "电影和剧集偏好", ja: "映画とシリーズの好み" },
+  "Used by AI recommendations for movie and series picks.": { pl: "Używane przez rekomendacje AI dla filmów i seriali.", de: "Wird für KI-Empfehlungen zu Filmen und Serien genutzt.", fr: "Utilisé par les recommandations IA de films et séries.", it: "Usato dai consigli AI per film e serie.", es: "Usado por recomendaciones de IA para películas y series.", zh: "用于 AI 推荐电影和剧集。", ja: "映画とシリーズのAIおすすめに使用します。" },
+  "Music taste": { pl: "Gust muzyczny", de: "Musikgeschmack", fr: "Goûts musicaux", it: "Gusti musicali", es: "Gustos musicales", zh: "音乐偏好", ja: "音楽の好み" },
+  "Used by AI recommendations for music picks.": { pl: "Używane przez rekomendacje AI dla muzyki.", de: "Wird für KI-Musikempfehlungen genutzt.", fr: "Utilisé par les recommandations IA de musique.", it: "Usato dai consigli AI musicali.", es: "Usado por recomendaciones de IA de música.", zh: "用于 AI 音乐推荐。", ja: "音楽のAIおすすめに使用します。" },
+  "What you like, avoid, moods, pacing, favorite eras...": { pl: "Co lubisz, czego unikasz, nastroje, tempo, ulubione epoki...", de: "Was du magst, meidest, Stimmungen, Tempo, Lieblingszeiten...", fr: "Ce que vous aimez, évitez, ambiances, rythme, époques...", it: "Cosa ami, eviti, umori, ritmo, epoche preferite...", es: "Qué te gusta, evitas, estados de ánimo, ritmo, épocas...", zh: "喜欢、避免、氛围、节奏、偏好年代...", ja: "好きなもの、避けたいもの、ムード、テンポ、年代..." },
+  "Artists, albums, genres, moods, eras, energy, things to avoid...": { pl: "Artyści, albumy, gatunki, nastroje, epoki, energia, czego unikać...", de: "Künstler, Alben, Genres, Stimmungen, Zeiten, Energie, Meiden...", fr: "Artistes, albums, genres, ambiances, époques, énergie, à éviter...", it: "Artisti, album, generi, umori, epoche, energia, cose da evitare...", es: "Artistas, álbumes, géneros, estados, épocas, energía, a evitar...", zh: "艺术家、专辑、类型、氛围、年代、能量、需避免...", ja: "アーティスト、アルバム、ジャンル、ムード、年代、避けたいもの..." },
+  "Save taste": { pl: "Zapisz gust", de: "Geschmack speichern", fr: "Enregistrer les goûts", it: "Salva gusti", es: "Guardar gustos", zh: "保存偏好", ja: "好みを保存" },
+  "Metadata cleanup": { pl: "Czyszczenie metadanych", de: "Metadaten bereinigen", fr: "Nettoyage des métadonnées", it: "Pulizia metadati", es: "Limpieza de metadatos", zh: "元数据清理", ja: "メタデータ整理" },
+  "Run AI cleanup across the current catalog and review every label result.": { pl: "Uruchom czyszczenie AI w całym katalogu i przejrzyj etykiety.", de: "KI-Bereinigung über den Katalog ausführen und Label prüfen.", fr: "Lancer le nettoyage IA du catalogue et examiner les libellés.", it: "Esegui pulizia AI sul catalogo e rivedi le etichette.", es: "Ejecuta limpieza con IA y revisa cada etiqueta.", zh: "对当前目录运行 AI 清理并查看每个标签结果。", ja: "現在のカタログでAI整理を実行し、各ラベル結果を確認します。" },
+  "Run cleanup": { pl: "Uruchom czyszczenie", de: "Bereinigung starten", fr: "Lancer le nettoyage", it: "Avvia pulizia", es: "Ejecutar limpieza", zh: "运行清理", ja: "整理を実行" },
+  "Cleaning": { pl: "Czyszczenie", de: "Bereinigung", fr: "Nettoyage", it: "Pulizia", es: "Limpiando", zh: "清理中", ja: "整理中" },
+  "No cleanup run yet.": { pl: "Czyszczenie nie było jeszcze uruchomione.", de: "Noch keine Bereinigung ausgeführt.", fr: "Aucun nettoyage lancé.", it: "Nessuna pulizia eseguita.", es: "Aún no se ha ejecutado limpieza.", zh: "尚未运行清理。", ja: "整理はまだ実行されていません。" },
+  "No row-level output returned.": { pl: "Brak wyników na poziomie wierszy.", de: "Keine zeilenweisen Ergebnisse zurückgegeben.", fr: "Aucun résultat détaillé renvoyé.", it: "Nessun output per riga restituito.", es: "No se devolvió salida por fila.", zh: "未返回逐行输出。", ja: "行単位の出力はありません。" },
+  "API access": { pl: "Dostęp API", de: "API-Zugriff", fr: "Accès API", it: "Accesso API", es: "Acceso API", zh: "API 访问", ja: "API アクセス" },
+  "Use bearer tokens for scripts, Swagger, and MCP clients.": { pl: "Używaj tokenów bearer w skryptach, Swaggerze i klientach MCP.", de: "Bearer-Token für Skripte, Swagger und MCP-Clients verwenden.", fr: "Utilisez des jetons bearer pour scripts, Swagger et clients MCP.", it: "Usa token bearer per script, Swagger e client MCP.", es: "Usa tokens bearer para scripts, Swagger y clientes MCP.", zh: "将 bearer token 用于脚本、Swagger 和 MCP 客户端。", ja: "スクリプト、Swagger、MCPクライアントに bearer トークンを使います。" },
+  "Swagger": { pl: "Swagger", de: "Swagger", fr: "Swagger", it: "Swagger", es: "Swagger", zh: "Swagger", ja: "Swagger" },
+  "Token name": { pl: "Nazwa tokenu", de: "Tokenname", fr: "Nom du jeton", it: "Nome token", es: "Nombre del token", zh: "令牌名称", ja: "トークン名" },
+  "Create token": { pl: "Utwórz token", de: "Token erstellen", fr: "Créer un jeton", it: "Crea token", es: "Crear token", zh: "创建令牌", ja: "トークンを作成" },
+  "No API tokens yet.": { pl: "Brak tokenów API.", de: "Noch keine API-Token.", fr: "Aucun jeton API.", it: "Ancora nessun token API.", es: "Aún no hay tokens API.", zh: "还没有 API 令牌。", ja: "API トークンはまだありません。" },
+  "Admin": { pl: "Admin", de: "Admin", fr: "Admin", it: "Admin", es: "Admin", zh: "管理员", ja: "管理者" },
+  "Bug reports, rough edges, and suggestions from users.": { pl: "Błędy, niedociągnięcia i sugestie użytkowników.", de: "Fehlerberichte, Ecken und Vorschläge von Benutzern.", fr: "Bugs, irritants et suggestions des utilisateurs.", it: "Bug, problemi e suggerimenti dagli utenti.", es: "Errores, detalles y sugerencias de usuarios.", zh: "用户的错误报告、问题和建议。", ja: "ユーザーからのバグ報告、気になる点、提案。" },
+  "No unresolved feedback.": { pl: "Brak nierozwiązanych opinii.", de: "Kein offenes Feedback.", fr: "Aucun retour non résolu.", it: "Nessun feedback irrisolto.", es: "No hay comentarios sin resolver.", zh: "没有未解决的反馈。", ja: "未解決のフィードバックはありません。" },
+  "Requests from public search results that are not in the library.": { pl: "Prośby z publicznych wyników wyszukiwania poza biblioteką.", de: "Anfragen aus öffentlichen Suchergebnissen außerhalb der Bibliothek.", fr: "Demandes issues de résultats publics absents de la bibliothèque.", it: "Richieste dai risultati pubblici non presenti in libreria.", es: "Solicitudes de resultados públicos no presentes en la biblioteca.", zh: "公共搜索结果中不在媒体库内的请求。", ja: "ライブラリにない公開検索結果からのリクエスト。" },
+  "No movie requests yet.": { pl: "Brak próśb o filmy.", de: "Noch keine Filmanfragen.", fr: "Aucune demande de film.", it: "Ancora nessuna richiesta film.", es: "Aún no hay solicitudes de películas.", zh: "还没有电影请求。", ja: "映画リクエストはまだありません。" },
+  "Mark read": { pl: "Oznacz jako przeczytane", de: "Als gelesen markieren", fr: "Marquer lu", it: "Segna come letto", es: "Marcar leído", zh: "标记已读", ja: "既読にする" },
+  "All notifications": { pl: "Wszystkie powiadomienia", de: "Alle Benachrichtigungen", fr: "Toutes les notifications", it: "Tutte le notifiche", es: "Todas las notificaciones", zh: "所有通知", ja: "すべての通知" },
+  "No notifications yet.": { pl: "Brak powiadomień.", de: "Noch keine Benachrichtigungen.", fr: "Aucune notification.", it: "Ancora nessuna notifica.", es: "Aún no hay notificaciones.", zh: "还没有通知。", ja: "通知はまだありません。" },
+  "Direct URL": { pl: "Bezpośredni URL", de: "Direkte URL", fr: "URL directe", it: "URL diretto", es: "URL directa", zh: "直接 URL", ja: "直接 URL" },
+  "Target": { pl: "Cel", de: "Ziel", fr: "Cible", it: "Destinazione", es: "Destino", zh: "目标", ja: "保存先" },
+  "Downloads": { pl: "Pobrane", de: "Downloads", fr: "Téléchargements", it: "Download", es: "Descargas", zh: "下载", ja: "ダウンロード" },
+  "TV": { pl: "TV", de: "TV", fr: "TV", it: "TV", es: "TV", zh: "电视", ja: "TV" },
+  "Filename": { pl: "Nazwa pliku", de: "Dateiname", fr: "Nom de fichier", it: "Nome file", es: "Nombre de archivo", zh: "文件名", ja: "ファイル名" },
+  "Import": { pl: "Importuj", de: "Importieren", fr: "Importer", it: "Importa", es: "Importar", zh: "导入", ja: "インポート" },
+  "Direct HTTP(S) imports only. Magnet and torrent inputs are blocked.": { pl: "Tylko bezpośrednie importy HTTP(S). Magnet i torrenty są blokowane.", de: "Nur direkte HTTP(S)-Importe. Magnet- und Torrent-Eingaben sind blockiert.", fr: "Imports HTTP(S) directs uniquement. Magnet et torrent sont bloqués.", it: "Solo import HTTP(S) diretti. Magnet e torrent sono bloccati.", es: "Solo importaciones HTTP(S). Magnet y torrent están bloqueados.", zh: "仅支持直接 HTTP(S) 导入。已阻止 magnet 和 torrent。", ja: "直接 HTTP(S) インポートのみ。Magnet と torrent はブロックされます。" },
+  "Restore player": { pl: "Przywróć odtwarzacz", de: "Player wiederherstellen", fr: "Restaurer le lecteur", it: "Ripristina player", es: "Restaurar reproductor", zh: "恢复播放器", ja: "プレーヤーを復元" },
+  "Play or pause": { pl: "Odtwórz lub pauza", de: "Abspielen oder pausieren", fr: "Lire ou pause", it: "Riproduci o pausa", es: "Reproducir o pausar", zh: "播放或暂停", ja: "再生または一時停止" },
+  "Stop playback": { pl: "Zatrzymaj odtwarzanie", de: "Wiedergabe stoppen", fr: "Arrêter la lecture", it: "Ferma riproduzione", es: "Detener reproducción", zh: "停止播放", ja: "再生を停止" },
+  "Playback controls": { pl: "Sterowanie odtwarzaniem", de: "Wiedergabesteuerung", fr: "Contrôles de lecture", it: "Controlli riproduzione", es: "Controles de reproducción", zh: "播放控制", ja: "再生コントロール" },
+  "Previous title": { pl: "Poprzedni tytuł", de: "Vorheriger Titel", fr: "Titre précédent", it: "Titolo precedente", es: "Título anterior", zh: "上一标题", ja: "前のタイトル" },
+  "Next title": { pl: "Następny tytuł", de: "Nächster Titel", fr: "Titre suivant", it: "Titolo successivo", es: "Título siguiente", zh: "下一标题", ja: "次のタイトル" },
+  "Back 10 seconds": { pl: "Cofnij 10 sekund", de: "10 Sekunden zurück", fr: "Reculer de 10 secondes", it: "Indietro 10 secondi", es: "Retroceder 10 segundos", zh: "后退 10 秒", ja: "10秒戻る" },
+  "Forward 30 seconds": { pl: "Do przodu 30 sekund", de: "30 Sekunden vor", fr: "Avancer de 30 secondes", it: "Avanti 30 secondi", es: "Avanzar 30 segundos", zh: "前进 30 秒", ja: "30秒進む" },
+  "Stop": { pl: "Stop", de: "Stopp", fr: "Stop", it: "Stop", es: "Detener", zh: "停止", ja: "停止" },
+  "Seek": { pl: "Przewijanie", de: "Suchen", fr: "Position", it: "Scorrimento", es: "Buscar", zh: "定位", ja: "シーク" },
+  "Volume": { pl: "Głośność", de: "Lautstärke", fr: "Volume", it: "Volume", es: "Volumen", zh: "音量", ja: "音量" },
+  "Fullscreen": { pl: "Pełny ekran", de: "Vollbild", fr: "Plein écran", it: "Schermo intero", es: "Pantalla completa", zh: "全屏", ja: "全画面" },
+  "Exit fullscreen": { pl: "Opuść pełny ekran", de: "Vollbild verlassen", fr: "Quitter le plein écran", it: "Esci da schermo intero", es: "Salir de pantalla completa", zh: "退出全屏", ja: "全画面を終了" },
+  "Direct": { pl: "Bezpośrednio", de: "Direkt", fr: "Direct", it: "Diretto", es: "Directo", zh: "直接", ja: "直接" },
+  "HLS": { pl: "HLS", de: "HLS", fr: "HLS", it: "HLS", es: "HLS", zh: "HLS", ja: "HLS" },
+  "Add to list": { pl: "Dodaj do listy", de: "Zur Liste hinzufügen", fr: "Ajouter à une liste", it: "Aggiungi alla lista", es: "Añadir a lista", zh: "添加到列表", ja: "リストに追加" },
+  "Recommend": { pl: "Poleć", de: "Empfehlen", fr: "Recommander", it: "Consiglia", es: "Recomendar", zh: "推荐", ja: "おすすめ" },
+  "Music queue controls": { pl: "Sterowanie kolejką muzyki", de: "Musikwarteschlange steuern", fr: "Contrôles de file musicale", it: "Controlli coda musica", es: "Controles de cola musical", zh: "音乐队列控制", ja: "音楽キュー操作" },
+  "Previous track": { pl: "Poprzedni utwór", de: "Vorheriger Track", fr: "Morceau précédent", it: "Brano precedente", es: "Pista anterior", zh: "上一曲", ja: "前の曲" },
+  "Next track": { pl: "Następny utwór", de: "Nächster Track", fr: "Morceau suivant", it: "Brano successivo", es: "Pista siguiente", zh: "下一曲", ja: "次の曲" },
+  "Shuffle": { pl: "Losowo", de: "Zufällig", fr: "Aléatoire", it: "Casuale", es: "Aleatorio", zh: "随机播放", ja: "シャッフル" },
+  "Audio": { pl: "Audio", de: "Audio", fr: "Audio", it: "Audio", es: "Audio", zh: "音频", ja: "音声" },
+  "Audio track": { pl: "Ścieżka audio", de: "Audiospur", fr: "Piste audio", it: "Traccia audio", es: "Pista de audio", zh: "音轨", ja: "音声トラック" },
+  "Subtitles": { pl: "Napisy", de: "Untertitel", fr: "Sous-titres", it: "Sottotitoli", es: "Subtítulos", zh: "字幕", ja: "字幕" },
+  "No subtitle selected": { pl: "Nie wybrano napisów", de: "Keine Untertitel ausgewählt", fr: "Aucun sous-titre sélectionné", it: "Nessun sottotitolo selezionato", es: "Sin subtítulos seleccionados", zh: "未选择字幕", ja: "字幕未選択" },
+  "Downloaded": { pl: "Pobrane", de: "Heruntergeladen", fr: "Téléchargés", it: "Scaricati", es: "Descargados", zh: "已下载", ja: "ダウンロード済み" },
+  "Find subtitles": { pl: "Znajdź napisy", de: "Untertitel suchen", fr: "Trouver des sous-titres", it: "Trova sottotitoli", es: "Buscar subtítulos", zh: "查找字幕", ja: "字幕を検索" },
+  "Languages": { pl: "Języki", de: "Sprachen", fr: "Langues", it: "Lingue", es: "Idiomas", zh: "语言", ja: "言語" },
+  "Best match": { pl: "Najlepsze dopasowanie", de: "Beste Übereinstimmung", fr: "Meilleur résultat", it: "Migliore corrispondenza", es: "Mejor coincidencia", zh: "最佳匹配", ja: "最適一致" },
+  "Selected": { pl: "Wybrane", de: "Ausgewählt", fr: "Sélectionné", it: "Selezionato", es: "Seleccionado", zh: "已选择", ja: "選択中" },
+  "Selected subtitle": { pl: "Wybrane napisy", de: "Ausgewählter Untertitel", fr: "Sous-titre sélectionné", it: "Sottotitolo selezionato", es: "Subtítulo seleccionado", zh: "已选字幕", ja: "選択中の字幕" },
+  "Use subtitle": { pl: "Użyj napisów", de: "Untertitel verwenden", fr: "Utiliser ce sous-titre", it: "Usa sottotitolo", es: "Usar subtítulo", zh: "使用字幕", ja: "字幕を使用" },
+  "Save subtitle": { pl: "Zapisz napisy", de: "Untertitel speichern", fr: "Enregistrer le sous-titre", it: "Salva sottotitolo", es: "Guardar subtítulo", zh: "保存字幕", ja: "字幕を保存" },
+  "Subtitle saved": { pl: "Napisy zapisane", de: "Untertitel gespeichert", fr: "Sous-titre enregistré", it: "Sottotitolo salvato", es: "Subtítulo guardado", zh: "字幕已保存", ja: "字幕を保存しました" },
+  "Retry subtitle download": { pl: "Ponów pobieranie napisów", de: "Untertitel erneut herunterladen", fr: "Réessayer le téléchargement", it: "Riprova download sottotitolo", es: "Reintentar descarga de subtítulos", zh: "重试字幕下载", ja: "字幕ダウンロードを再試行" },
+  "New list": { pl: "Nowa lista", de: "Neue Liste", fr: "Nouvelle liste", it: "Nuova lista", es: "Nueva lista", zh: "新列表", ja: "新規リスト" },
+  "List name": { pl: "Nazwa listy", de: "Listenname", fr: "Nom de la liste", it: "Nome lista", es: "Nombre de lista", zh: "列表名称", ja: "リスト名" },
+  "Type": { pl: "Typ", de: "Typ", fr: "Type", it: "Tipo", es: "Tipo", zh: "类型", ja: "種類" },
+  "List type": { pl: "Typ listy", de: "Listentyp", fr: "Type de liste", it: "Tipo lista", es: "Tipo de lista", zh: "列表类型", ja: "リスト種別" },
+  "Custom": { pl: "Własna", de: "Benutzerdefiniert", fr: "Personnalisée", it: "Personalizzata", es: "Personalizada", zh: "自定义", ja: "カスタム" },
+  "Watching": { pl: "Oglądanie", de: "Ansehen", fr: "À regarder", it: "Da guardare", es: "Viendo", zh: "观看中", ja: "視聴中" },
+  "Listening": { pl: "Słuchanie", de: "Anhören", fr: "À écouter", it: "Da ascoltare", es: "Escuchando", zh: "收听中", ja: "再生中" },
+  "Create and add": { pl: "Utwórz i dodaj", de: "Erstellen und hinzufügen", fr: "Créer et ajouter", it: "Crea e aggiungi", es: "Crear y añadir", zh: "创建并添加", ja: "作成して追加" },
+  "Note": { pl: "Notatka", de: "Notiz", fr: "Note", it: "Nota", es: "Nota", zh: "备注", ja: "メモ" },
+  "Optional": { pl: "Opcjonalnie", de: "Optional", fr: "Facultatif", it: "Opzionale", es: "Opcional", zh: "可选", ja: "任意" },
+  "Search friends": { pl: "Szukaj znajomych", de: "Freunde suchen", fr: "Rechercher des amis", it: "Cerca amici", es: "Buscar amigos", zh: "搜索好友", ja: "友達を検索" },
+  "No recipients selected.": { pl: "Nie wybrano odbiorców.", de: "Keine Empfänger ausgewählt.", fr: "Aucun destinataire sélectionné.", it: "Nessun destinatario selezionato.", es: "No hay destinatarios seleccionados.", zh: "未选择接收者。", ja: "宛先が選択されていません。" },
+  "Send": { pl: "Wyślij", de: "Senden", fr: "Envoyer", it: "Invia", es: "Enviar", zh: "发送", ja: "送信" },
+  "AI recommendation": { pl: "Rekomendacja AI", de: "KI-Empfehlung", fr: "Recommandation IA", it: "Consiglio AI", es: "Recomendación de IA", zh: "AI 推荐", ja: "AI おすすめ" },
+  "Guidance": { pl: "Wskazówki", de: "Hinweise", fr: "Conseils", it: "Indicazioni", es: "Guía", zh: "指导", ja: "ガイダンス" },
+  "More specific mood, genre, runtime, intensity...": { pl: "Dokładniejszy nastrój, gatunek, czas, intensywność...", de: "Genauere Stimmung, Genre, Laufzeit, Intensität...", fr: "Ambiance, genre, durée, intensité plus précis...", it: "Umore, genere, durata, intensità più specifici...", es: "Estado, género, duración, intensidad más específicos...", zh: "更具体的氛围、类型、时长、强度...", ja: "より具体的なムード、ジャンル、時間、強度..." },
+  "Next": { pl: "Dalej", de: "Weiter", fr: "Suivant", it: "Avanti", es: "Siguiente", zh: "下一个", ja: "次へ" },
+  "Watched": { pl: "Obejrzane", de: "Gesehen", fr: "Vu", it: "Visto", es: "Visto", zh: "已看", ja: "視聴済み" },
+  "Refine": { pl: "Doprecyzuj", de: "Verfeinern", fr: "Affiner", it: "Affina", es: "Refinar", zh: "优化", ja: "絞り込む" },
+  "Play": { pl: "Odtwórz", de: "Abspielen", fr: "Lire", it: "Riproduci", es: "Reproducir", zh: "播放", ja: "再生" },
+  "AI playlist": { pl: "Playlista AI", de: "KI-Playlist", fr: "Playlist IA", it: "Playlist AI", es: "Playlist de IA", zh: "AI 播放列表", ja: "AI プレイリスト" },
+  "Idea": { pl: "Pomysł", de: "Idee", fr: "Idée", it: "Idea", es: "Idea", zh: "想法", ja: "アイデア" },
+  "Late night jazz, high energy coding, weird 70s sci-fi mood...": { pl: "Nocny jazz, energia do kodowania, dziwne sci-fi z lat 70...", de: "Late-Night-Jazz, energiegeladenes Coding, seltsame 70er-Sci-Fi...", fr: "Jazz nocturne, code énergique, ambiance SF étrange des années 70...", it: "Jazz notturno, coding energico, strana fantascienza anni 70...", es: "Jazz nocturno, coding con energía, sci-fi raro de los 70...", zh: "深夜爵士、高能编码、怪异 70 年代科幻氛围...", ja: "深夜ジャズ、高エネルギーの作業、70年代SFムード..." },
+  "Temporary playlist": { pl: "Tymczasowa playlista", de: "Temporäre Playlist", fr: "Playlist temporaire", it: "Playlist temporanea", es: "Playlist temporal", zh: "临时播放列表", ja: "一時プレイリスト" },
+  "Replace the current temporary music playlist when approved.": { pl: "Po zatwierdzeniu zastąp bieżącą tymczasową playlistę.", de: "Ersetzt die aktuelle temporäre Musik-Playlist nach Freigabe.", fr: "Remplace la playlist temporaire actuelle après validation.", it: "Sostituisce la playlist temporanea corrente dopo approvazione.", es: "Reemplaza la playlist temporal actual al aprobar.", zh: "批准后替换当前临时音乐播放列表。", ja: "承認時に現在の一時音楽プレイリストを置き換えます。" },
+  "Generate": { pl: "Wygeneruj", de: "Generieren", fr: "Générer", it: "Genera", es: "Generar", zh: "生成", ja: "生成" },
+  "Create playlist": { pl: "Utwórz playlistę", de: "Playlist erstellen", fr: "Créer la playlist", it: "Crea playlist", es: "Crear playlist", zh: "创建播放列表", ja: "プレイリスト作成" },
+  "Message": { pl: "Wiadomość", de: "Nachricht", fr: "Message", it: "Messaggio", es: "Mensaje", zh: "消息", ja: "メッセージ" },
+  "Tell us what needs attention": { pl: "Powiedz, co wymaga uwagi", de: "Sag uns, was Aufmerksamkeit braucht", fr: "Dites-nous ce qui mérite attention", it: "Dicci cosa richiede attenzione", es: "Cuéntanos qué necesita atención", zh: "告诉我们需要关注什么", ja: "対応が必要な内容を教えてください" },
+  "Bug, rough edge, or idea...": { pl: "Błąd, niedociągnięcie albo pomysł...", de: "Fehler, Unschärfe oder Idee...", fr: "Bug, irritant ou idée...", it: "Bug, problema o idea...", es: "Error, detalle o idea...", zh: "错误、体验问题或想法...", ja: "バグ、気になる点、アイデア..." },
+  "Close feedback": { pl: "Zamknij opinię", de: "Feedback schließen", fr: "Fermer le retour", it: "Chiudi feedback", es: "Cerrar comentarios", zh: "关闭反馈", ja: "フィードバックを閉じる" },
+  "Close preview": { pl: "Zamknij podgląd", de: "Vorschau schließen", fr: "Fermer l'aperçu", it: "Chiudi anteprima", es: "Cerrar vista previa", zh: "关闭预览", ja: "プレビューを閉じる" },
+  "Cancel": { pl: "Anuluj", de: "Abbrechen", fr: "Annuler", it: "Annulla", es: "Cancelar", zh: "取消", ja: "キャンセル" },
+  "Submit": { pl: "Wyślij", de: "Absenden", fr: "Envoyer", it: "Invia", es: "Enviar", zh: "提交", ja: "送信" },
+  "Download": { pl: "Pobierz", de: "Download", fr: "Télécharger", it: "Scarica", es: "Descargar", zh: "下载", ja: "ダウンロード" },
+  "Fix meta": { pl: "Napraw meta", de: "Meta reparieren", fr: "Corriger les métas", it: "Correggi meta", es: "Arreglar meta", zh: "修复元数据", ja: "メタ修正" },
+  "Close details": { pl: "Zamknij szczegóły", de: "Details schließen", fr: "Fermer les détails", it: "Chiudi dettagli", es: "Cerrar detalles", zh: "关闭详情", ja: "詳細を閉じる" },
+  "Mark as watched": { pl: "Oznacz jako obejrzane", de: "Als gesehen markieren", fr: "Marquer comme vu", it: "Segna come visto", es: "Marcar como visto", zh: "标记为已看", ja: "視聴済みにする" },
+  "Recommend to friends": { pl: "Poleć znajomym", de: "Freunden empfehlen", fr: "Recommander à des amis", it: "Consiglia agli amici", es: "Recomendar a amigos", zh: "推荐给好友", ja: "友達におすすめ" },
+  "Your score": { pl: "Twoja ocena", de: "Deine Bewertung", fr: "Votre note", it: "Il tuo voto", es: "Tu puntuación", zh: "你的评分", ja: "あなたの評価" },
+  "Genres": { pl: "Gatunki", de: "Genres", fr: "Genres", it: "Generi", es: "Géneros", zh: "类型", ja: "ジャンル" },
+  "Tags": { pl: "Tagi", de: "Tags", fr: "Tags", it: "Tag", es: "Etiquetas", zh: "标签", ja: "タグ" },
+  "Save tags": { pl: "Zapisz tagi", de: "Tags speichern", fr: "Enregistrer les tags", it: "Salva tag", es: "Guardar etiquetas", zh: "保存标签", ja: "タグを保存" },
+  "No genres": { pl: "Brak gatunków", de: "Keine Genres", fr: "Aucun genre", it: "Nessun genere", es: "Sin géneros", zh: "无类型", ja: "ジャンルなし" },
+  "ID": { pl: "ID", de: "ID", fr: "ID", it: "ID", es: "ID", zh: "ID", ja: "ID" },
+  "Released": { pl: "Premiera", de: "Veröffentlicht", fr: "Sortie", it: "Uscita", es: "Estreno", zh: "发行", ja: "公開日" },
+  "Rated": { pl: "Klasyfikacja", de: "Freigabe", fr: "Classification", it: "Classificazione", es: "Clasificación", zh: "分级", ja: "レーティング" },
+  "Audience": { pl: "Publiczność", de: "Publikum", fr: "Audience", it: "Pubblico", es: "Audiencia", zh: "观众", ja: "視聴者" },
+  "Director": { pl: "Reżyser", de: "Regie", fr: "Réalisation", it: "Regia", es: "Dirección", zh: "导演", ja: "監督" },
+  "Cast": { pl: "Obsada", de: "Besetzung", fr: "Distribution", it: "Cast", es: "Reparto", zh: "演员", ja: "出演" },
+  "Studio": { pl: "Studio", de: "Studio", fr: "Studio", it: "Studio", es: "Estudio", zh: "制片厂", ja: "スタジオ" },
+  "Writers": { pl: "Scenarzyści", de: "Autorinnen/Autoren", fr: "Scénaristes", it: "Sceneggiatori", es: "Guionistas", zh: "编剧", ja: "脚本" },
+  "Countries": { pl: "Kraje", de: "Länder", fr: "Pays", it: "Paesi", es: "Países", zh: "国家/地区", ja: "国" },
+  "Collections": { pl: "Kolekcje", de: "Sammlungen", fr: "Collections", it: "Collezioni", es: "Colecciones", zh: "合集", ja: "コレクション" },
+  "Season": { pl: "Sezon", de: "Staffel", fr: "Saison", it: "Stagione", es: "Temporada", zh: "季", ja: "シーズン" },
+  "Episode": { pl: "Odcinek", de: "Folge", fr: "Épisode", it: "Episodio", es: "Episodio", zh: "集", ja: "エピソード" },
+  "Artist": { pl: "Artysta", de: "Künstler", fr: "Artiste", it: "Artista", es: "Artista", zh: "艺术家", ja: "アーティスト" },
+  "Album": { pl: "Album", de: "Album", fr: "Album", it: "Album", es: "Álbum", zh: "专辑", ja: "アルバム" },
+  "Track": { pl: "Utwór", de: "Track", fr: "Morceau", it: "Traccia", es: "Pista", zh: "曲目", ja: "トラック" },
+  "Sort": { pl: "Sortuj", de: "Sortieren", fr: "Trier", it: "Ordina", es: "Ordenar", zh: "排序", ja: "並べ替え" },
+  "Title A-Z": { pl: "Tytuł A-Z", de: "Titel A-Z", fr: "Titre A-Z", it: "Titolo A-Z", es: "Título A-Z", zh: "标题 A-Z", ja: "タイトル A-Z" },
+  "Title Z-A": { pl: "Tytuł Z-A", de: "Titel Z-A", fr: "Titre Z-A", it: "Titolo Z-A", es: "Título Z-A", zh: "标题 Z-A", ja: "タイトル Z-A" },
+  "Recently added": { pl: "Ostatnio dodane", de: "Kürzlich hinzugefügt", fr: "Ajout récent", it: "Aggiunti di recente", es: "Añadido recientemente", zh: "最近添加", ja: "最近追加" },
+  "Oldest added": { pl: "Najstarsze dodane", de: "Älteste hinzugefügt", fr: "Ajout le plus ancien", it: "Aggiunti meno recenti", es: "Añadido más antiguo", zh: "最早添加", ja: "古い追加順" },
+  "Newest year": { pl: "Najnowszy rok", de: "Neuestes Jahr", fr: "Année récente", it: "Anno più recente", es: "Año más reciente", zh: "最新年份", ja: "新しい年" },
+  "Oldest year": { pl: "Najstarszy rok", de: "Ältestes Jahr", fr: "Année ancienne", it: "Anno meno recente", es: "Año más antiguo", zh: "最早年份", ja: "古い年" },
+  "Top rated": { pl: "Najwyżej oceniane", de: "Bestbewertet", fr: "Mieux notés", it: "Più votati", es: "Mejor valorado", zh: "评分最高", ja: "高評価" },
+  "Artist A-Z": { pl: "Artysta A-Z", de: "Künstler A-Z", fr: "Artiste A-Z", it: "Artista A-Z", es: "Artista A-Z", zh: "艺术家 A-Z", ja: "アーティスト A-Z" },
+  "Album A-Z": { pl: "Album A-Z", de: "Album A-Z", fr: "Album A-Z", it: "Album A-Z", es: "Álbum A-Z", zh: "专辑 A-Z", ja: "アルバム A-Z" },
+  "Album Z-A": { pl: "Album Z-A", de: "Album Z-A", fr: "Album Z-A", it: "Album Z-A", es: "Álbum Z-A", zh: "专辑 Z-A", ja: "アルバム Z-A" },
+  "Most episodes": { pl: "Najwięcej odcinków", de: "Meiste Folgen", fr: "Plus d'épisodes", it: "Più episodi", es: "Más episodios", zh: "集数最多", ja: "エピソード数順" },
+  "AI is not configured.": { pl: "AI nie jest skonfigurowane.", de: "KI ist nicht konfiguriert.", fr: "L'IA n'est pas configurée.", it: "AI non configurata.", es: "La IA no está configurada.", zh: "AI 未配置。", ja: "AI が設定されていません。" },
+  "Starting cleanup...": { pl: "Rozpoczynanie czyszczenia...", de: "Bereinigung wird gestartet...", fr: "Démarrage du nettoyage...", it: "Avvio pulizia...", es: "Iniciando limpieza...", zh: "正在开始清理...", ja: "整理を開始中..." },
+  "Cleaning metadata...": { pl: "Czyszczenie metadanych...", de: "Metadaten werden bereinigt...", fr: "Nettoyage des métadonnées...", it: "Pulizia metadati...", es: "Limpiando metadatos...", zh: "正在清理元数据...", ja: "メタデータを整理中..." },
+  "Cleanup batch failed": { pl: "Partia czyszczenia nie powiodła się", de: "Bereinigungsbatch fehlgeschlagen", fr: "Lot de nettoyage échoué", it: "Batch di pulizia non riuscito", es: "Falló el lote de limpieza", zh: "清理批次失败", ja: "整理バッチに失敗" },
+  "No label change": { pl: "Brak zmiany etykiety", de: "Keine Labeländerung", fr: "Aucun changement de libellé", it: "Nessuna modifica etichetta", es: "Sin cambio de etiqueta", zh: "标签未更改", ja: "ラベル変更なし" },
+  "Unclear label": { pl: "Niejasna etykieta", de: "Unklares Label", fr: "Libellé incertain", it: "Etichetta non chiara", es: "Etiqueta poco clara", zh: "标签不明确", ja: "不明確なラベル" },
+  "Needs review": { pl: "Wymaga przeglądu", de: "Prüfung nötig", fr: "À vérifier", it: "Da rivedere", es: "Requiere revisión", zh: "需要审核", ja: "確認が必要" },
+  "Saving...": { pl: "Zapisywanie...", de: "Speichern...", fr: "Enregistrement...", it: "Salvataggio...", es: "Guardando...", zh: "正在保存...", ja: "保存中..." },
+  "Saved": { pl: "Zapisano", de: "Gespeichert", fr: "Enregistré", it: "Salvato", es: "Guardado", zh: "已保存", ja: "保存済み" },
+  "Settings saved": { pl: "Ustawienia zapisane", de: "Einstellungen gespeichert", fr: "Paramètres enregistrés", it: "Impostazioni salvate", es: "Ajustes guardados", zh: "设置已保存", ja: "設定を保存しました" },
+  "Language saved": { pl: "Język zapisany", de: "Sprache gespeichert", fr: "Langue enregistrée", it: "Lingua salvata", es: "Idioma guardado", zh: "语言已保存", ja: "言語を保存しました" },
+  "Language save failed": { pl: "Nie udało się zapisać języka", de: "Sprache konnte nicht gespeichert werden", fr: "Échec de l'enregistrement de la langue", it: "Salvataggio lingua non riuscito", es: "No se pudo guardar el idioma", zh: "语言保存失败", ja: "言語の保存に失敗しました" },
+  "Taste saved": { pl: "Gust zapisany", de: "Geschmack gespeichert", fr: "Goûts enregistrés", it: "Gusti salvati", es: "Gustos guardados", zh: "偏好已保存", ja: "好みを保存しました" },
+  "Taste save failed": { pl: "Nie udało się zapisać gustu", de: "Geschmack konnte nicht gespeichert werden", fr: "Échec de l'enregistrement des goûts", it: "Salvataggio gusti non riuscito", es: "No se pudieron guardar los gustos", zh: "偏好保存失败", ja: "好みの保存に失敗しました" },
+  "Taste sharing is on.": { pl: "Udostępnianie gustu włączone.", de: "Geschmack teilen ist aktiv.", fr: "Partage des goûts activé.", it: "Condivisione gusti attiva.", es: "Compartir gustos activado.", zh: "偏好共享已开启。", ja: "好みの共有がオンです。" },
+  "Taste sharing is off.": { pl: "Udostępnianie gustu wyłączone.", de: "Geschmack teilen ist aus.", fr: "Partage des goûts désactivé.", it: "Condivisione gusti disattivata.", es: "Compartir gustos desactivado.", zh: "偏好共享已关闭。", ja: "好みの共有がオフです。" },
+  "Activity sharing is on.": { pl: "Udostępnianie aktywności włączone.", de: "Aktivität teilen ist aktiv.", fr: "Partage d'activité activé.", it: "Condivisione attività attiva.", es: "Compartir actividad activado.", zh: "动态共享已开启。", ja: "アクティビティ共有がオンです。" },
+  "Activity sharing is off.": { pl: "Udostępnianie aktywności wyłączone.", de: "Aktivität teilen ist aus.", fr: "Partage d'activité désactivé.", it: "Condivisione attività disattivata.", es: "Compartir actividad desactivado.", zh: "动态共享已关闭。", ja: "アクティビティ共有がオフです。" },
+};
+const TRANSLATED_TEXT_NODES = new WeakMap();
+const TRANSLATED_ATTRS = [
+  ["placeholder", "i18nOriginalPlaceholder"],
+  ["title", "i18nOriginalTitle"],
+  ["aria-label", "i18nOriginalAriaLabel"],
+  ["data-tooltip", "i18nOriginalTooltip"],
+];
+
+function normalizeUiLanguage(value) {
+  const raw = String(value || "").trim().toLowerCase().replace("_", "-");
+  if (!raw) return "en";
+  if (raw.startsWith("zh")) return "zh";
+  const primary = raw.split("-")[0];
+  return SUPPORTED_LANGUAGES.some(([code]) => code === primary) ? primary : "en";
+}
+
+function currentUiLanguage() {
+  return normalizeUiLanguage(
+    state.settings?.language
+      || window.localStorage.getItem("home_tv_language")
+      || navigator.language
+      || "en",
+  );
+}
+
+function t(source, params = {}) {
+  const text = String(source ?? "");
+  const language = currentUiLanguage();
+  const template = language === "en"
+    ? text
+    : UI_TRANSLATIONS[text]?.[language] || UI_TRANSLATIONS[text]?.en || text;
+  return Object.entries(params).reduce(
+    (result, [key, value]) => result.replaceAll(`{${key}}`, String(value ?? "")),
+    template,
+  );
+}
+
+function applyTranslations(root = document.body) {
+  if (!root) return;
+  document.documentElement.lang = currentUiLanguage();
+  const elementRoot = root.nodeType === Node.ELEMENT_NODE ? root : null;
+  const elements = elementRoot ? [elementRoot, ...elementRoot.querySelectorAll("*")] : [];
+  for (const element of elements) {
+    if (element.matches("[data-i18n]")) {
+      element.textContent = t(element.dataset.i18n);
+    }
+    translateElementAttributes(element);
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent || shouldSkipTranslation(parent)) return NodeFilter.FILTER_REJECT;
+      const original = TRANSLATED_TEXT_NODES.get(node) || node.nodeValue || "";
+      return UI_TRANSLATIONS[original.trim()] ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const original = TRANSLATED_TEXT_NODES.get(node) || node.nodeValue || "";
+    TRANSLATED_TEXT_NODES.set(node, original);
+    const leading = original.match(/^\s*/)?.[0] || "";
+    const trailing = original.match(/\s*$/)?.[0] || "";
+    node.nodeValue = `${leading}${t(original.trim())}${trailing}`;
+  }
+}
+
+function translateElementAttributes(element) {
+  if (!element || shouldSkipTranslation(element, { allowAttributes: true })) return;
+  for (const [attribute, dataKey] of TRANSLATED_ATTRS) {
+    if (!element.hasAttribute(attribute)) continue;
+    const translatedKey = dataKey.replace("Original", "Translated");
+    const current = element.getAttribute(attribute) || "";
+    const previousOriginal = element.dataset[dataKey] || "";
+    const previousTranslated = element.dataset[translatedKey] || "";
+    const original = !previousOriginal || (current !== previousTranslated && current !== t(previousOriginal))
+      ? current
+      : previousOriginal;
+    const translated = t(original);
+    element.dataset[dataKey] = original;
+    element.dataset[translatedKey] = translated;
+    element.setAttribute(attribute, translated);
+  }
+}
+
+function shouldSkipTranslation(element, options = {}) {
+  if (!element) return true;
+  if (element.closest("[data-no-i18n], script, style, svg, code, pre")) return true;
+  if (!options.allowAttributes && element.closest("input, textarea")) return true;
+  if (element.closest("#settings-username, #signed-in, .card-copy, .metadata-panel dd, .profile-taste-grid, .search-result-row, .social-copy, .toast small")) return true;
+  return false;
+}
+
+function renderLanguageOptions() {
+  const select = el("settings-language");
+  if (!select) return;
+  const current = normalizeUiLanguage(state.settings?.language || currentUiLanguage());
+  select.setAttribute("aria-label", t("Language"));
+  select.innerHTML = SUPPORTED_LANGUAGES
+    .map(([code, label]) => `<option value="${escapeHtml(code)}"${code === current ? " selected" : ""}>${escapeHtml(label)}</option>`)
+    .join("");
+}
+
 let activeTooltipTarget = null;
 let tooltipShowTimer = null;
 let listObserver = null;
@@ -192,6 +560,7 @@ function formatValidationIssue(issue) {
 
 function icons() {
   if (window.lucide) window.lucide.createIcons();
+  applyTranslations(document.body);
 }
 
 function parseAppRoute(pathname = window.location.pathname) {
@@ -251,6 +620,7 @@ function applyRouteFromLocation() {
   clearHeaderSearch();
   syncActiveNav();
   el("view-title").textContent = route.title;
+  applyTranslations(el("view-title"));
   return route;
 }
 
@@ -424,7 +794,7 @@ function renderLoadingIndicator() {
   const current = state.loadingTasks[state.loadingTasks.length - 1];
   const visible = Boolean(current);
   indicator.classList.toggle("hidden", !visible);
-  indicator.querySelector("span").textContent = current?.label || "Loading";
+  indicator.querySelector("span").textContent = t(current?.label || "Loading");
   if (content) content.setAttribute("aria-busy", visible ? "true" : "false");
   if (visible) icons();
 }
@@ -432,12 +802,14 @@ function renderLoadingIndicator() {
 function showToast(title, detail = "", timeoutMs = 5200) {
   const stack = el("toast-stack");
   if (!stack) return;
+  const translatedTitle = t(title);
+  const translatedDetail = detail ? t(detail) : "";
   const toast = document.createElement("article");
   toast.className = "toast";
   toast.innerHTML = `
     <span>
-      <strong>${escapeHtml(title)}</strong>
-      ${detail ? `<small>${escapeHtml(detail)}</small>` : ""}
+      <strong>${escapeHtml(translatedTitle)}</strong>
+      ${translatedDetail ? `<small>${escapeHtml(translatedDetail)}</small>` : ""}
     </span>
     <button type="button" class="icon-button" title="Dismiss" aria-label="Dismiss"><i data-lucide="x"></i></button>
     <div class="toast-progress hidden" aria-hidden="true"><span></span></div>
@@ -445,7 +817,7 @@ function showToast(title, detail = "", timeoutMs = 5200) {
   const remove = () => toast.remove();
   toast.querySelector("button").addEventListener("click", remove);
   const update = (nextTitle, nextDetail = "") => {
-    toast.querySelector("strong").textContent = nextTitle;
+    toast.querySelector("strong").textContent = t(nextTitle);
     const body = toast.querySelector("span");
     let small = toast.querySelector("small");
     if (nextDetail) {
@@ -453,7 +825,7 @@ function showToast(title, detail = "", timeoutMs = 5200) {
         small = document.createElement("small");
         body.appendChild(small);
       }
-      small.textContent = nextDetail;
+      small.textContent = t(nextDetail);
     } else if (small) {
       small.remove();
     }
@@ -984,6 +1356,7 @@ function bindEvents() {
   el("download-form").addEventListener("submit", createDownload);
   el("settings-show-activity").addEventListener("change", saveUserSettings);
   el("settings-show-taste").addEventListener("change", saveUserSettings);
+  el("settings-language").addEventListener("change", saveLanguageSetting);
   el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
@@ -3260,6 +3633,7 @@ async function loadSettings() {
   return withLoading("Loading settings", async () => {
     const [settings, tokens] = await Promise.all([api("/api/settings"), api("/api/tokens")]);
     state.settings = settings;
+    window.localStorage.setItem("home_tv_language", normalizeUiLanguage(settings.language));
     state.apiTokens = tokens.items || [];
     renderSettings();
   });
@@ -3273,6 +3647,7 @@ function renderSettings() {
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-show-taste").checked = Boolean(state.settings?.show_taste);
+  renderLanguageOptions();
   el("settings-ai-taste-row").classList.toggle("hidden", !state.settings?.ai_enabled);
   el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
   el("settings-music-taste").value = state.settings?.music_taste_description || "";
@@ -4377,20 +4752,49 @@ async function saveUserSettings(event) {
   const enabledText = field === "show_taste" ? "Taste sharing is on." : "Activity sharing is on.";
   const disabledText = field === "show_taste" ? "Taste sharing is off." : "Activity sharing is off.";
   checkbox.disabled = true;
-  el("settings-status").textContent = "Saving...";
+  el("settings-status").textContent = t("Saving...");
   try {
     state.settings = await api("/api/settings", {
       method: "PATCH",
       body: JSON.stringify({ [field]: checkbox.checked }),
     });
     renderSettings();
-    el("settings-status").textContent = "Saved";
+    el("settings-status").textContent = t("Saved");
     showToast("Settings saved", checkbox.checked ? enabledText : disabledText);
   } catch (error) {
     checkbox.checked = !checkbox.checked;
     el("settings-status").textContent = error.message;
   } finally {
     checkbox.disabled = false;
+  }
+}
+
+async function saveLanguageSetting(event) {
+  const select = event.target;
+  const previous = normalizeUiLanguage(state.settings?.language || currentUiLanguage());
+  const language = normalizeUiLanguage(select.value);
+  select.disabled = true;
+  window.localStorage.setItem("home_tv_language", language);
+  state.settings = { ...(state.settings || {}), language };
+  applyTranslations(document.body);
+  el("settings-status").textContent = t("Saving...");
+  try {
+    state.settings = await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ language }),
+    });
+    window.localStorage.setItem("home_tv_language", normalizeUiLanguage(state.settings.language));
+    renderSettings();
+    el("settings-status").textContent = t("Saved");
+    showToast("Language saved");
+  } catch (error) {
+    window.localStorage.setItem("home_tv_language", previous);
+    if (state.settings) state.settings.language = previous;
+    renderSettings();
+    el("settings-status").textContent = error.message;
+    showToast("Language save failed", error.message, 8000);
+  } finally {
+    select.disabled = false;
   }
 }
 
@@ -5090,7 +5494,7 @@ function albumCard(album) {
   card.classList.add("album-card");
   card.innerHTML = `
     <div class="poster album-poster">
-      ${album.art_media_id ? posterImageMarkup(album.art_media_id, "disc-3") : '<i data-lucide="disc-3"></i>'}
+      ${album.art_media_id ? posterImageMarkup(album.art_media_id, "disc-3", album.updated_at || album.art_source || "") : '<i data-lucide="disc-3"></i>'}
       <span class="poster-badge">${escapeHtml(pluralize(album.track_count || 0, "track"))}</span>
     </div>
     ${albumActionMenuMarkup("card-cleanup-menu album-cleanup-menu")}
@@ -5127,11 +5531,12 @@ function interactiveCard(onClick) {
 
 function posterMarkup(item) {
   const fallback = item.kind === "music" ? "disc-3" : item.kind === "tv" ? "tv" : "film";
-  return posterImageMarkup(item.id, fallback);
+  return posterImageMarkup(item.id, fallback, item.updated_at || item.art_source || "");
 }
 
-function posterImageMarkup(mediaId, fallback) {
-  return `<img src="/api/media/${mediaId}/art" alt="" loading="lazy" onerror="handlePosterImageError(this, '${escapeHtml(fallback)}')" />`;
+function posterImageMarkup(mediaId, fallback, version = "") {
+  const cacheKey = version ? `?v=${encodeURIComponent(version)}` : "";
+  return `<img src="/api/media/${mediaId}/art${cacheKey}" alt="" loading="lazy" onerror="handlePosterImageError(this, '${escapeHtml(fallback)}')" />`;
 }
 
 function handlePosterImageError(image, fallback) {
@@ -5390,7 +5795,7 @@ function renderAlbumDetail(album) {
   detail.innerHTML = `
     <div class="collection-detail-hero">
       <div class="collection-art">
-        ${album.art_media_id ? posterImageMarkup(album.art_media_id, "disc-3") : '<i data-lucide="disc-3"></i>'}
+        ${album.art_media_id ? posterImageMarkup(album.art_media_id, "disc-3", album.updated_at || album.art_source || "") : '<i data-lucide="disc-3"></i>'}
       </div>
       <div class="collection-copy">
         <span>Album</span>
@@ -6069,6 +6474,7 @@ async function openPlayer(id, options = {}) {
   el("audio-player").classList.toggle("hidden", item.kind !== "music");
   el("hls-play").classList.toggle("hidden", item.kind === "music");
   toggleSubtitleTools(item.kind !== "music");
+  renderPlayerActionMenu(item);
   renderMetadata(item);
   renderMusicPlayerControls();
   updateCustomPlayerBar();
@@ -6098,10 +6504,17 @@ function renderMetadata(item) {
     ${chipList(labelChips)}
     ${chipList(item.collections)}
     <dl>${rows.map(([key, value]) => `<div><dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}</dl>
-    ${cleanupActionMenuMarkup("Fix meta", "metadata-action-menu")}
     ${metadataTagEditor(item)}
   `;
-  bindCleanupActionMenu(panel, async () => {
+  const save = panel.querySelector('[data-action="save-tags"]');
+  if (save) save.addEventListener("click", saveSelectedTags);
+}
+
+function renderPlayerActionMenu(item) {
+  const host = el("player-action-menu");
+  if (!host) return;
+  host.innerHTML = cleanupActionMenuMarkup("Fix meta", "player-cleanup-menu");
+  bindCleanupActionMenu(host, async () => {
     const result = await cleanupMediaItem(item, { refresh: false });
     if (!result) return;
     const updated = await api(`/api/media/${item.id}`);
@@ -6111,9 +6524,9 @@ function renderMetadata(item) {
     el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
     updateCustomPlayerBar();
     renderMetadata(state.selected);
+    renderPlayerActionMenu(state.selected);
   });
-  const save = panel.querySelector('[data-action="save-tags"]');
-  if (save) save.addEventListener("click", saveSelectedTags);
+  icons();
 }
 
 function chipList(values) {

@@ -1164,6 +1164,16 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
           updated_at TEXT NOT NULL,
           last_seen_at TEXT NOT NULL
         );
+        CREATE TABLE user_settings (
+          user_id INTEGER PRIMARY KEY,
+          show_activity INTEGER NOT NULL DEFAULT 0,
+          show_taste INTEGER NOT NULL DEFAULT 0,
+          avatar_path TEXT,
+          movie_taste_description TEXT,
+          music_taste_description TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
         """
     )
     conn.close()
@@ -1180,6 +1190,9 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "audio_tracks" in columns
     assert "label_dirty" in columns
     assert "label_cleaned_at" in columns
+    assert "art_source" in columns
+    user_settings_columns = {row[1] for row in migrated.execute("PRAGMA table_info(user_settings)").fetchall()}
+    assert "language" in user_settings_columns
     tables = {row[0] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
     assert "user_media_progress" in tables
     assert "user_watch_events" in tables

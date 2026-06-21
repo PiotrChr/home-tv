@@ -284,86 +284,97 @@
         </section>
 
         <section id="settings-view" class="settings-view hidden">
-          <section class="dashboard-section settings-panel">
-            <div class="section-heading">
-              <h3>Profile settings</h3>
-            </div>
-            <div class="profile-settings-row">
-              <span id="settings-avatar" class="profile-avatar settings-avatar"><i data-lucide="user-round"></i></span>
-              <div class="settings-profile-copy">
-                <strong id="settings-username"></strong>
-                <small>JPEG, PNG, WebP, or GIF up to 2 MB.</small>
-                <div class="profile-avatar-actions">
-                  <input id="settings-avatar-input" class="hidden-file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
-                  <button id="settings-avatar-upload" type="button"><i data-lucide="upload"></i><span>Upload avatar</span></button>
-                  <button id="settings-avatar-clear" class="icon-button" type="button" data-tooltip="Remove avatar" title="Remove avatar" aria-label="Remove avatar"><i data-lucide="trash-2"></i></button>
+          <div class="settings-column">
+            <section class="dashboard-section settings-panel">
+              <div class="section-heading">
+                <h3>Profile settings</h3>
+              </div>
+              <div class="profile-settings-row">
+                <span id="settings-avatar" class="profile-avatar settings-avatar"><i data-lucide="user-round"></i></span>
+                <div class="settings-profile-copy">
+                  <strong id="settings-username"></strong>
+                  <small>JPEG, PNG, WebP, or GIF up to 2 MB.</small>
+                  <div class="profile-avatar-actions">
+                    <input id="settings-avatar-input" class="hidden-file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
+                    <button id="settings-avatar-upload" type="button"><i data-lucide="upload"></i><span>Upload avatar</span></button>
+                    <button id="settings-avatar-clear" class="icon-button" type="button" data-tooltip="Remove avatar" title="Remove avatar" aria-label="Remove avatar"><i data-lucide="trash-2"></i></button>
+                  </div>
                 </div>
               </div>
-            </div>
-          </section>
-          <section class="dashboard-section settings-panel">
-            <div class="section-heading">
-              <h3>User settings</h3>
-            </div>
-            <label class="toggle-row">
-              <input id="settings-show-activity" type="checkbox" />
-              <span>
-                <strong>Show others my activity</strong>
-                <small>Friends can see recently watched movies and episodes.</small>
-              </span>
-            </label>
-            <label class="toggle-row">
-              <input id="settings-show-taste" type="checkbox" />
-              <span>
-                <strong>Show others my taste</strong>
-                <small>Friends can see your movie, series, and music taste notes.</small>
-              </span>
-            </label>
-            <label id="settings-ai-taste-row" class="settings-field hidden">
-              <span>
-                <strong>Movie and series taste</strong>
-                <small>Used by AI recommendations for movie and series picks.</small>
-              </span>
-              <textarea id="settings-movie-taste" maxlength="6000" placeholder="What you like, avoid, moods, pacing, favorite eras..."></textarea>
-              <span>
-                <strong>Music taste</strong>
-                <small>Used by AI recommendations for music picks.</small>
-              </span>
-              <textarea id="settings-music-taste" maxlength="6000" placeholder="Artists, albums, genres, moods, eras, energy, things to avoid..."></textarea>
-              <button id="settings-save-taste" type="button"><i data-lucide="sparkles"></i><span>Save taste</span></button>
-            </label>
-            <p id="settings-status" class="subtitle-search-state"></p>
-          </section>
-          <section class="dashboard-section settings-panel metadata-cleanup-panel" data-admin-only="true">
-            <div class="section-heading">
-              <div>
-                <h3>Metadata cleanup</h3>
-                <p class="section-subtitle">Run AI cleanup across the current catalog and review every label result.</p>
+            </section>
+            <section class="dashboard-section settings-panel">
+              <div class="section-heading">
+                <h3>User settings</h3>
               </div>
-            </div>
-            <div class="metadata-cleanup-actions">
-              <button id="metadata-cleanup-run" type="button"><i data-lucide="wand-sparkles"></i><span>Run cleanup</span></button>
-              <p id="metadata-cleanup-status" class="subtitle-search-state"></p>
-            </div>
-            <div id="metadata-cleanup-progress" class="metadata-cleanup-progress hidden" aria-hidden="true"><span></span></div>
-            <div id="metadata-cleanup-log" class="metadata-cleanup-log" aria-live="polite"></div>
-          </section>
-          <section class="dashboard-section settings-panel">
-            <div class="section-heading">
-              <div>
-                <h3>API access</h3>
-                <p class="section-subtitle">Use bearer tokens for scripts, Swagger, and MCP clients.</p>
+              <label class="toggle-row">
+                <input id="settings-show-activity" type="checkbox" />
+                <span>
+                  <strong>Show others my activity</strong>
+                  <small>Friends can see recently watched movies and episodes.</small>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <input id="settings-show-taste" type="checkbox" />
+                <span>
+                  <strong>Show others my taste</strong>
+                  <small>Friends can see your movie, series, and music taste notes.</small>
+                </span>
+              </label>
+              <label class="settings-field settings-language-field">
+                <span>
+                  <strong>Language</strong>
+                  <small>Choose the interface language.</small>
+                </span>
+                <select id="settings-language" aria-label="Language" data-no-i18n></select>
+              </label>
+              <label id="settings-ai-taste-row" class="settings-field hidden">
+                <span>
+                  <strong>Movie and series taste</strong>
+                  <small>Used by AI recommendations for movie and series picks.</small>
+                </span>
+                <textarea id="settings-movie-taste" maxlength="6000" placeholder="What you like, avoid, moods, pacing, favorite eras..."></textarea>
+                <span>
+                  <strong>Music taste</strong>
+                  <small>Used by AI recommendations for music picks.</small>
+                </span>
+                <textarea id="settings-music-taste" maxlength="6000" placeholder="Artists, albums, genres, moods, eras, energy, things to avoid..."></textarea>
+                <button id="settings-save-taste" type="button"><i data-lucide="sparkles"></i><span>Save taste</span></button>
+              </label>
+              <p id="settings-status" class="subtitle-search-state"></p>
+            </section>
+          </div>
+          <div class="settings-column">
+            <section class="dashboard-section settings-panel metadata-cleanup-panel" data-admin-only="true">
+              <div class="section-heading">
+                <div>
+                  <h3>Metadata cleanup</h3>
+                  <p class="section-subtitle">Run AI cleanup across the current catalog and review every label result.</p>
+                </div>
               </div>
-              <a class="docs-link" href="/api/docs" target="_blank" rel="noopener"><i data-lucide="book-open"></i><span>Swagger</span></a>
-            </div>
-            <form id="api-token-form" class="inline-create api-token-form">
-              <input id="api-token-name" placeholder="Token name" maxlength="80" aria-label="Token name" />
-              <button type="submit"><i data-lucide="key-round"></i><span>Create token</span></button>
-            </form>
-            <div id="api-token-created" class="api-token-created hidden"></div>
-            <div id="api-token-list" class="social-list api-token-list"></div>
-            <div id="api-token-empty" class="empty compact-empty hidden">No API tokens yet.</div>
-          </section>
+              <div class="metadata-cleanup-actions">
+                <button id="metadata-cleanup-run" type="button"><i data-lucide="wand-sparkles"></i><span>Run cleanup</span></button>
+                <p id="metadata-cleanup-status" class="subtitle-search-state"></p>
+              </div>
+              <div id="metadata-cleanup-progress" class="metadata-cleanup-progress hidden" aria-hidden="true"><span></span></div>
+              <div id="metadata-cleanup-log" class="metadata-cleanup-log" aria-live="polite"></div>
+            </section>
+            <section class="dashboard-section settings-panel">
+              <div class="section-heading">
+                <div>
+                  <h3>API access</h3>
+                  <p class="section-subtitle">Use bearer tokens for scripts, Swagger, and MCP clients.</p>
+                </div>
+                <a class="docs-link" href="/api/docs" target="_blank" rel="noopener"><i data-lucide="book-open"></i><span>Swagger</span></a>
+              </div>
+              <form id="api-token-form" class="inline-create api-token-form">
+                <input id="api-token-name" placeholder="Token name" maxlength="80" aria-label="Token name" />
+                <button type="submit"><i data-lucide="key-round"></i><span>Create token</span></button>
+              </form>
+              <div id="api-token-created" class="api-token-created hidden"></div>
+              <div id="api-token-list" class="social-list api-token-list"></div>
+              <div id="api-token-empty" class="empty compact-empty hidden">No API tokens yet.</div>
+            </section>
+          </div>
         </section>
 
         <section id="feedback-view" class="metrics-view hidden">
@@ -525,7 +536,10 @@
               <h3 id="player-title"></h3>
               <p id="player-meta"></p>
             </div>
-            <button id="close-player" class="icon-button" aria-label="Close"><i data-lucide="x"></i></button>
+            <div class="player-heading-actions">
+              <div id="player-action-menu"></div>
+              <button id="close-player" class="icon-button" aria-label="Close"><i data-lucide="x"></i></button>
+            </div>
           </div>
           <div id="player-stage" class="player-stage">
             <video id="video-player" playsinline class="hidden"></video>

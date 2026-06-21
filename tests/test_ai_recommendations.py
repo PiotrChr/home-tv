@@ -584,6 +584,63 @@ def test_ai_label_cleanup_refreshes_missing_synopsis_and_art_after_clean_label(m
         conn.close()
 
 
+def test_ai_label_cleanup_replaces_generated_video_art(monkeypatch, tmp_path) -> None:
+    conn = memory_db()
+    movie_id = add_movie(conn, "Generated Frame Movie", 2025)
+    generated_art = tmp_path / f"{movie_id}-thumb.jpg"
+    generated_art.write_bytes(b"generated")
+    conn.execute(
+        "UPDATE media SET art_path = ?, art_source = ? WHERE id = ?",
+        (str(generated_art), "generated", movie_id),
+    )
+    conn.commit()
+    original_ai = set_ai_settings(True)
+    metadata_calls: list[int] = []
+
+    def fake_label_batch(_items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "items": [
+                {
+                    "id": movie_id,
+                    "status": "clean",
+                    "confidence": 0.97,
+                    "title": "Generated Frame Movie",
+                    "year": 2025,
+                }
+            ]
+        }
+
+    def fake_metadata(item: dict[str, Any]) -> dict[str, Any]:
+        metadata_calls.append(int(item["id"]))
+        return {"poster_url": "https://image.example.test/proper-poster.jpg"}
+
+    def fake_download(download_conn, media_id: int, image_url: str) -> bool:
+        assert media_id == movie_id
+        assert image_url.endswith("proper-poster.jpg")
+        art_path = tmp_path / f"{media_id}.jpg"
+        art_path.write_bytes(b"proper")
+        download_conn.execute(
+            "UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?",
+            (str(art_path), "remote", app_module.utcnow(), media_id),
+        )
+        return True
+
+    monkeypatch.setattr(app_module, "request_ai_label_batch", fake_label_batch)
+    monkeypatch.setattr(app_module, "fetch_tmdb_clean_metadata", fake_metadata)
+    monkeypatch.setattr(app_module, "download_remote_art", fake_download)
+    try:
+        result = app_module.run_ai_label_cleanup(conn)
+        movie = conn.execute("SELECT * FROM media WHERE id = ?", (movie_id,)).fetchone()
+        assert result["ai_label_artwork"] == 1
+        assert metadata_calls == [movie_id]
+        assert movie["art_path"].endswith(".jpg")
+        assert not movie["art_path"].endswith("-thumb.jpg")
+        assert movie["art_source"] == "remote"
+    finally:
+        restore_ai_settings(original_ai)
+        conn.close()
+
+
 def test_ai_label_cleanup_fetches_music_album_cover_after_clean_label(monkeypatch, tmp_path) -> None:
     conn = memory_db()
     noisy_album = "Ultimate Bach The Essential Masterpieces Box Set (2006) {FLAC}"

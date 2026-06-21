@@ -65,6 +65,7 @@ from .transcode import HlsManager
 SESSION_COOKIE = "home_tv_session"
 STATIC_DIR = Path(__file__).parent / "static"
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+GENERATED_ART_SOURCE = "generated"
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
 AVATAR_MIME_EXTENSIONS = {
     "image/jpeg": ".jpg",
@@ -119,6 +120,7 @@ METADATA_CLEANUP_JOB_LOCK = threading.Lock()
 METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
 AI_LABEL_BATCH_SIZE = 128
 TASTE_DESCRIPTION_MAX_LENGTH = 6000
+SUPPORTED_UI_LANGUAGES = {"en", "pl", "de", "fr", "it", "es", "zh", "ja"}
 AI_LABEL_NOISE_RE = re.compile(
     r"\b(?:"
     r"yts(?:[._-]?(?:am|mx))?|rarbg|eztv|ettv|pmedia|publichd|ctrlhd|sparks|fleet|cakes|ntb|evo|"
@@ -199,6 +201,7 @@ class MediaTagsRequest(BaseModel):
 class UserSettingsRequest(BaseModel):
     show_activity: bool | None = None
     show_taste: bool | None = None
+    language: str | None = Field(default=None, max_length=8)
     movie_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
     music_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
 
@@ -497,6 +500,7 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "show_activity": bool(data.get("show_activity")),
         "show_taste": bool(data.get("show_taste")),
+        "language": data.get("language") if data.get("language") in SUPPORTED_UI_LANGUAGES else "en",
         "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
         "movie_taste_description": data.get("movie_taste_description") or "",
         "music_taste_description": data.get("music_taste_description") or "",
@@ -2598,9 +2602,19 @@ def clean_remote_metadata_text(value: Any, max_length: int = 5000) -> str | None
     return text[:max_length] or None
 
 
+def media_art_is_generated(item: dict[str, Any]) -> bool:
+    source = str(item.get("art_source") or "").strip().lower()
+    if source == GENERATED_ART_SOURCE:
+        return True
+    if source:
+        return False
+    art_path = str(item.get("art_path") or "").strip()
+    return bool(art_path and re.search(r"-thumb\.(?:jpe?g|png|webp)$", Path(art_path).name, flags=re.I))
+
+
 def media_has_existing_art(item: dict[str, Any]) -> bool:
     existing = item.get("art_path")
-    return bool(existing and Path(str(existing)).exists())
+    return bool(existing and Path(str(existing)).exists() and not media_art_is_generated(item))
 
 
 def tmdb_image_url(path: Any) -> str | None:
@@ -2764,7 +2778,10 @@ def download_remote_art(conn: sqlite3.Connection, media_id: int, image_url: str)
     for stale in settings.art_dir.glob(f"{media_id}-thumb.*"):
         stale.unlink(missing_ok=True)
     destination.write_bytes(body)
-    conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (str(destination), utcnow(), media_id))
+    conn.execute(
+        "UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?",
+        (str(destination), "remote", utcnow(), media_id),
+    )
     return True
 
 
@@ -2774,7 +2791,7 @@ def attach_existing_album_art(conn: sqlite3.Connection, item: dict[str, Any], me
         return False
     rows = conn.execute(
         """
-        SELECT id, art_path
+        SELECT id, art_path, art_source
           FROM media
          WHERE kind = 'music'
            AND album_id = ?
@@ -2791,7 +2808,11 @@ def attach_existing_album_art(conn: sqlite3.Connection, item: dict[str, Any], me
         if not art_path or not Path(art_path).exists():
             continue
         now = utcnow()
-        conn.execute("UPDATE media SET art_path = ?, updated_at = ? WHERE id = ?", (art_path, now, media_id))
+        art_source = str(row["art_source"] or "").strip() or "propagated"
+        conn.execute(
+            "UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?",
+            (art_path, art_source, now, media_id),
+        )
         conn.execute(
             "UPDATE albums SET art_media_id = COALESCE(art_media_id, ?), updated_at = ? WHERE id = ?",
             (media_id, now, album_id),
@@ -3729,6 +3750,12 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     if payload.show_taste is not None:
         updates.append("show_taste = ?")
         values.append(int(payload.show_taste))
+    if payload.language is not None:
+        language = payload.language.strip().lower()
+        if language not in SUPPORTED_UI_LANGUAGES:
+            raise HTTPException(status_code=400, detail="Unsupported language")
+        updates.append("language = ?")
+        values.append(language)
     if payload.movie_taste_description is not None:
         updates.append("movie_taste_description = ?")
         values.append(payload.movie_taste_description.strip()[:TASTE_DESCRIPTION_MAX_LENGTH])
@@ -6087,7 +6114,7 @@ def download_media(media_id: int, user: User, conn: Db) -> Response:
 
 @app.get("/api/media/{media_id}/art")
 def media_art(media_id: int, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path, kind, art_path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
+    row = conn.execute("SELECT path, kind, art_path, art_source, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     if row["art_path"]:
@@ -6098,6 +6125,11 @@ def media_art(media_id: int, user: User, conn: Db) -> Response:
     if not art_path.exists() and settings.generate_art and row["kind"] != "music":
         _generate_art(Path(row["path"]), art_path, row["duration_seconds"])
     if art_path.exists():
+        conn.execute(
+            "UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?",
+            (str(art_path), GENERATED_ART_SOURCE, utcnow(), media_id),
+        )
+        conn.commit()
         return FileResponse(art_path, media_type="image/jpeg")
     return PlainTextResponse("", status_code=204)
 
