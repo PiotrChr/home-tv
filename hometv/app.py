@@ -4541,6 +4541,8 @@ def publish_staged_catalog(
             path_to_live_media_ids: dict[str, int] = {}
             for row in media_rows:
                 item = media_item_to_dict(row) or {}
+                item.pop("id", None)
+                item.pop("album_id", None)
                 live_row = live_conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
                 if live_row and str(live_row["updated_at"] or "") > started_at:
                     live_item = media_item_to_dict(live_row) or {}

@@ -618,6 +618,55 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
             app_module.SCAN_JOBS.clear()
 
 
+def test_publish_staged_catalog_rekeys_music_album_ids(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+    )
+    init_db(test_settings)
+    stage_path = tmp_path / "stage.sqlite"
+    with connect(stage_path) as stage_conn:
+        stage_conn.executescript(SCHEMA)
+        media_id = upsert_media(
+            stage_conn,
+            {
+                "path": "/music/Bach/Ultimate Bach/01.flac",
+                "title": "Andante",
+                "sort_title": "bach ultimate bach andante",
+                "kind": "music",
+                "library": "Music",
+                "container": "flac",
+                "mime_type": "audio/flac",
+                "size_bytes": 10,
+                "artist": "Johann Sebastian Bach",
+                "album": "Ultimate Bach",
+                "year": 2006,
+                "source": "scan",
+            },
+        )
+        stage_album_id = stage_conn.execute("SELECT album_id FROM media WHERE id = ?", (media_id,)).fetchone()["album_id"]
+        assert stage_album_id
+        stage_conn.commit()
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    result = app_module.publish_staged_catalog(stage_path, set(), app_module.utcnow())
+
+    with connect(test_settings.db_path) as conn:
+        row = conn.execute("SELECT id, album_id FROM media WHERE path = ?", ("/music/Bach/Ultimate Bach/01.flac",)).fetchone()
+        assert row is not None
+        assert row["album_id"]
+        album = conn.execute("SELECT art_media_id FROM albums WHERE id = ?", (row["album_id"],)).fetchone()
+        assert album is not None
+        if album["art_media_id"] is not None:
+            assert int(album["art_media_id"]) == int(row["id"])
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert result["published"] == 1
+
+
 def test_admin_metrics_include_catalog_and_activity_counts() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
