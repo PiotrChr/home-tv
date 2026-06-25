@@ -6286,6 +6286,7 @@ def start_hls(
     user: User,
     conn: Db,
     audio_track: int = Query(0, ge=0, le=64),
+    start_seconds: int = Query(0, ge=0),
 ) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
@@ -6303,21 +6304,36 @@ def start_hls(
             conn.commit()
     if tracks and audio_track >= len(tracks):
         raise HTTPException(status_code=400, detail="Audio track not found")
-    result = hls.start(media_id, Path(row["path"]), audio_track)
-    result["manifest"] = hls_manifest_filename(audio_track)
+    result = hls.start(media_id, Path(row["path"]), audio_track, start_seconds)
+    result["manifest"] = hls_manifest_filename(audio_track, start_seconds)
     return result
 
 
-def hls_manifest_filename(audio_track: int) -> str:
+def hls_manifest_filename(audio_track: int, start_seconds: int = 0) -> str:
     audio_track = max(0, int(audio_track or 0))
-    return "index.m3u8" if audio_track == 0 else f"audio-{audio_track}/index.m3u8"
+    start_seconds = max(0, int(start_seconds or 0))
+    parts: list[str] = []
+    if audio_track > 0:
+        parts.append(f"audio-{audio_track}")
+    if start_seconds > 0:
+        parts.append(f"from-{start_seconds}")
+    parts.append("index.m3u8")
+    return "/".join(parts)
 
 
-def parse_hls_filename(filename: str) -> tuple[int, str]:
-    match = re.match(r"^audio-(\d+)/(.*)$", filename)
-    if not match:
-        return 0, filename
-    return int(match.group(1)), match.group(2)
+def parse_hls_filename(filename: str) -> tuple[int, int, str]:
+    audio_track = 0
+    start_seconds = 0
+    remainder = filename
+    audio_match = re.match(r"^audio-(\d+)/(.*)$", remainder)
+    if audio_match:
+        audio_track = int(audio_match.group(1))
+        remainder = audio_match.group(2)
+    start_match = re.match(r"^from-(\d+)/(.*)$", remainder)
+    if start_match:
+        start_seconds = int(start_match.group(1))
+        remainder = start_match.group(2)
+    return audio_track, start_seconds, remainder
 
 
 @app.get("/api/media/{media_id}/hls/{filename:path}")
@@ -6325,16 +6341,16 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
     row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
-    audio_track, asset_filename = parse_hls_filename(filename)
-    root = hls.job_dir(media_id, audio_track).resolve()
+    audio_track, start_seconds, asset_filename = parse_hls_filename(filename)
+    root = hls.job_dir(media_id, audio_track, start_seconds).resolve()
     target = (root / asset_filename).resolve()
     try:
         target.relative_to(root)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid HLS path")
     if asset_filename == "index.m3u8" and not target.exists():
-        hls.start(media_id, Path(row["path"]), audio_track)
-        hls.wait_for_manifest(media_id, audio_track)
+        hls.start(media_id, Path(row["path"]), audio_track, start_seconds)
+        hls.wait_for_manifest(media_id, audio_track, start_seconds)
     if not target.exists():
         raise HTTPException(status_code=404, detail="HLS asset not ready")
     media_type = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"

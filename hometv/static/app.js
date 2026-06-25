@@ -77,6 +77,9 @@ const state = {
   loadingTasks: [],
   selectedProgress: null,
   hls: null,
+  hlsStartOffsetSeconds: 0,
+  hlsSeekTimer: null,
+  pendingSeekPositionSeconds: null,
   lastProgressSentAt: 0,
   playbackStarted: false,
   playerOpen: false,
@@ -1336,6 +1339,7 @@ function bindEvents() {
   el("player-dialog").addEventListener("click", (event) => {
     if (event.target === el("player-dialog")) minimizePlayer();
   });
+  bindPlaybackControlClickIsolation();
   el("mini-player-restore").addEventListener("click", restorePlayerFromMini);
   el("mini-player-restore-control").addEventListener("click", restorePlayerFromMini);
   el("mini-player-stage").addEventListener("click", restorePlayerFromMini);
@@ -1440,6 +1444,19 @@ function bindEvents() {
   });
   document.addEventListener("fullscreenchange", handleFullscreenChange);
   document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+}
+
+function bindPlaybackControlClickIsolation() {
+  [
+    el("custom-player-bar"),
+    document.querySelector("#player-dialog .player-actions"),
+    document.querySelector("#player-dialog .player-heading-actions"),
+    document.querySelector("#player-dialog .details-panel"),
+  ].filter(Boolean).forEach((node) => {
+    ["click", "dblclick"].forEach((eventName) => {
+      node.addEventListener(eventName, (event) => event.stopPropagation());
+    });
+  });
 }
 
 function setAuthMode(mode) {
@@ -6659,7 +6676,10 @@ async function saveSelectedTags() {
 
 function startDirectPlayback() {
   if (!state.selected) return;
+  clearHlsSeekTimer();
   destroyHls();
+  state.hlsStartOffsetSeconds = 0;
+  state.pendingSeekPositionSeconds = null;
   state.playbackMode = "direct";
   const src = `/api/media/${state.selected.id}/stream`;
   if (state.selected.kind === "music") {
@@ -6685,24 +6705,34 @@ function startPreferredPlayback() {
     startDirectPlayback();
     return;
   }
-  startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex() }).catch(() => startDirectPlayback());
+  const resumePosition = state.startFreshPlayback ? 0 : Number(state.selectedProgress?.position_seconds || 0);
+  startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: resumePosition }).catch(() => startDirectPlayback());
 }
 
 async function startHlsPlayback(options = {}) {
   if (!state.selected || state.selected.kind === "music") return;
+  clearHlsSeekTimer();
   const current = currentPlayerElement();
   const audioTrackIndex = Number(options.audioTrackIndex ?? selectedAudioTrackIndex() ?? 0);
   const position = Number.isFinite(options.positionSeconds)
     ? Number(options.positionSeconds)
-    : current && Number.isFinite(current.currentTime)
-      ? Number(current.currentTime || 0)
+    : current && Number.isFinite(current.currentTime) && state.playbackMode === "hls"
+      ? currentPlaybackPositionSeconds(current)
       : Number(state.selectedProgress?.position_seconds || 0);
+  const startSeconds = Math.max(0, Math.floor(position));
   const shouldAutoplay = options.autoplay !== false;
-  const result = await api(`/api/media/${state.selected.id}/hls/start?audio_track=${audioTrackIndex}`, { method: "POST" });
-  const manifest = `/api/media/${state.selected.id}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex)}`;
+  const params = new URLSearchParams({
+    audio_track: String(audioTrackIndex),
+    start_seconds: String(startSeconds),
+  });
+  const result = await api(`/api/media/${state.selected.id}/hls/start?${params.toString()}`, { method: "POST" });
+  const manifestStartSeconds = Number(result.start_seconds ?? startSeconds);
+  const manifest = `/api/media/${state.selected.id}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds)}`;
   const video = el("video-player");
   destroyHls();
   state.playbackMode = "hls";
+  state.hlsStartOffsetSeconds = manifestStartSeconds;
+  state.pendingSeekPositionSeconds = null;
   state.selectedAudioTrackIndex = audioTrackIndex;
   state.selectedProgress = { ...(state.selectedProgress || {}), position_seconds: position, completed: false };
   if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -6712,6 +6742,8 @@ async function startHlsPlayback(options = {}) {
     state.hls.loadSource(manifest);
     state.hls.attachMedia(video);
   } else {
+    state.playbackMode = "direct";
+    state.hlsStartOffsetSeconds = 0;
     video.src = `/api/media/${state.selected.id}/stream`;
   }
   video.volume = Number(el("bar-volume").value || 1);
@@ -6722,9 +6754,14 @@ async function startHlsPlayback(options = {}) {
   if (shouldAutoplay) video.play().catch(() => {});
 }
 
-function hlsManifestFilename(audioTrackIndex) {
+function hlsManifestFilename(audioTrackIndex, startSeconds = 0) {
   const index = Math.max(0, Number(audioTrackIndex || 0));
-  return index > 0 ? `audio-${index}/index.m3u8` : "index.m3u8";
+  const start = Math.max(0, Math.floor(Number(startSeconds || 0)));
+  const parts = [];
+  if (index > 0) parts.push(`audio-${index}`);
+  if (start > 0) parts.push(`from-${start}`);
+  parts.push("index.m3u8");
+  return parts.join("/");
 }
 
 function bindPlaybackProgress(player) {
@@ -6732,16 +6769,17 @@ function bindPlaybackProgress(player) {
     if (player === el("video-player")) {
       const applied = applyNativeAudioTrack(player);
       if (!applied && state.playbackMode === "direct" && selectedAudioTrackIndex() > 0) {
-        const position = Number(player.currentTime || state.selectedProgress?.position_seconds || 0);
+        const position = currentPlaybackPositionSeconds(player);
         const shouldAutoplay = !player.paused;
         startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: position, autoplay: shouldAutoplay }).catch(() => {});
         return;
       }
     }
     const position = Number(state.selectedProgress?.position_seconds || 0);
-    const duration = Number(player.duration || state.selectedProgress?.duration_seconds || 0);
-    if (!state.startFreshPlayback && !state.selectedProgress?.completed && position > 20 && (!duration || position < duration - 20)) {
-      player.currentTime = position;
+    const relativePosition = Math.max(0, position - hlsStartOffsetSeconds());
+    const duration = playerDurationSeconds(player);
+    if (!state.startFreshPlayback && !state.selectedProgress?.completed && relativePosition > 20 && (!duration || position < duration - 20)) {
+      player.currentTime = relativePosition;
     }
     state.startFreshPlayback = false;
     savePlaybackProgress("start", player);
@@ -6790,8 +6828,8 @@ function savePlaybackProgress(eventName, player) {
 
 function playbackProgressBody(eventName, player) {
   return {
-    position_seconds: Math.max(0, player.currentTime || 0),
-    duration_seconds: Number.isFinite(player.duration) ? player.duration : state.selected.duration_seconds,
+    position_seconds: currentPlaybackPositionSeconds(player),
+    duration_seconds: playerDurationSeconds(player),
     event: eventName,
     completed: eventName === "ended",
   };
@@ -6804,6 +6842,44 @@ function sendPlaybackBeacon(eventName) {
   const body = playbackProgressBody(eventName, player);
   const blob = new Blob([JSON.stringify(body)], { type: "application/json" });
   navigator.sendBeacon(`/api/media/${state.selected.id}/progress`, blob);
+}
+
+function hlsStartOffsetSeconds() {
+  return state.playbackMode === "hls" ? Number(state.hlsStartOffsetSeconds || 0) : 0;
+}
+
+function currentPlaybackPositionSeconds(player) {
+  if (!player) return 0;
+  return Math.max(0, Number(player.currentTime || 0) + hlsStartOffsetSeconds());
+}
+
+function playbackDisplayPositionSeconds(player) {
+  if (Number.isFinite(state.pendingSeekPositionSeconds)) return Math.max(0, Number(state.pendingSeekPositionSeconds));
+  return currentPlaybackPositionSeconds(player);
+}
+
+function playerDurationSeconds(player) {
+  if (state.playbackMode === "hls") {
+    const total = Number(state.selected?.duration_seconds || state.selectedProgress?.duration_seconds || 0);
+    if (total) return total;
+    return Number.isFinite(player?.duration) ? Number(player.duration) + hlsStartOffsetSeconds() : 0;
+  }
+  return Number.isFinite(player?.duration) ? Number(player.duration) : Number(state.selected?.duration_seconds || state.selectedProgress?.duration_seconds || 0);
+}
+
+function clearHlsSeekTimer() {
+  if (!state.hlsSeekTimer) return;
+  window.clearTimeout(state.hlsSeekTimer);
+  state.hlsSeekTimer = null;
+}
+
+function scheduleHlsSeek(positionSeconds, autoplay) {
+  clearHlsSeekTimer();
+  state.hlsSeekTimer = window.setTimeout(() => {
+    state.hlsSeekTimer = null;
+    const position = Number.isFinite(state.pendingSeekPositionSeconds) ? Number(state.pendingSeekPositionSeconds) : positionSeconds;
+    startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: position, autoplay }).catch(() => {});
+  }, 220);
 }
 
 function currentPlayerElement() {
@@ -6863,8 +6939,8 @@ function updateMiniPlayer() {
   const icon = player && !player.paused ? "pause" : "play";
   button.innerHTML = `<i data-lucide="${icon}"></i>`;
   if (state.selected) {
-    const duration = player && Number.isFinite(player.duration) ? player.duration : Number(state.selected.duration_seconds || 0);
-    const position = player ? Number(player.currentTime || 0) : 0;
+    const duration = player ? playerDurationSeconds(player) : Number(state.selected.duration_seconds || 0);
+    const position = player ? currentPlaybackPositionSeconds(player) : 0;
     const progress = duration ? `${formatDuration(position)} / ${formatDuration(duration)}` : metaLine(state.selected);
     el("mini-player-meta").textContent = progress;
   }
@@ -6982,7 +7058,7 @@ async function handleAudioTrackChange(event) {
   state.selectedAudioTrackIndex = Number(event.target.value || 0);
   renderAudioTrackSelector(state.selected);
   const player = currentPlayerElement();
-  const position = player && Number.isFinite(player.currentTime) ? player.currentTime : Number(state.selectedProgress?.position_seconds || 0);
+  const position = player && Number.isFinite(player.currentTime) ? currentPlaybackPositionSeconds(player) : Number(state.selectedProgress?.position_seconds || 0);
   const shouldAutoplay = player ? !player.paused : true;
   if (applyNativeAudioTrack(player)) return;
   await startHlsPlayback({ audioTrackIndex: state.selectedAudioTrackIndex, positionSeconds: position, autoplay: shouldAutoplay });
@@ -7011,8 +7087,8 @@ function updateCustomPlayerBar() {
     icons();
     return;
   }
-  const total = Number.isFinite(player.duration) ? player.duration : Number(state.selected?.duration_seconds || 0);
-  const position = Number(player.currentTime || 0);
+  const total = playerDurationSeconds(player);
+  const position = playbackDisplayPositionSeconds(player);
   current.textContent = formatDuration(position);
   duration.textContent = total ? formatDuration(total) : "0:00";
   if (!state.seekingPlayback) {
@@ -7036,8 +7112,14 @@ function toggleCurrentPlayback() {
 function seekRelative(deltaSeconds) {
   const player = currentPlayerElement();
   if (!player) return;
-  const duration = Number.isFinite(player.duration) ? player.duration : Number(state.selected?.duration_seconds || 0);
-  const next = Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, Number(player.currentTime || 0) + deltaSeconds));
+  const duration = playerDurationSeconds(player);
+  const next = Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, currentPlaybackPositionSeconds(player) + deltaSeconds));
+  if (state.playbackMode === "hls") {
+    state.pendingSeekPositionSeconds = next;
+    updateCustomPlayerBar();
+    startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: next, autoplay: !player.paused }).catch(() => {});
+    return;
+  }
   player.currentTime = next;
   updateCustomPlayerBar();
   savePlaybackProgress("progress", player);
@@ -7046,13 +7128,19 @@ function seekRelative(deltaSeconds) {
 function handleSeekInput(event) {
   const player = currentPlayerElement();
   if (!player) return;
-  const duration = Number.isFinite(player.duration) ? player.duration : Number(state.selected?.duration_seconds || 0);
+  const duration = playerDurationSeconds(player);
   if (!duration) return;
   state.seekingPlayback = true;
-  player.currentTime = (Number(event.target.value || 0) / 1000) * duration;
+  const next = (Number(event.target.value || 0) / 1000) * duration;
+  if (state.playbackMode === "hls") {
+    state.pendingSeekPositionSeconds = next;
+    scheduleHlsSeek(next, !player.paused);
+  } else {
+    player.currentTime = next;
+  }
   state.seekingPlayback = false;
   updateCustomPlayerBar();
-  savePlaybackProgress("progress", player);
+  if (state.playbackMode !== "hls") savePlaybackProgress("progress", player);
 }
 
 function setPlayerVolume(value) {
@@ -7477,6 +7565,7 @@ function updatePlaybackQueueControls() {
 }
 
 function destroyHls() {
+  clearHlsSeekTimer();
   if (state.hls) {
     state.hls.destroy();
     state.hls = null;
@@ -7975,6 +8064,8 @@ async function closePlayer() {
   clearFullscreenControlsTimer();
   await savePlaybackProgress("stop", player);
   destroyHls();
+  state.hlsStartOffsetSeconds = 0;
+  state.pendingSeekPositionSeconds = null;
   el("video-player").onpause = null;
   el("audio-player").onpause = null;
   el("video-player").pause();
