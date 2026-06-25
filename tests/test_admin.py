@@ -480,6 +480,8 @@ def test_metadata_cleanup_batch_endpoint_reports_missing_ids_and_errors(tmp_path
         assert response.status_code == 200
         body = response.json()
         assert body["status"] == "error"
+        assert body["error_code"] == "TimeoutError"
+        assert "provider read timed out" in body["error_message"]
         assert body["found"] == 1
         assert body["missing_ids"] == [9999]
         assert body["summary"]["ai_label_errors"] == 1

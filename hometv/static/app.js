@@ -946,6 +946,8 @@ function mediaIdsFromItems(items) {
 function mergeCleanupResults(results) {
   const merged = {
     status: results.some((result) => result.status === "error") ? "error" : "ok",
+    error_code: "",
+    error_message: "",
     requested: 0,
     found: 0,
     missing_ids: [],
@@ -956,6 +958,8 @@ function mergeCleanupResults(results) {
     items: [],
   };
   for (const result of results) {
+    if (!merged.error_code && result.error_code) merged.error_code = result.error_code;
+    if (!merged.error_message && result.error_message) merged.error_message = result.error_message;
     merged.requested += Number(result.requested || 0);
     merged.found += Number(result.found || 0);
     merged.elapsed_ms += Number(result.elapsed_ms || 0);
@@ -966,6 +970,9 @@ function mergeCleanupResults(results) {
       merged.summary[key] = Number(merged.summary[key] || 0) + Number(value || 0);
     }
   }
+  const firstError = merged.log.find((entry) => entry?.status === "error");
+  if (!merged.error_code && firstError?.error_type) merged.error_code = firstError.error_type;
+  if (!merged.error_message && firstError?.message) merged.error_message = firstError.message;
   return merged;
 }
 
@@ -1045,6 +1052,15 @@ async function processMetadataCleanupQueue() {
       try {
         await task.onStart?.();
         const result = await executeCleanupMediaIds(task.ids, { batchSize: task.batchSize });
+        const cleanupError = cleanupResultError(result);
+        if (cleanupError) {
+          await task.onError?.(cleanupError);
+          task.toast?.update("Cleanup failed", `${task.label}: ${cleanupResultDetail(result)} · ${cleanupError.message}`);
+          task.toast?.setProgress(false);
+          window.setTimeout(() => task.toast?.remove(), 12000);
+          task.resolve(result);
+          continue;
+        }
         await task.onComplete?.(result);
         const errors = Number(result?.summary?.ai_label_errors || 0);
         task.toast?.update(errors ? "Cleanup had errors" : "Cleanup complete", `${task.label}: ${cleanupResultDetail(result)}`);
@@ -1053,7 +1069,7 @@ async function processMetadataCleanupQueue() {
         task.resolve(result);
       } catch (error) {
         await task.onError?.(error);
-        task.toast?.update("Cleanup failed", `${task.label}: ${error.message}`);
+        task.toast?.update("Cleanup failed", `${task.label}: ${cleanupExceptionDetail(error)}`);
         task.toast?.setProgress(false);
         window.setTimeout(() => task.toast?.remove(), 9000);
         task.resolve(null);
@@ -1074,16 +1090,50 @@ function cleanupResultDetail(result) {
   const changed = Number(summary.ai_label_changes || 0);
   const cleaned = Number(summary.ai_labels || 0);
   const errors = Number(summary.ai_label_errors || 0);
+  const uncertain = Number(summary.ai_label_uncertain || 0);
   const artwork = Number(summary.ai_label_artwork || 0);
   const metadata = Number(summary.ai_label_metadata || 0);
   const albumRepairs = Number(summary.album_repairs || 0);
   const parts = [`${formatNumber(total)} checked`, `${formatNumber(changed)} changed`];
   if (cleaned) parts.push(`${formatNumber(cleaned)} clean`);
+  if (uncertain) parts.push(`${formatNumber(uncertain)} uncertain`);
   if (metadata) parts.push(`${pluralize(metadata, "synopsis", "synopses")} refreshed`);
   if (artwork) parts.push(`${pluralize(artwork, "artwork item")} fetched`);
   if (albumRepairs) parts.push(`${pluralize(albumRepairs, "album split")} merged`);
   if (errors) parts.push(`${pluralize(errors, "batch")} failed`);
   return parts.join(" · ");
+}
+
+function cleanupResultError(result) {
+  const errors = Number(result?.summary?.ai_label_errors || 0);
+  if (result?.status !== "error" && !errors) return null;
+  const error = new Error(cleanupBackendErrorDetail(result));
+  error.name = result?.error_code || "CleanupBatchError";
+  error.cleanupResult = result;
+  return error;
+}
+
+function cleanupBackendErrorDetail(result) {
+  const firstError = (result?.log || []).find((entry) => entry?.status === "error") || {};
+  const code = result?.error_code || firstError.error_type || "CleanupBatchError";
+  const message = result?.error_message || firstError.message || "Cleanup batch failed";
+  const batch = firstError.batch ? `batch ${firstError.batch}` : "";
+  const ids = cleanupIdsPreview(firstError.ids || []);
+  return [code, message !== code ? message : "", batch, ids].filter(Boolean).join(" · ");
+}
+
+function cleanupIdsPreview(ids) {
+  const normalized = (ids || []).map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+  if (!normalized.length) return "";
+  const shown = normalized.slice(0, 6).join(", ");
+  const remaining = normalized.length - 6;
+  return `IDs ${shown}${remaining > 0 ? `, +${remaining} more` : ""}`;
+}
+
+function cleanupExceptionDetail(error) {
+  const code = error?.status ? `HTTP ${error.status}` : error?.name && error.name !== "Error" ? error.name : "";
+  const message = error?.message || "Request failed";
+  return [code, message].filter(Boolean).join(" · ");
 }
 
 async function cleanupMediaItem(item, options = {}) {
@@ -5686,7 +5736,7 @@ async function cleanupAlbum(album, options = {}) {
       },
     });
   } catch (error) {
-    showToast("Cleanup failed", error.message, 9000);
+    showToast("Cleanup failed", cleanupExceptionDetail(error), 9000);
     return null;
   }
 }
@@ -6144,7 +6194,7 @@ async function cleanupSeries(series, options = {}) {
       },
     });
   } catch (error) {
-    showToast("Cleanup failed", error.message, 9000);
+    showToast("Cleanup failed", cleanupExceptionDetail(error), 9000);
     return null;
   }
 }
@@ -6480,7 +6530,7 @@ async function openPlayer(id, options = {}) {
   updateCustomPlayerBar();
   await renderSubtitles();
   showPlayerDialog();
-  startDirectPlayback();
+  startPreferredPlayback();
   icons();
 }
 
@@ -6630,6 +6680,14 @@ function startDirectPlayback() {
   video.play().catch(() => {});
 }
 
+function startPreferredPlayback() {
+  if (!state.selected || state.selected.kind === "music" || !selectedAudioTrackNeedsHls(state.selected)) {
+    startDirectPlayback();
+    return;
+  }
+  startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex() }).catch(() => startDirectPlayback());
+}
+
 async function startHlsPlayback(options = {}) {
   if (!state.selected || state.selected.kind === "music") return;
   const current = currentPlayerElement();
@@ -6656,6 +6714,7 @@ async function startHlsPlayback(options = {}) {
   } else {
     video.src = `/api/media/${state.selected.id}/stream`;
   }
+  video.volume = Number(el("bar-volume").value || 1);
   attachTracks(video);
   bindPlaybackProgress(video);
   updateCustomPlayerBar();
@@ -6883,6 +6942,29 @@ function selectedAudioTrackIndex() {
   const wanted = Number(state.selectedAudioTrackIndex || 0);
   if (!tracks.length) return 0;
   return tracks.some((track, index) => Number(track?.index ?? index) === wanted) ? wanted : 0;
+}
+
+function selectedAudioTrack(item = state.selected) {
+  const tracks = mediaAudioTracks(item);
+  const wanted = selectedAudioTrackIndex();
+  return tracks.find((track, index) => Number(track?.index ?? index) === wanted) || tracks[0] || null;
+}
+
+function selectedAudioTrackNeedsHls(item = state.selected) {
+  const codec = String(selectedAudioTrack(item)?.codec || "").trim().toLowerCase();
+  if (!codec) return false;
+  return [
+    "ac3",
+    "eac3",
+    "dts",
+    "dca",
+    "truehd",
+    "mlp",
+    "flac",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_f32le",
+  ].includes(codec);
 }
 
 function applyNativeAudioTrack(player = el("video-player")) {

@@ -68,6 +68,7 @@ class Settings:
     ai_api_url: str = os.getenv("AI_API_URL", "")
     ai_api_key: str = os.getenv("AI_API_KEY", "")
     ai_api_model: str = os.getenv("AI_API_MODEL", "")
+    ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
 
     @property
     def db_path(self) -> Path:

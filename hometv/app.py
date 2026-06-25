@@ -1929,7 +1929,7 @@ def parse_ai_json(content: str) -> dict[str, Any]:
 
 
 async def request_ai_recommendation(messages: list[dict[str, str]]) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=35) as client:
+    async with httpx.AsyncClient(timeout=max(5, settings.ai_api_timeout_seconds)) as client:
         response = await client.post(
             ai_chat_completions_url(),
             headers={
@@ -3175,6 +3175,15 @@ def ai_label_error_log_entry(batch_index: int, batch: list[dict[str, Any]], exc:
     }
 
 
+def ai_label_error_response_fields(error_entry: dict[str, Any]) -> dict[str, Any]:
+    error_code = str(error_entry.get("error_type") or "CleanupBatchError")
+    message = str(error_entry.get("message") or "Cleanup batch failed")
+    return {
+        "error_code": error_code,
+        "error_message": message,
+    }
+
+
 def normalized_media_ids(media_ids: list[int]) -> list[int]:
     normalized: list[int] = []
     seen: set[int] = set()
@@ -3279,6 +3288,7 @@ def run_ai_label_cleanup_batch(
         error_entry = ai_label_error_log_entry(1, candidates, exc)
         return {
             "status": "error",
+            **ai_label_error_response_fields(error_entry),
             "requested": len(requested_ids),
             "found": len(candidates),
             "missing_ids": missing_ids,

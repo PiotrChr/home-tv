@@ -168,3 +168,5 @@ metadata/artwork.
   completion endpoint, bearer key, and model name. When all three are set,
   Home TV enables taste settings and AI recommendations for movies, series, and
   music, AI list creation, and admin metadata cleanup.
+- `AI_API_TIMEOUT_SECONDS`: optional AI chat completion timeout. Defaults to
+  `90`; increase it if metadata cleanup batches hit provider read timeouts.
