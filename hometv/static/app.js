@@ -78,6 +78,7 @@ const state = {
   selectedProgress: null,
   hls: null,
   hlsStartOffsetSeconds: 0,
+  hlsLoadToken: 0,
   hlsSeekTimer: null,
   pendingSeekPositionSeconds: null,
   lastProgressSentAt: 0,
@@ -1356,7 +1357,11 @@ function bindEvents() {
   el("bar-seek").addEventListener("input", handleSeekInput);
   el("audio-track-select").addEventListener("change", handleAudioTrackChange);
   el("direct-play").addEventListener("click", () => startDirectPlayback());
-  el("hls-play").addEventListener("click", () => startHlsPlayback());
+  el("hls-play").addEventListener("click", () => {
+    startHlsPlayback().catch((error) => {
+      showToast("Playback failed", error.message || "HLS playback could not be started.", 8000);
+    });
+  });
   el("music-prev").addEventListener("click", () => playPreviousMusicTrack());
   el("music-shuffle").addEventListener("click", toggleMusicShuffle);
   el("music-next").addEventListener("click", () => playNextMusicTrack());
@@ -6677,6 +6682,7 @@ async function saveSelectedTags() {
 function startDirectPlayback() {
   if (!state.selected) return;
   clearHlsSeekTimer();
+  state.hlsLoadToken += 1;
   destroyHls();
   state.hlsStartOffsetSeconds = 0;
   state.pendingSeekPositionSeconds = null;
@@ -6706,12 +6712,17 @@ function startPreferredPlayback() {
     return;
   }
   const resumePosition = state.startFreshPlayback ? 0 : Number(state.selectedProgress?.position_seconds || 0);
-  startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: resumePosition }).catch(() => startDirectPlayback());
+  startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: resumePosition }).catch((error) => {
+    showToast("Playback failed", error.message || "This title could not be transcoded for playback.", 8000);
+  });
 }
 
 async function startHlsPlayback(options = {}) {
   if (!state.selected || state.selected.kind === "music") return;
   clearHlsSeekTimer();
+  const mediaId = state.selected.id;
+  const loadToken = state.hlsLoadToken + 1;
+  state.hlsLoadToken = loadToken;
   const current = currentPlayerElement();
   const audioTrackIndex = Number(options.audioTrackIndex ?? selectedAudioTrackIndex() ?? 0);
   const position = Number.isFinite(options.positionSeconds)
@@ -6721,13 +6732,15 @@ async function startHlsPlayback(options = {}) {
       : Number(state.selectedProgress?.position_seconds || 0);
   const startSeconds = Math.max(0, Math.floor(position));
   const shouldAutoplay = options.autoplay !== false;
+  const requiresTranscode = selectedAudioTrackNeedsHls(state.selected);
   const params = new URLSearchParams({
     audio_track: String(audioTrackIndex),
     start_seconds: String(startSeconds),
   });
-  const result = await api(`/api/media/${state.selected.id}/hls/start?${params.toString()}`, { method: "POST" });
+  const result = await api(`/api/media/${mediaId}/hls/start?${params.toString()}`, { method: "POST" });
+  if (state.hlsLoadToken !== loadToken || state.selected?.id !== mediaId) return;
   const manifestStartSeconds = Number(result.start_seconds ?? startSeconds);
-  const manifest = `/api/media/${state.selected.id}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds)}`;
+  const manifest = `/api/media/${mediaId}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds)}`;
   const video = el("video-player");
   destroyHls();
   state.playbackMode = "hls";
@@ -6738,12 +6751,25 @@ async function startHlsPlayback(options = {}) {
   if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = manifest;
   } else if (window.Hls && window.Hls.isSupported()) {
-    state.hls = new window.Hls({ xhrSetup: (xhr) => { xhr.withCredentials = true; } });
+    state.hls = new window.Hls({
+      xhrSetup: (xhr) => { xhr.withCredentials = true; },
+      startPosition: 0,
+      lowLatencyMode: false,
+    });
+    state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      if (state.hlsLoadToken === loadToken && shouldAutoplay) video.play().catch(() => {});
+    });
+    state.hls.on(window.Hls.Events.ERROR, (_event, data) => {
+      if (data?.fatal) showToast("Playback failed", data.details || "HLS stream could not be loaded.", 8000);
+    });
     state.hls.loadSource(manifest);
     state.hls.attachMedia(video);
   } else {
     state.playbackMode = "direct";
     state.hlsStartOffsetSeconds = 0;
+    if (requiresTranscode) {
+      throw new Error("This audio track needs HLS transcoding, but HLS playback is not supported in this browser.");
+    }
     video.src = `/api/media/${state.selected.id}/stream`;
   }
   video.volume = Number(el("bar-volume").value || 1);
@@ -6751,7 +6777,7 @@ async function startHlsPlayback(options = {}) {
   bindPlaybackProgress(video);
   updateCustomPlayerBar();
   renderAudioTrackSelector(state.selected);
-  if (shouldAutoplay) video.play().catch(() => {});
+  if (shouldAutoplay && !state.hls) video.play().catch(() => {});
 }
 
 function hlsManifestFilename(audioTrackIndex, startSeconds = 0) {
