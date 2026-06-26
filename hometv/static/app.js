@@ -1356,7 +1356,13 @@ function bindEvents() {
   el("bar-volume").addEventListener("input", (event) => setPlayerVolume(Number(event.target.value)));
   el("bar-seek").addEventListener("input", handleSeekInput);
   el("audio-track-select").addEventListener("change", handleAudioTrackChange);
-  el("direct-play").addEventListener("click", () => startDirectPlayback());
+  el("direct-play").addEventListener("click", () => {
+    if (!directPlaybackSupported(state.selected)) {
+      showToast("Direct playback unavailable", "This title needs HLS transcoding for compatible playback.", 5200);
+      return;
+    }
+    startDirectPlayback();
+  });
   el("hls-play").addEventListener("click", () => {
     startHlsPlayback().catch((error) => {
       showToast("Playback failed", error.message || "HLS playback could not be started.", 8000);
@@ -6681,6 +6687,14 @@ async function saveSelectedTags() {
 
 function startDirectPlayback() {
   if (!state.selected) return;
+  if (!directPlaybackSupported(state.selected)) {
+    showToast("Direct playback unavailable", "This title needs HLS transcoding for compatible playback.", 5200);
+    const position = currentPlaybackPositionSeconds(currentPlayerElement());
+    startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: position }).catch((error) => {
+      showToast("Playback failed", error.message || "HLS playback could not be started.", 8000);
+    });
+    return;
+  }
   clearHlsSeekTimer();
   state.hlsLoadToken += 1;
   destroyHls();
@@ -6707,7 +6721,7 @@ function startDirectPlayback() {
 }
 
 function startPreferredPlayback() {
-  if (!state.selected || state.selected.kind === "music" || !selectedAudioTrackNeedsHls(state.selected)) {
+  if (!state.selected || directPlaybackSupported(state.selected)) {
     startDirectPlayback();
     return;
   }
@@ -7069,6 +7083,11 @@ function selectedAudioTrackNeedsHls(item = state.selected) {
   ].includes(codec);
 }
 
+function directPlaybackSupported(item = state.selected) {
+  if (!item || item.kind === "music") return true;
+  return !selectedAudioTrackNeedsHls(item);
+}
+
 function applyNativeAudioTrack(player = el("video-player")) {
   const tracks = player?.audioTracks;
   if (!tracks || typeof tracks.length !== "number" || tracks.length < 2) return false;
@@ -7110,6 +7129,7 @@ function updateCustomPlayerBar() {
     duration.textContent = "0:00";
     seek.value = "0";
     play.innerHTML = '<i data-lucide="play"></i>';
+    updatePlaybackModeControls();
     icons();
     return;
   }
@@ -7122,9 +7142,30 @@ function updateCustomPlayerBar() {
   }
   volume.value = String(player.volume);
   play.innerHTML = `<i data-lucide="${player.paused ? "play" : "pause"}"></i>`;
+  updatePlaybackModeControls();
   updateFullscreenButton();
   updateMiniPlayer();
   icons();
+}
+
+function updatePlaybackModeControls() {
+  const direct = el("direct-play");
+  const hls = el("hls-play");
+  const mode = el("bar-mode");
+  if (!direct || !hls || !mode) return;
+  const isMusic = state.selected?.kind === "music";
+  const hlsRequired = !isMusic && !directPlaybackSupported(state.selected);
+  const isDirect = !isMusic && state.playbackMode === "direct";
+  const isHls = !isMusic && state.playbackMode === "hls";
+  direct.disabled = hlsRequired;
+  direct.classList.toggle("active", isDirect);
+  hls.classList.toggle("active", isHls);
+  direct.setAttribute("aria-pressed", String(isDirect));
+  hls.setAttribute("aria-pressed", String(isHls));
+  direct.title = hlsRequired ? "Direct is unavailable for this codec" : "Direct";
+  hls.title = hlsRequired ? "HLS transcoding is required for this title" : "HLS";
+  mode.textContent = isMusic ? "Audio" : isHls ? "HLS" : "Direct";
+  mode.classList.toggle("hls", isHls);
 }
 
 function toggleCurrentPlayback() {

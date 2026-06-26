@@ -3709,6 +3709,49 @@ video {
   font-size: 12px;
 }
 
+.player-actions > button.active,
+.player-actions > button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+  background: rgba(82, 211, 153, 0.14);
+}
+
+.player-actions > button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.custom-player-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.custom-player-title-row strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playback-mode-badge {
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 7px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.playback-mode-badge.hls {
+  border-color: rgba(82, 211, 153, 0.55);
+  color: var(--accent);
+  background: rgba(82, 211, 153, 0.1);
+}
+
 .details-panel {
   border-left: 1px solid var(--line);
   padding: 16px;

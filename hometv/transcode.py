@@ -39,12 +39,43 @@ class HlsManager:
         except OSError:
             return False
 
-    def _discard_stale_manifest(self, manifest: Path, key: tuple[int, int, int]) -> None:
+    def _manifest_duration_seconds(self, manifest: Path) -> float:
+        try:
+            lines = manifest.read_text(errors="ignore").splitlines()
+        except OSError:
+            return 0.0
+        duration = 0.0
+        for line in lines:
+            if not line.startswith("#EXTINF:"):
+                continue
+            value = line.removeprefix("#EXTINF:").split(",", 1)[0]
+            try:
+                duration += float(value)
+            except ValueError:
+                continue
+        return duration
+
+    def _manifest_is_reusable(self, manifest: Path, start_seconds: int, expected_duration_seconds: float | None = None) -> bool:
+        if not manifest.exists() or not self._manifest_complete(manifest):
+            return False
+        if expected_duration_seconds is None or expected_duration_seconds <= 0:
+            return True
+        remaining = max(0.0, float(expected_duration_seconds) - float(start_seconds))
+        if remaining <= 15:
+            return True
+        return self._manifest_duration_seconds(manifest) >= remaining - 15
+
+    def _discard_stale_manifest(
+        self,
+        manifest: Path,
+        key: tuple[int, int, int],
+        expected_duration_seconds: float | None = None,
+    ) -> None:
         proc = self.processes.get(key)
         if proc and proc.poll() is None:
             return
         self.processes.pop(key, None)
-        if manifest.exists() and not self._manifest_complete(manifest):
+        if manifest.exists() and not self._manifest_is_reusable(manifest, key[2], expected_duration_seconds):
             for child in manifest.parent.iterdir():
                 if child.is_file() and (child.name == "index.m3u8" or child.name == "ffmpeg.log" or child.name.startswith("seg")):
                     child.unlink(missing_ok=True)
@@ -67,6 +98,7 @@ class HlsManager:
         source: Path,
         audio_track: int = 0,
         start_seconds: int = 0,
+        expected_duration_seconds: float | None = None,
     ) -> dict[str, str | int | bool]:
         audio_track = max(0, int(audio_track or 0))
         start_seconds = max(0, int(start_seconds or 0))
@@ -75,7 +107,7 @@ class HlsManager:
         job_dir.mkdir(parents=True, exist_ok=True)
         manifest = self.manifest_path(media_id, audio_track, start_seconds)
         self._stop_other_sessions(media_id, audio_track, key)
-        self._discard_stale_manifest(manifest, key)
+        self._discard_stale_manifest(manifest, key, expected_duration_seconds)
         job_dir.mkdir(parents=True, exist_ok=True)
         proc = self.processes.get(key)
         if proc and proc.poll() is None:
@@ -122,6 +154,12 @@ class HlsManager:
             "veryfast",
             "-crf",
             "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*6)",
             "-c:a",
             "aac",
             "-ac",
@@ -132,6 +170,8 @@ class HlsManager:
             "hls",
             "-hls_time",
             "6",
+            "-hls_flags",
+            "independent_segments+temp_file",
             "-hls_playlist_type",
             "event",
             "-hls_segment_filename",

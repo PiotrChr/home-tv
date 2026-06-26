@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from hometv.transcode import HlsManager
 
@@ -90,3 +95,94 @@ def test_hls_start_reuses_complete_manifest(tmp_path, monkeypatch) -> None:
 
     assert result["status"] == "ready"
     assert result["ready"] is True
+
+
+def test_hls_start_restarts_complete_but_short_manifest(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    manifest = manager.manifest_path(4, audio_track=0, start_seconds=0)
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        "\n".join(
+            [
+                "#EXTM3U",
+                "#EXT-X-TARGETDURATION:10",
+                "#EXTINF:10.0,",
+                "seg00000.ts",
+                "#EXT-X-ENDLIST",
+            ]
+        )
+    )
+    stale_segment = manifest.parent / "seg00000.ts"
+    stale_segment.write_bytes(b"partial")
+    spawned: list[FakeProcess] = []
+
+    def fake_popen(*args, **kwargs):
+        process = FakeProcess()
+        spawned.append(process)
+        return process
+
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", fake_popen)
+
+    result = manager.start(4, Path("/media/show.mkv"), expected_duration_seconds=600)
+
+    assert result["status"] == "started"
+    assert len(spawned) == 1
+    assert not stale_segment.exists()
+
+
+def test_hls_transcodes_10_bit_ac3_mkv_to_browser_safe_h264_aac(tmp_path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required")
+    source = tmp_path / "source.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-profile:v",
+            "high10",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "192k",
+            str(source),
+        ],
+        check=True,
+    )
+
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    result = manager.start(10, source, expected_duration_seconds=2)
+    assert result["status"] == "started"
+    proc = manager.processes[(10, 0, 0)]
+    assert proc.wait(timeout=30) == 0
+    segment = manager.job_dir(10).joinpath("seg00000.ts")
+    assert segment.exists()
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(segment)],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    streams = json.loads(probe.stdout)["streams"]
+    video = next(stream for stream in streams if stream["codec_type"] == "video")
+    audio = next(stream for stream in streams if stream["codec_type"] == "audio")
+
+    assert video["codec_name"] == "h264"
+    assert video["pix_fmt"] == "yuv420p"
+    assert audio["codec_name"] == "aac"
+    assert audio["channels"] == 2

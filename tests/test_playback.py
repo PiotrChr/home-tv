@@ -111,8 +111,8 @@ def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeyp
     )
     hls_calls = []
 
-    def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0):
-        hls_calls.append((media_id_arg, str(source), audio_track, start_seconds))
+    def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0, expected_duration_seconds=None):
+        hls_calls.append((media_id_arg, str(source), audio_track, start_seconds, expected_duration_seconds))
         return {
             "media_id": media_id_arg,
             "audio_track": audio_track,
@@ -139,12 +139,12 @@ def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeyp
         hls = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 1})
         assert hls.status_code == 200
         assert hls.json()["manifest"] == "audio-1/index.m3u8"
-        assert hls_calls == [(media_id, "/movies/multiaudio.mkv", 1, 0)]
+        assert hls_calls == [(media_id, "/movies/multiaudio.mkv", 1, 0, 100.0)]
 
         seek_hls = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 1, "start_seconds": 125})
         assert seek_hls.status_code == 200
         assert seek_hls.json()["manifest"] == "audio-1/from-125/index.m3u8"
-        assert hls_calls[-1] == (media_id, "/movies/multiaudio.mkv", 1, 125)
+        assert hls_calls[-1] == (media_id, "/movies/multiaudio.mkv", 1, 125, 100.0)
         assert app_module.parse_hls_filename("audio-1/from-125/seg00001.ts") == (1, 125, "seg00001.ts")
         assert app_module.hls_manifest_filename(0, 125) == "from-125/index.m3u8"
 

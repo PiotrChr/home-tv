@@ -6304,7 +6304,13 @@ def start_hls(
             conn.commit()
     if tracks and audio_track >= len(tracks):
         raise HTTPException(status_code=400, detail="Audio track not found")
-    result = hls.start(media_id, Path(row["path"]), audio_track, start_seconds)
+    result = hls.start(
+        media_id,
+        Path(row["path"]),
+        audio_track,
+        start_seconds,
+        expected_duration_seconds=row["duration_seconds"],
+    )
     result["manifest"] = hls_manifest_filename(audio_track, start_seconds)
     return result
 
@@ -6349,7 +6355,13 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid HLS path")
     if asset_filename == "index.m3u8" and not target.exists():
-        hls.start(media_id, Path(row["path"]), audio_track, start_seconds)
+        hls.start(
+            media_id,
+            Path(row["path"]),
+            audio_track,
+            start_seconds,
+            expected_duration_seconds=row["duration_seconds"],
+        )
         hls.wait_for_manifest(media_id, audio_track, start_seconds)
     if not target.exists():
         raise HTTPException(status_code=404, detail="HLS asset not ready")
