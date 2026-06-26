@@ -69,6 +69,13 @@ make run
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
 
+## Backend event log
+
+Admin backend events are shown in the Events page and persisted as daily JSONL
+files under `HOME_TV_DATA_DIR/events/backend-events-YYYY-MM-DD.jsonl`. The UI
+loads logs by date so scans, metadata cleanup, and playback conversion activity
+remain reviewable after a restart or redeploy.
+
 ## Playback conversion
 
 Library scans detect media that is likely to be unreliable in browser playback,

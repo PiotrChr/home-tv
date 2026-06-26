@@ -35,6 +35,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert client.get("/api/admin/catalog/search", params={"q": "matrix"}).status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
         assert client.get("/api/admin/events").status_code == 403
+        assert client.get("/api/admin/events/dates").status_code == 403
         assert client.get("/api/admin/feedback").status_code == 403
         assert client.get("/api/admin/movie-requests").status_code == 403
 
@@ -89,6 +90,55 @@ def test_admin_backend_events_are_listed_and_paginated() -> None:
 
         before = client.get("/api/admin/events", params={"limit": 1, "before_id": third["id"]}).json()
         assert [item["id"] for item in before["items"]] == [second["id"]]
+    finally:
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_admin_backend_events_are_persisted_and_loaded_by_date(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(data_dir=tmp_path / "data", secret_key="test-secret")
+    test_settings.ensure_dirs()
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
+
+        event = app_module.emit_backend_event("scan", "Persisted scan event", detail="Written to JSONL")
+        event_date = app_module.backend_event_date_from_timestamp(event["created_at"])
+        assert (test_settings.backend_event_dir / f"backend-events-{event_date}.jsonl").exists()
+
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
+
+        dates = client.get("/api/admin/events/dates").json()
+        assert dates["latest_date"] == event_date
+        assert event_date in dates["dates"]
+
+        listed = client.get("/api/admin/events", params={"date": event_date}).json()
+        assert listed["date"] == event_date
+        assert listed["total"] == 1
+        assert listed["truncated"] is False
+        assert [item["message"] for item in listed["items"]] == ["Persisted scan event"]
+
+        app_module.initialize_backend_events_from_disk()
+        assert app_module.latest_backend_event_id() == event["id"]
+        assert [item["message"] for item in app_module.backend_event_rows(limit=10)] == ["Persisted scan event"]
     finally:
         with app_module.BACKEND_EVENT_LOCK:
             app_module.BACKEND_EVENTS.clear()

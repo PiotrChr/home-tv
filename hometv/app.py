@@ -125,6 +125,7 @@ PLAYBACK_CONVERSION_JOB_LOCK = threading.Lock()
 BACKEND_EVENTS: deque[dict[str, Any]] = deque(maxlen=600)
 BACKEND_EVENT_LOCK = threading.Lock()
 BACKEND_EVENT_SEQUENCE = 0
+BACKEND_EVENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 AI_LABEL_BATCH_SIZE = 128
 TASTE_DESCRIPTION_MAX_LENGTH = 6000
 SUPPORTED_UI_LANGUAGES = {"en", "pl", "de", "fr", "it", "es", "zh", "ja"}
@@ -290,6 +291,7 @@ BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(api_b
 @app.on_event("startup")
 def startup() -> None:
     init_db(settings)
+    initialize_backend_events_from_disk()
     with connect(settings.db_path) as conn:
         apply_configured_admins(conn)
         repair_catalog_metadata(conn, settings)
@@ -450,6 +452,102 @@ def require_admin(user: dict[str, Any]) -> None:
         raise HTTPException(status_code=403, detail="Admin access is required")
 
 
+def backend_event_date_from_timestamp(value: str | None) -> str:
+    try:
+        parsed = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        parsed = datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).date().isoformat()
+
+
+def validate_backend_event_date(value: str) -> str:
+    if not BACKEND_EVENT_DATE_RE.match(value):
+        raise HTTPException(status_code=400, detail="Invalid event date")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid event date") from exc
+    return value
+
+
+def backend_event_log_path(date_value: str) -> Path:
+    date_value = validate_backend_event_date(date_value)
+    return settings.backend_event_dir / f"backend-events-{date_value}.jsonl"
+
+
+def backend_event_file_dates() -> list[str]:
+    try:
+        paths = list(settings.backend_event_dir.glob("backend-events-*.jsonl"))
+    except OSError:
+        return []
+    dates: set[str] = set()
+    for path in paths:
+        name = path.name
+        if not (name.startswith("backend-events-") and name.endswith(".jsonl")):
+            continue
+        date_value = name.removeprefix("backend-events-").removesuffix(".jsonl")
+        if BACKEND_EVENT_DATE_RE.match(date_value):
+            dates.add(date_value)
+    with BACKEND_EVENT_LOCK:
+        for event in BACKEND_EVENTS:
+            dates.add(backend_event_date_from_timestamp(str(event.get("created_at") or "")))
+    return sorted(dates, reverse=True)
+
+
+def persist_backend_event(event: dict[str, Any]) -> None:
+    date_value = backend_event_date_from_timestamp(str(event.get("created_at") or ""))
+    try:
+        settings.backend_event_dir.mkdir(parents=True, exist_ok=True)
+        with backend_event_log_path(date_value).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+    except (OSError, TypeError):
+        # Event logging should not break scans, cleanup, or conversion jobs.
+        return
+
+
+def read_backend_event_file(date_value: str) -> list[dict[str, Any]]:
+    path = backend_event_log_path(date_value)
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                event.setdefault("data", {})
+                rows.append(event)
+    except OSError:
+        return []
+    return sorted(rows, key=lambda event: int(event.get("id") or 0))
+
+
+def initialize_backend_events_from_disk() -> None:
+    global BACKEND_EVENT_SEQUENCE
+    dates = backend_event_file_dates()
+    rows: list[dict[str, Any]] = []
+    max_id = 0
+    for date_value in reversed(dates):
+        day_rows = read_backend_event_file(date_value)
+        rows.extend(day_rows)
+        for row in day_rows:
+            max_id = max(max_id, int(row.get("id") or 0))
+    rows = sorted(rows, key=lambda event: int(event.get("id") or 0))[-BACKEND_EVENTS.maxlen :]
+    with BACKEND_EVENT_LOCK:
+        BACKEND_EVENTS.clear()
+        BACKEND_EVENTS.extend(rows)
+        BACKEND_EVENT_SEQUENCE = max(BACKEND_EVENT_SEQUENCE, max_id)
+
+
 def emit_backend_event(
     category: str,
     message: str,
@@ -478,6 +576,7 @@ def emit_backend_event(
         BACKEND_EVENT_SEQUENCE += 1
         event["id"] = BACKEND_EVENT_SEQUENCE
         BACKEND_EVENTS.append(event)
+    persist_backend_event(event)
     return dict(event)
 
 
@@ -495,6 +594,11 @@ def backend_event_rows(
     return rows[-limit:]
 
 
+def backend_event_rows_for_date(date_value: str, limit: int) -> tuple[list[dict[str, Any]], int]:
+    rows = read_backend_event_file(date_value)
+    return rows[-limit:], len(rows)
+
+
 def latest_backend_event_id() -> int:
     with BACKEND_EVENT_LOCK:
         return BACKEND_EVENT_SEQUENCE
@@ -510,11 +614,31 @@ def oldest_backend_event_id() -> int:
 @app.get("/api/admin/events")
 def admin_backend_events(
     user: User,
-    limit: int = Query(40, ge=1, le=120),
+    limit: int = Query(400, ge=1, le=1000),
     after_id: int | None = Query(None, ge=0),
     before_id: int | None = Query(None, ge=1),
+    event_date: str | None = Query(None, alias="date"),
 ) -> dict[str, Any]:
     require_admin(user)
+    dates = backend_event_file_dates()
+    if event_date:
+        selected_date = validate_backend_event_date(event_date)
+        items, total = backend_event_rows_for_date(selected_date, limit=limit)
+        latest_id = latest_backend_event_id()
+        return {
+            "items": items,
+            "latest_id": latest_id,
+            "oldest_id": int(items[0]["id"]) if items else 0,
+            "newest_item_id": int(items[-1]["id"]) if items else 0,
+            "oldest_item_id": int(items[0]["id"]) if items else 0,
+            "has_more_older": False,
+            "has_more_newer": False,
+            "limit": limit,
+            "total": total,
+            "truncated": total > len(items),
+            "date": selected_date,
+            "dates": dates,
+        }
     items = backend_event_rows(limit=limit, after_id=after_id, before_id=before_id)
     oldest_retained_id = oldest_backend_event_id()
     oldest_item_id = int(items[0]["id"]) if items else 0
@@ -529,7 +653,18 @@ def admin_backend_events(
         "has_more_older": bool(items and oldest_retained_id and oldest_item_id > oldest_retained_id),
         "has_more_newer": bool(items and newest_item_id < latest_id),
         "limit": limit,
+        "total": len(items),
+        "truncated": False,
+        "date": None,
+        "dates": dates,
     }
+
+
+@app.get("/api/admin/events/dates")
+def admin_backend_event_dates(user: User) -> dict[str, Any]:
+    require_admin(user)
+    dates = backend_event_file_dates()
+    return {"dates": dates, "latest_date": dates[0] if dates else None}
 
 
 def clean_list_name(name: str) -> str:

@@ -71,12 +71,12 @@ const state = {
   backendEvents: {
     items: [],
     latestId: 0,
-    oldestRetainedId: 0,
-    beforeId: null,
-    cursorStack: [],
-    hasMoreOlder: false,
-    hasMoreNewer: false,
-    pageSize: 40,
+    dates: [],
+    selectedDate: "",
+    latestDate: "",
+    total: 0,
+    truncated: false,
+    pageSize: 400,
     poll: null,
   },
   currentPlayback: null,
@@ -1408,18 +1408,14 @@ function bindEvents() {
   el("events-refresh").addEventListener("click", () => loadBackendEvents({ reset: true }).catch((error) => {
     showToast("Events refresh failed", error.message, 8000);
   }));
-  el("events-newer").addEventListener("click", () => showNewerBackendEvents().catch((error) => {
-    showToast("Events page failed", error.message, 8000);
+  el("events-latest").addEventListener("click", () => loadBackendEvents({ latest: true }).catch((error) => {
+    showToast("Events refresh failed", error.message, 8000);
   }));
-  el("events-older").addEventListener("click", () => showOlderBackendEvents().catch((error) => {
-    showToast("Events page failed", error.message, 8000);
-  }));
-  el("events-newer-bottom").addEventListener("click", () => showNewerBackendEvents().catch((error) => {
-    showToast("Events page failed", error.message, 8000);
-  }));
-  el("events-older-bottom").addEventListener("click", () => showOlderBackendEvents().catch((error) => {
-    showToast("Events page failed", error.message, 8000);
-  }));
+  el("events-date").addEventListener("change", (event) => {
+    loadBackendEvents({ date: event.target.value }).catch((error) => {
+      showToast("Events refresh failed", error.message, 8000);
+    });
+  });
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
   el("lists-page-form").addEventListener("submit", createListFromListsPage);
@@ -4401,51 +4397,28 @@ async function saveMovieTaste() {
 }
 
 async function loadBackendEvents(options = {}) {
-  if (options.reset) {
-    state.backendEvents.beforeId = null;
-    state.backendEvents.cursorStack = [];
+  if (options.reset || options.latest || !state.backendEvents.dates.length) {
+    const dateData = await api("/api/admin/events/dates");
+    state.backendEvents.dates = dateData.dates || [];
+    state.backendEvents.latestDate = dateData.latest_date || state.backendEvents.dates[0] || "";
   }
-  const beforeId = Object.prototype.hasOwnProperty.call(options, "beforeId")
-    ? options.beforeId
-    : state.backendEvents.beforeId;
+  const selectedDate = options.latest
+    ? state.backendEvents.latestDate
+    : (Object.prototype.hasOwnProperty.call(options, "date") ? options.date : state.backendEvents.selectedDate);
+  const date = selectedDate || state.backendEvents.latestDate || new Date().toISOString().slice(0, 10);
   const params = new URLSearchParams({ limit: String(state.backendEvents.pageSize || 40) });
-  if (beforeId) params.set("before_id", String(beforeId));
+  if (date) params.set("date", date);
   const data = await api(`/api/admin/events?${params.toString()}`);
   state.backendEvents.items = data.items || [];
   state.backendEvents.latestId = Number(data.latest_id || 0);
-  state.backendEvents.oldestRetainedId = Number(data.oldest_id || 0);
-  state.backendEvents.beforeId = beforeId || null;
-  state.backendEvents.hasMoreOlder = Boolean(data.has_more_older);
-  state.backendEvents.hasMoreNewer = Boolean(state.backendEvents.cursorStack.length || data.has_more_newer);
+  state.backendEvents.selectedDate = data.date || date;
+  state.backendEvents.total = Number(data.total || state.backendEvents.items.length || 0);
+  state.backendEvents.truncated = Boolean(data.truncated);
+  if (Array.isArray(data.dates)) {
+    state.backendEvents.dates = data.dates;
+    state.backendEvents.latestDate = data.dates[0] || state.backendEvents.latestDate || "";
+  }
   renderBackendEvents(options);
-}
-
-async function showOlderBackendEvents() {
-  if (!state.backendEvents.hasMoreOlder || !state.backendEvents.items.length) return;
-  const oldest = Math.min(...state.backendEvents.items.map((item) => Number(item.id || 0)).filter(Boolean));
-  if (!oldest) return;
-  const previousBeforeId = state.backendEvents.beforeId;
-  state.backendEvents.cursorStack.push(previousBeforeId);
-  try {
-    await loadBackendEvents({ beforeId: oldest });
-  } catch (error) {
-    state.backendEvents.cursorStack.pop();
-    throw error;
-  }
-}
-
-async function showNewerBackendEvents() {
-  if (!state.backendEvents.cursorStack.length) {
-    await loadBackendEvents({ reset: true });
-    return;
-  }
-  const previousBeforeId = state.backendEvents.cursorStack.pop();
-  try {
-    await loadBackendEvents({ beforeId: previousBeforeId });
-  } catch (error) {
-    state.backendEvents.cursorStack.push(previousBeforeId);
-    throw error;
-  }
 }
 
 function startBackendEventPolling() {
@@ -4455,7 +4428,7 @@ function startBackendEventPolling() {
       stopBackendEventPolling();
       return;
     }
-    if (state.backendEvents.beforeId) return;
+    if (state.backendEvents.selectedDate && state.backendEvents.latestDate && state.backendEvents.selectedDate !== state.backendEvents.latestDate) return;
     loadBackendEvents().catch(() => {});
   }, 3000);
 }
@@ -4473,18 +4446,16 @@ function renderBackendEvents() {
     [...container.querySelectorAll("details[open][data-event-id]")].map((node) => String(node.dataset.eventId))
   );
   el("events-empty").classList.toggle("hidden", items.length > 0);
-  const latestItem = items.length ? items[items.length - 1] : null;
+  const dateInput = el("events-date");
+  dateInput.value = state.backendEvents.selectedDate || state.backendEvents.latestDate || "";
+  if (state.backendEvents.dates.length) {
+    dateInput.min = state.backendEvents.dates[state.backendEvents.dates.length - 1];
+    dateInput.max = state.backendEvents.dates[0];
+  }
+  el("events-latest").disabled = !state.backendEvents.latestDate || state.backendEvents.selectedDate === state.backendEvents.latestDate;
   el("events-summary").textContent = items.length
-    ? `${pluralize(items.length, "event")} shown · latest #${state.backendEvents.latestId || latestItem?.id || 0}`
-    : "Recent scans, conversions, cleanups, and backend errors.";
-  for (const id of ["events-newer", "events-newer-bottom"]) {
-    el(id).disabled = !state.backendEvents.cursorStack.length;
-  }
-  for (const id of ["events-older", "events-older-bottom"]) {
-    el(id).disabled = !state.backendEvents.hasMoreOlder;
-  }
-  el("events-newer-bottom").classList.toggle("hidden", !items.length);
-  el("events-older-bottom").classList.toggle("hidden", !items.length);
+    ? `${pluralize(items.length, "event")} shown for ${state.backendEvents.selectedDate || "selected day"}${state.backendEvents.truncated ? ` · latest ${items.length} of ${state.backendEvents.total}` : ""}`
+    : `No backend events for ${state.backendEvents.selectedDate || "this day"}.`;
   container.innerHTML = "";
   for (const event of [...items].reverse()) {
     const article = document.createElement("article");

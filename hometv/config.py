@@ -90,6 +90,10 @@ class Settings:
         return self.data_dir / "transcodes"
 
     @property
+    def backend_event_dir(self) -> Path:
+        return self.data_dir / "events"
+
+    @property
     def managed_subtitles_dir(self) -> Path:
         return self.data_dir / "subtitles"
 
@@ -124,6 +128,7 @@ class Settings:
             self.art_dir,
             self.avatar_dir,
             self.transcode_dir,
+            self.backend_event_dir,
             self.managed_subtitles_dir,
         ]:
             path.mkdir(parents=True, exist_ok=True)
