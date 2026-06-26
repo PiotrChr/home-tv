@@ -97,6 +97,43 @@ def test_admin_backend_events_are_listed_and_paginated() -> None:
         conn.close()
 
 
+def test_scan_progress_events_are_milestone_based() -> None:
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
+    with app_module.SCAN_JOB_LOCK:
+        app_module.SCAN_JOBS.clear()
+        app_module.SCAN_JOBS["job"] = {
+            "id": "job",
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued library scan",
+            "current": None,
+            "total": None,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+        }
+    try:
+        progress = app_module.scan_job_progress("job")
+        progress("publishing", "Publishing media catalog", 100, 1000)
+        progress("publishing", "Publishing media catalog", 200, 1000)
+        progress("publishing", "Publishing media catalog", 300, 1000)
+        progress("publishing", "Publishing subtitles", 400, 1000)
+
+        assert [event["message"] for event in app_module.backend_event_rows(limit=10)] == [
+            "Publishing media catalog",
+            "Publishing subtitles",
+        ]
+    finally:
+        with app_module.SCAN_JOB_LOCK:
+            app_module.SCAN_JOBS.clear()
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
+
+
 def test_library_scan_result_includes_new_movie_count(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

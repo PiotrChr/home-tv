@@ -4918,26 +4918,26 @@ def scan_job_update(job_id: str, **updates: Any) -> None:
 
 
 def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
-    last_event: dict[str, Any] = {"step": None, "bucket": None}
+    last_event: dict[str, Any] = {"step": None, "detail": None}
 
     def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
+        detail_text = detail or ""
         scan_job_update(
             job_id,
             step=step,
-            detail=detail or "",
+            detail=detail_text,
             current=current,
             total=total,
             status="running",
         )
-        bucket = int(current / 250) if isinstance(current, int) and current >= 0 else None
-        should_emit = step != last_event.get("step") or (bucket is not None and bucket != last_event.get("bucket"))
+        should_emit = step != last_event.get("step") or detail_text != last_event.get("detail")
         if should_emit:
             last_event["step"] = step
-            last_event["bucket"] = bucket
+            last_event["detail"] = detail_text
             emit_backend_event(
                 "scan",
                 detail or step.replace("_", " ").title(),
-                detail=detail or "",
+                detail=detail_text,
                 data={"job_id": job_id, "step": step, "current": current, "total": total},
             )
 
