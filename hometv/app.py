@@ -51,6 +51,7 @@ from .media import (
     music_sort_title,
     music_track_order,
     normalize_sort_title,
+    playback_optimization_reason,
     probe_media,
     repair_catalog_metadata,
     upsert_media,
@@ -5808,6 +5809,7 @@ def list_series(
                AVG(COALESCE(audience_rating, rating)) AS avg_rating,
                MIN(added_at) AS earliest_added_at,
                MAX(added_at) AS latest_added_at,
+               MAX(COALESCE(playback_optimization_candidate, 0)) AS playback_optimization_candidate,
                COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
           FROM media
          WHERE {where}
@@ -5843,6 +5845,7 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
         "season_count": len(seasons),
         "episode_count": len(items),
         "art_media_id": art_media_id,
+        "playback_optimization_candidate": 1 if any(int(item.get("playback_optimization_candidate") or 0) for item in items) else 0,
         "seasons": [
             {"season_number": season_number, "episodes": episodes}
             for season_number, episodes in sorted(seasons.items())
@@ -5869,6 +5872,8 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
         updates = probe_media(Path(item["path"]))
         if updates:
             audio_tracks_value = encode_media_value("audio_tracks", updates.get("audio_tracks")) if "audio_tracks" in updates else None
+            candidate_item = {**item, **updates}
+            optimization_reason = playback_optimization_reason(candidate_item)
             conn.execute(
                 """
                 UPDATE media
@@ -5876,6 +5881,9 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
                        width = COALESCE(?, width),
                        height = COALESCE(?, height),
                        audio_tracks = COALESCE(?, audio_tracks),
+                       playback_optimization_candidate = ?,
+                       playback_optimization_reason = ?,
+                       playback_optimized_at = CASE WHEN ? = 1 THEN playback_optimized_at ELSE NULL END,
                        updated_at = ?
                  WHERE id = ?
                 """,
@@ -5884,12 +5892,19 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
                     updates.get("width"),
                     updates.get("height"),
                     audio_tracks_value,
+                    1 if optimization_reason else 0,
+                    optimization_reason,
+                    1 if optimization_reason else 0,
                     utcnow(),
                     media_id,
                 ),
             )
             conn.commit()
             item.update(updates)
+            item["playback_optimization_candidate"] = 1 if optimization_reason else 0
+            item["playback_optimization_reason"] = optimization_reason
+            if not optimization_reason:
+                item["playback_optimized_at"] = None
     return item
 
 
@@ -6304,13 +6319,50 @@ def start_hls(
             conn.commit()
     if tracks and audio_track >= len(tracks):
         raise HTTPException(status_code=400, detail="Audio track not found")
-    result = hls.start(
-        media_id,
-        Path(row["path"]),
-        audio_track,
-        start_seconds,
-        expected_duration_seconds=row["duration_seconds"],
-    )
+    if "updates" in locals() and updates:
+        candidate_item = {**item, **updates}
+        optimization_reason = playback_optimization_reason(candidate_item)
+        conn.execute(
+            """
+            UPDATE media
+               SET duration_seconds = COALESCE(?, duration_seconds),
+                   width = COALESCE(?, width),
+                   height = COALESCE(?, height),
+                   playback_optimization_candidate = ?,
+                   playback_optimization_reason = ?,
+                   playback_optimized_at = CASE WHEN ? = 1 THEN playback_optimized_at ELSE NULL END,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                updates.get("duration_seconds"),
+                updates.get("width"),
+                updates.get("height"),
+                1 if optimization_reason else 0,
+                optimization_reason,
+                1 if optimization_reason else 0,
+                utcnow(),
+                media_id,
+            ),
+        )
+        conn.commit()
+    if start_seconds > 0 and hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
+        start_seconds = 0
+        result = {
+            "media_id": media_id,
+            "audio_track": audio_track,
+            "start_seconds": 0,
+            "status": "ready",
+            "ready": True,
+        }
+    else:
+        result = hls.start(
+            media_id,
+            Path(row["path"]),
+            audio_track,
+            start_seconds,
+            expected_duration_seconds=row["duration_seconds"],
+        )
     result["manifest"] = hls_manifest_filename(audio_track, start_seconds)
     return result
 
@@ -6367,6 +6419,167 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
         raise HTTPException(status_code=404, detail="HLS asset not ready")
     media_type = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"
     return FileResponse(target, media_type=media_type)
+
+
+def optimization_audio_track(item: dict[str, Any]) -> int:
+    tracks = item.get("audio_tracks") or []
+    preferred = 0
+    for index, track in enumerate(tracks):
+        language = str(track.get("language") or track.get("label") or "").lower()
+        if language in {"en", "eng"} or "english" in language:
+            preferred = int(track.get("index") if track.get("index") is not None else index)
+            break
+    return max(0, preferred)
+
+
+def mark_media_playback_optimization_complete(
+    media_id: int,
+    audio_track: int,
+    expected_duration_seconds: float | None,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    if not hls.manifest_ready(media_id, audio_track, 0, expected_duration_seconds, require_vod=True):
+        return
+    if conn is not None:
+        conn.execute(
+            """
+            UPDATE media
+               SET playback_optimized_at = ?,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (utcnow(), utcnow(), media_id),
+        )
+        conn.commit()
+        return
+    with connect(settings.db_path) as live_conn:
+        live_conn.execute(
+            """
+            UPDATE media
+               SET playback_optimized_at = ?,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (utcnow(), utcnow(), media_id),
+        )
+        live_conn.commit()
+
+
+def watch_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> None:
+    proc = hls.processes.get((media_id, audio_track, 0))
+    if proc and proc.poll() is None:
+        try:
+            proc.wait()
+        except Exception:
+            return
+    mark_media_playback_optimization_complete(media_id, audio_track, expected_duration_seconds)
+
+
+def optimize_playback_rows(rows: list[sqlite3.Row]) -> None:
+    for row in rows:
+        item = media_item_to_dict(row) or {}
+        audio_track = optimization_audio_track(item)
+        result = hls.start(
+            int(row["id"]),
+            Path(row["path"]),
+            audio_track,
+            0,
+            expected_duration_seconds=row["duration_seconds"],
+            vod=True,
+        )
+        if result.get("status") != "ready":
+            watch_playback_optimization(int(row["id"]), audio_track, row["duration_seconds"])
+        else:
+            mark_media_playback_optimization_complete(int(row["id"]), audio_track, row["duration_seconds"])
+
+
+@app.post("/api/media/{media_id}/optimize-playback")
+def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    item = media_item_to_dict(row) or {}
+    if item.get("kind") == "music":
+        raise HTTPException(status_code=400, detail="Music tracks do not need playback optimization")
+    if not item.get("audio_tracks") or item.get("duration_seconds") is None:
+        updates = probe_media(Path(item["path"]))
+        if updates:
+            item.update(updates)
+            reason = playback_optimization_reason(item)
+            conn.execute(
+                """
+                UPDATE media
+                   SET duration_seconds = COALESCE(?, duration_seconds),
+                       width = COALESCE(?, width),
+                       height = COALESCE(?, height),
+                       audio_tracks = COALESCE(?, audio_tracks),
+                       playback_optimization_candidate = ?,
+                       playback_optimization_reason = ?,
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (
+                    updates.get("duration_seconds"),
+                    updates.get("width"),
+                    updates.get("height"),
+                    encode_media_value("audio_tracks", updates.get("audio_tracks")) if "audio_tracks" in updates else None,
+                    1 if reason else 0,
+                    reason,
+                    utcnow(),
+                    media_id,
+                ),
+            )
+            conn.commit()
+    reason = playback_optimization_reason(item)
+    if not reason:
+        raise HTTPException(status_code=400, detail="This title is not flagged for playback optimization")
+    audio_track = optimization_audio_track(item)
+    result = hls.start(
+        media_id,
+        Path(item["path"]),
+        audio_track,
+        0,
+        expected_duration_seconds=item.get("duration_seconds"),
+        vod=True,
+    )
+    if result.get("status") == "ready":
+        mark_media_playback_optimization_complete(media_id, audio_track, item.get("duration_seconds"), conn)
+    else:
+        thread = threading.Thread(
+            target=watch_playback_optimization,
+            args=(media_id, audio_track, item.get("duration_seconds")),
+            name=f"home-tv-optimize-{media_id}",
+            daemon=True,
+        )
+        thread.start()
+    return {"status": result.get("status"), "media_id": media_id, "reason": reason, "manifest": hls_manifest_filename(audio_track, 0)}
+
+
+@app.post("/api/series/{show_title:path}/optimize-playback")
+def optimize_series_playback(show_title: str, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind = 'tv'
+           AND show_title = ?
+           AND duplicate_of_id IS NULL
+           AND playback_optimization_candidate = 1
+         ORDER BY season_number, episode_number, title
+        """,
+        (show_title,),
+    ).fetchall()
+    if rows:
+        thread = threading.Thread(
+            target=optimize_playback_rows,
+            args=(rows,),
+            name=f"home-tv-optimize-series-{secrets.token_urlsafe(6)}",
+            daemon=True,
+        )
+        thread.start()
+    return {"status": "queued", "show_title": show_title, "total": len(rows)}
 
 
 @app.post("/api/downloads")

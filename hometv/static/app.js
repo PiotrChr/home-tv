@@ -880,11 +880,24 @@ function cleanupActionMenuMarkup(label = "Fix meta", className = "") {
   return actionMenuMarkup([{ name: "cleanup", icon: "wand-sparkles", label }], className);
 }
 
-function mediaActionMenuMarkup(className = "") {
+function mediaOptimizationCandidate(item) {
+  return isAdmin() && item?.kind !== "music" && Number(item?.playback_optimization_candidate || 0) === 1;
+}
+
+function seriesOptimizationCandidate(series) {
+  if (!isAdmin()) return false;
+  if (Number(series?.playback_optimization_candidate || 0) === 1) return true;
+  return (series?.seasons || []).some((season) =>
+    (season.episodes || []).some((episode) => Number(episode?.playback_optimization_candidate || 0) === 1)
+  );
+}
+
+function mediaActionMenuMarkup(className = "", item = null) {
   const actions = [
     { name: "download", icon: "download", label: "Download" },
     { name: "list", icon: "list-plus", label: "Add to list" },
   ];
+  if (mediaOptimizationCandidate(item)) actions.push({ name: "optimize", icon: "gauge", label: "Optimize playback" });
   if (isAdmin()) actions.push({ name: "cleanup", icon: "wand-sparkles", label: "Fix meta" });
   return actionMenuMarkup(actions, className);
 }
@@ -895,11 +908,12 @@ function albumActionMenuMarkup(className = "") {
   return actionMenuMarkup(actions, className);
 }
 
-function seriesActionMenuMarkup(className = "") {
+function seriesActionMenuMarkup(className = "", series = null) {
   const actions = [
     { name: "download", icon: "download", label: "Download" },
     { name: "list", icon: "list-plus", label: "Add to list" },
   ];
+  if (seriesOptimizationCandidate(series)) actions.push({ name: "optimize", icon: "gauge", label: "Optimize playback" });
   if (isAdmin()) actions.push({ name: "cleanup", icon: "wand-sparkles", label: "Fix meta" });
   return actionMenuMarkup(actions, className);
 }
@@ -1189,6 +1203,40 @@ function downloadMediaItems(items, label = "media") {
 function downloadMediaItem(item) {
   if (!item?.id) return;
   downloadMediaItems([item], displayTitle(item) || "media");
+}
+
+async function optimizePlaybackItem(item, options = {}) {
+  if (!item?.id) return null;
+  const label = displayTitle(item) || "title";
+  const toast = showToast("Optimizing playback", `${label} · building browser-safe cache`, 0);
+  try {
+    const result = await api(`/api/media/${item.id}/optimize-playback`, { method: "POST" });
+    toast.update("Playback optimization queued", `${label} · ${result.status || "queued"}`);
+    window.setTimeout(toast.remove, 5200);
+    if (options.card?.isConnected) await refreshMediaCard(options.card, item.id);
+    await options.onComplete?.(result);
+    return result;
+  } catch (error) {
+    toast.update("Playback optimization failed", cleanupExceptionDetail(error));
+    window.setTimeout(toast.remove, 8000);
+    return null;
+  }
+}
+
+async function optimizePlaybackSeries(series) {
+  const showTitle = series?.show_title;
+  if (!showTitle) return null;
+  const toast = showToast("Optimizing series playback", `${showTitle} · building browser-safe caches`, 0);
+  try {
+    const result = await api(`/api/series/${encodeURIComponent(showTitle)}/optimize-playback`, { method: "POST" });
+    toast.update("Series optimization queued", `${showTitle} · ${pluralize(result.total || 0, "episode")}`);
+    window.setTimeout(toast.remove, 5200);
+    return result;
+  } catch (error) {
+    toast.update("Series optimization failed", cleanupExceptionDetail(error));
+    window.setTimeout(toast.remove, 8000);
+    return null;
+  }
 }
 
 async function boot() {
@@ -5313,7 +5361,7 @@ function mediaCard(item, onClick) {
         <i data-lucide="send"></i>
       </button>
     </div>
-    ${mediaActionMenuMarkup("card-cleanup-menu")}
+    ${mediaActionMenuMarkup("card-cleanup-menu", item)}
     <div class="card-copy">
       <strong>${escapeHtml(displayTitle(item))}</strong>
       <span>${escapeHtml(metaLine(item))}</span>
@@ -5322,6 +5370,7 @@ function mediaCard(item, onClick) {
   bindActionMenu(card, {
     download: () => downloadMediaItem(item),
     list: () => openListDialog(mediaListPayload(item)),
+    optimize: () => optimizePlaybackItem(item, { card }),
     cleanup: () => cleanupMediaItem(item, { card }),
   });
   card.querySelector(".recommend-action").addEventListener("click", (event) => {
@@ -5383,7 +5432,7 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
   const playTooltip = playLabel === "Resume" ? "Resume from your last saved position" : "Start playback";
   content.innerHTML = `
     <div class="media-detail-top-actions">
-      ${mediaActionMenuMarkup("detail-action-menu")}
+      ${mediaActionMenuMarkup("detail-action-menu", item)}
       <button type="button" class="media-detail-close icon-button" data-action="close" data-tooltip="Close details" aria-label="Close"><i data-lucide="x"></i></button>
     </div>
     <div class="media-detail-copy">
@@ -5438,6 +5487,16 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
   bindActionMenu(content, {
     download: () => downloadMediaItem(item),
     list: () => openListDialog(mediaListPayload(item)),
+    optimize: async () => {
+      const result = await optimizePlaybackItem(item, { refresh: false });
+      if (!result) return;
+      const [updated, updatedProgress, updatedSubtitles] = await Promise.all([
+        api(`/api/media/${item.id}`),
+        api(`/api/media/${item.id}/progress`),
+        api(`/api/media/${item.id}/subtitles`).catch(() => ({ items: [] })),
+      ]);
+      renderMediaDetail(updated, updatedProgress, updatedSubtitles.items || [], playOptions);
+    },
     cleanup: async () => {
       const result = await cleanupMediaItem(item, { refresh: false });
       if (!result) return;
@@ -6123,7 +6182,7 @@ function seriesCard(show) {
         <i data-lucide="send"></i>
       </button>
     </div>
-    ${seriesActionMenuMarkup("card-cleanup-menu")}
+    ${seriesActionMenuMarkup("card-cleanup-menu", show)}
     <div class="card-copy">
       <strong>${escapeHtml(show.show_title)}</strong>
       <span>${escapeHtml(seriesMetaLine(show))}</span>
@@ -6132,6 +6191,7 @@ function seriesCard(show) {
   bindActionMenu(card, {
     download: () => downloadSeries(show),
     list: () => openListDialog(seriesListPayload(show)),
+    optimize: () => optimizePlaybackSeries(show),
     cleanup: () => cleanupSeries(show, { card }),
   });
   card.querySelector(".recommend-action").addEventListener("click", (event) => {
@@ -6160,7 +6220,7 @@ async function openSeries(showTitle, options = {}) {
           <p>${escapeHtml(seriesMetaLine(data))}</p>
           <div class="collection-actions">
             <button type="button" data-action="recommend"><i data-lucide="send"></i><span>Recommend</span></button>
-            ${seriesActionMenuMarkup("collection-action-menu")}
+            ${seriesActionMenuMarkup("collection-action-menu", data)}
           </div>
         </div>
       </div>
@@ -6171,6 +6231,7 @@ async function openSeries(showTitle, options = {}) {
     bindActionMenu(detail, {
       download: () => downloadSeries(data),
       list: () => openListDialog(seriesListPayload(data)),
+      optimize: () => optimizePlaybackSeries(data),
       cleanup: () => cleanupSeries(data, { refreshDetail: true }),
     });
     const episodeQueue = (data.seasons || []).flatMap((season) => season.episodes || []);
@@ -6591,10 +6652,17 @@ function renderMetadata(item) {
 function renderPlayerActionMenu(item) {
   const host = el("player-action-menu");
   if (!host) return;
-  host.innerHTML = mediaActionMenuMarkup("player-cleanup-menu");
+  host.innerHTML = mediaActionMenuMarkup("player-cleanup-menu", item);
   bindActionMenu(host, {
     download: () => downloadMediaItem(item),
     list: () => openListDialog(mediaListPayload(item)),
+    optimize: async () => {
+      const result = await optimizePlaybackItem(item, { refresh: false });
+      if (!result) return;
+      const updated = await api(`/api/media/${item.id}`);
+      state.selected = { ...state.selected, ...updated };
+      renderPlayerActionMenu(state.selected);
+    },
     cleanup: async () => {
       const result = await cleanupMediaItem(item, { refresh: false });
       if (!result) return;

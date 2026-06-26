@@ -61,6 +61,9 @@ MEDIA_OPTIONAL_COLUMNS = [
     "audience_rating",
     "external_ratings",
     "audio_tracks",
+    "playback_optimization_candidate",
+    "playback_optimization_reason",
+    "playback_optimized_at",
     "originally_available_at",
     "tagline",
     "studio",
@@ -128,6 +131,31 @@ MUSIC_TRAILING_TECHNICAL_SUFFIX_RE = re.compile(
 )
 MUSIC_TRAILING_DECORATION_RE = re.compile(r"[\s\-–_]*(?:[★☆⭐✭✮✯✰]+|️)+\s*$")
 TRAILING_UPLOADER_RE = re.compile(r"\s+\b[a-z][a-z0-9]*\d{2,}[a-z0-9]*\b\s*$", flags=re.I)
+PLAYBACK_TRANSCODE_AUDIO_CODECS = {
+    "ac3",
+    "eac3",
+    "dts",
+    "dca",
+    "truehd",
+    "mlp",
+    "flac",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_f32le",
+}
+PLAYBACK_OPTIMIZATION_CONTAINERS = {
+    "avi",
+    "flv",
+    "m2ts",
+    "mkv",
+    "mov",
+    "mpeg",
+    "mpg",
+    "ogv",
+    "ts",
+    "webm",
+    "wmv",
+}
 TITLE_SMALL_WORDS = {
     "a",
     "an",
@@ -666,7 +694,7 @@ def parse_media_file(path: Path, library: str, default_kind: str) -> dict[str, A
             item["grandparent_title"] = artist
     if episode:
         item.update(episode)
-    return item
+    return apply_playback_optimization_fields(item)
 
 
 def normalize_sort_title(title: str) -> str:
@@ -724,6 +752,33 @@ def audio_tracks_from_probe_streams(streams: list[dict[str, Any]]) -> list[dict[
         track["label"] = audio_track_label(track)
         tracks.append({key: value for key, value in track.items() if value not in {None, ""}})
     return tracks
+
+
+def playback_optimization_reason(item: dict[str, Any]) -> str | None:
+    if item.get("kind") == "music":
+        return None
+    tracks = item.get("audio_tracks") if isinstance(item.get("audio_tracks"), list) else []
+    for track in tracks:
+        codec = str(track.get("codec") or "").strip().lower()
+        if codec in PLAYBACK_TRANSCODE_AUDIO_CODECS:
+            label = str(track.get("label") or codec.upper()).strip()
+            return f"Audio track {label} needs browser-safe transcoding"
+    container = str(item.get("container") or "").strip().lower()
+    if container in PLAYBACK_OPTIMIZATION_CONTAINERS:
+        return f"{container.upper()} container may need browser-safe playback cache"
+    return None
+
+
+def apply_playback_optimization_fields(item: dict[str, Any]) -> dict[str, Any]:
+    reason = playback_optimization_reason(item)
+    item["playback_optimization_candidate"] = 1 if reason else 0
+    item["playback_optimization_reason"] = reason
+    if not reason:
+        item["playback_optimized_at"] = None
+        clear_fields = set(item.get("_clear_fields") or [])
+        clear_fields.update({"playback_optimization_reason", "playback_optimized_at"})
+        item["_clear_fields"] = clear_fields
+    return item
 
 
 def safe_int(value: Any) -> int | None:
@@ -1005,6 +1060,7 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
     existing = conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
     payload = sanitize_media_item(dict(item))
+    apply_playback_optimization_fields(payload)
     clear_fields = set(payload.get("_clear_fields") or [])
     payload.setdefault("summary", None)
     payload.setdefault("label_dirty", 1)

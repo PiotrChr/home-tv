@@ -165,12 +165,13 @@ def test_hls_transcodes_10_bit_ac3_mkv_to_browser_safe_h264_aac(tmp_path) -> Non
     )
 
     manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
-    result = manager.start(10, source, expected_duration_seconds=2)
+    result = manager.start(10, source, expected_duration_seconds=2, vod=True)
     assert result["status"] == "started"
     proc = manager.processes[(10, 0, 0)]
     assert proc.wait(timeout=30) == 0
     segment = manager.job_dir(10).joinpath("seg00000.ts")
     assert segment.exists()
+    assert "#EXT-X-PLAYLIST-TYPE:VOD" in manager.manifest_path(10).read_text()
 
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(segment)],

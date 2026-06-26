@@ -39,6 +39,12 @@ class HlsManager:
         except OSError:
             return False
 
+    def _manifest_is_vod(self, manifest: Path) -> bool:
+        try:
+            return "#EXT-X-PLAYLIST-TYPE:VOD" in manifest.read_text(errors="ignore")
+        except OSError:
+            return False
+
     def _manifest_duration_seconds(self, manifest: Path) -> float:
         try:
             lines = manifest.read_text(errors="ignore").splitlines()
@@ -55,8 +61,16 @@ class HlsManager:
                 continue
         return duration
 
-    def _manifest_is_reusable(self, manifest: Path, start_seconds: int, expected_duration_seconds: float | None = None) -> bool:
+    def _manifest_is_reusable(
+        self,
+        manifest: Path,
+        start_seconds: int,
+        expected_duration_seconds: float | None = None,
+        require_vod: bool = False,
+    ) -> bool:
         if not manifest.exists() or not self._manifest_complete(manifest):
+            return False
+        if require_vod and not self._manifest_is_vod(manifest):
             return False
         if expected_duration_seconds is None or expected_duration_seconds <= 0:
             return True
@@ -70,12 +84,13 @@ class HlsManager:
         manifest: Path,
         key: tuple[int, int, int],
         expected_duration_seconds: float | None = None,
+        require_vod: bool = False,
     ) -> None:
         proc = self.processes.get(key)
         if proc and proc.poll() is None:
             return
         self.processes.pop(key, None)
-        if manifest.exists() and not self._manifest_is_reusable(manifest, key[2], expected_duration_seconds):
+        if manifest.exists() and not self._manifest_is_reusable(manifest, key[2], expected_duration_seconds, require_vod):
             for child in manifest.parent.iterdir():
                 if child.is_file() and (child.name == "index.m3u8" or child.name == "ffmpeg.log" or child.name.startswith("seg")):
                     child.unlink(missing_ok=True)
@@ -92,6 +107,21 @@ class HlsManager:
     def manifest_path(self, media_id: int, audio_track: int = 0, start_seconds: int = 0) -> Path:
         return self.job_dir(media_id, audio_track, start_seconds) / "index.m3u8"
 
+    def manifest_ready(
+        self,
+        media_id: int,
+        audio_track: int = 0,
+        start_seconds: int = 0,
+        expected_duration_seconds: float | None = None,
+        require_vod: bool = False,
+    ) -> bool:
+        return self._manifest_is_reusable(
+            self.manifest_path(media_id, audio_track, start_seconds),
+            start_seconds,
+            expected_duration_seconds,
+            require_vod,
+        )
+
     def start(
         self,
         media_id: int,
@@ -99,6 +129,7 @@ class HlsManager:
         audio_track: int = 0,
         start_seconds: int = 0,
         expected_duration_seconds: float | None = None,
+        vod: bool = False,
     ) -> dict[str, str | int | bool]:
         audio_track = max(0, int(audio_track or 0))
         start_seconds = max(0, int(start_seconds or 0))
@@ -107,7 +138,7 @@ class HlsManager:
         job_dir.mkdir(parents=True, exist_ok=True)
         manifest = self.manifest_path(media_id, audio_track, start_seconds)
         self._stop_other_sessions(media_id, audio_track, key)
-        self._discard_stale_manifest(manifest, key, expected_duration_seconds)
+        self._discard_stale_manifest(manifest, key, expected_duration_seconds, require_vod=vod)
         job_dir.mkdir(parents=True, exist_ok=True)
         proc = self.processes.get(key)
         if proc and proc.poll() is None:
@@ -129,6 +160,7 @@ class HlsManager:
 
         log_path = job_dir / "ffmpeg.log"
         segment_pattern = str(job_dir / "seg%05d.ts")
+        playlist_type = "vod" if vod else "event"
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -173,7 +205,7 @@ class HlsManager:
             "-hls_flags",
             "independent_segments+temp_file",
             "-hls_playlist_type",
-            "event",
+            playlist_type,
             "-hls_segment_filename",
             segment_pattern,
             str(manifest),

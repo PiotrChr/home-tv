@@ -212,3 +212,105 @@ def test_hls_asset_starts_missing_manifest_with_duration(monkeypatch, tmp_path) 
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_hls_start_prefers_existing_optimized_vod_cache(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/optimized.mkv",
+            "title": "Optimized",
+            "sort_title": "optimized",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 600.0,
+            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    monkeypatch.setattr(app_module.hls, "manifest_ready", lambda *args, **kwargs: True)
+
+    def fail_start(*args, **kwargs):
+        raise AssertionError("optimized VOD cache should be reused for seeks")
+
+    monkeypatch.setattr(app_module.hls, "start", fail_start)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "optimized-user", "password": "correct horse battery staple"})
+
+        response = client.post(f"/api/media/{media_id}/hls/start", params={"start_seconds": 240})
+
+        assert response.status_code == 200
+        assert response.json()["start_seconds"] == 0
+        assert response.json()["manifest"] == "index.m3u8"
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_admin_can_queue_playback_optimization(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/ac3.mkv",
+            "title": "AC3 Movie",
+            "sort_title": "ac3 movie",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    hls_calls = []
+
+    def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0, expected_duration_seconds=None, vod=False):
+        hls_calls.append((media_id_arg, str(source), audio_track, start_seconds, expected_duration_seconds, vod))
+        return {
+            "media_id": media_id_arg,
+            "audio_track": audio_track,
+            "start_seconds": start_seconds,
+            "status": "ready",
+            "ready": True,
+        }
+
+    monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
+    monkeypatch.setattr(app_module.hls, "manifest_ready", lambda *args, **kwargs: True)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "opt-admin", "password": "correct horse battery staple"})
+
+        response = client.post(f"/api/media/{media_id}/optimize-playback")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
+        assert hls_calls == [(media_id, "/movies/ac3.mkv", 0, 0, 300.0, True)]
+        row = conn.execute("SELECT playback_optimized_at FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert row["playback_optimized_at"]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

@@ -300,6 +300,8 @@ def test_parse_media_file_keeps_director_movie_folder_as_movie() -> None:
     assert item.get("season_number") is None
     assert item["title"] == "Aguirre The Wrath Of God"
     assert item["year"] == 1972
+    assert item["playback_optimization_candidate"] == 1
+    assert "MKV" in item["playback_optimization_reason"]
 
 
 def test_parse_media_file_canonicalizes_small_words_in_show_title() -> None:
@@ -1191,6 +1193,9 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "label_dirty" in columns
     assert "label_cleaned_at" in columns
     assert "art_source" in columns
+    assert "playback_optimization_candidate" in columns
+    assert "playback_optimization_reason" in columns
+    assert "playback_optimized_at" in columns
     user_settings_columns = {row[1] for row in migrated.execute("PRAGMA table_info(user_settings)").fetchall()}
     assert "language" in user_settings_columns
     tables = {row[0] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
