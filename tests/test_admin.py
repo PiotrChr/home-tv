@@ -75,15 +75,20 @@ def test_admin_backend_events_are_listed_and_paginated() -> None:
             media_id=44,
             data={"worker": "home-tv-convert"},
         )
+        third = app_module.emit_backend_event("scan", "Scan complete", detail="Done")
 
-        listed = client.get("/api/admin/events").json()
-        assert listed["latest_id"] == second["id"]
-        assert [item["message"] for item in listed["items"]] == ["Scan started", "Playback conversion failed"]
-        assert listed["items"][1]["level"] == "error"
-        assert listed["items"][1]["media_id"] == 44
+        listed = client.get("/api/admin/events", params={"limit": 2}).json()
+        assert listed["latest_id"] == third["id"]
+        assert listed["has_more_older"] is True
+        assert [item["message"] for item in listed["items"]] == ["Playback conversion failed", "Scan complete"]
+        assert listed["items"][0]["level"] == "error"
+        assert listed["items"][0]["media_id"] == 44
 
         after = client.get("/api/admin/events", params={"after_id": first["id"]}).json()
-        assert [item["id"] for item in after["items"]] == [second["id"]]
+        assert [item["id"] for item in after["items"]] == [second["id"], third["id"]]
+
+        before = client.get("/api/admin/events", params={"limit": 1, "before_id": third["id"]}).json()
+        assert [item["id"] for item in before["items"]] == [second["id"]]
     finally:
         with app_module.BACKEND_EVENT_LOCK:
             app_module.BACKEND_EVENTS.clear()
@@ -649,6 +654,9 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
             self.target(*self.args, **self.kwargs)
 
     monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
     with app_module.SCAN_JOB_LOCK:
         app_module.SCAN_JOBS.clear()
         app_module.SCAN_JOBS["job"] = {
@@ -671,9 +679,15 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
         assert app_module.SCAN_JOBS["job"]["status"] == "complete"
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversion_candidates"] == 1
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 0
+        assert "Playback conversion candidates flagged" in [
+            event["message"] for event in app_module.backend_event_rows(limit=20)
+        ]
     finally:
         with app_module.SCAN_JOB_LOCK:
             app_module.SCAN_JOBS.clear()
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
 
 
 def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, monkeypatch) -> None:

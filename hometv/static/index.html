@@ -402,11 +402,19 @@
               <h3>Backend events</h3>
               <p id="events-summary" class="section-subtitle">Recent scans, conversions, cleanups, and backend errors.</p>
             </div>
-            <button id="events-refresh" type="button"><i data-lucide="refresh-cw"></i><span>Refresh</span></button>
+            <div class="events-controls">
+              <button id="events-newer" type="button"><i data-lucide="chevron-left"></i><span>Newer</span></button>
+              <button id="events-refresh" type="button"><i data-lucide="refresh-cw"></i><span>Refresh</span></button>
+              <button id="events-older" type="button"><span>Older</span><i data-lucide="chevron-right"></i></button>
+            </div>
           </section>
           <section class="dashboard-section backend-events-panel">
             <div id="events-list" class="backend-event-list"></div>
             <div id="events-empty" class="empty compact-empty hidden">No backend events yet.</div>
+            <footer class="backend-events-pager">
+              <button id="events-newer-bottom" type="button"><i data-lucide="chevron-left"></i><span>Newer</span></button>
+              <button id="events-older-bottom" type="button"><span>Older</span><i data-lucide="chevron-right"></i></button>
+            </footer>
           </section>
         </section>
 

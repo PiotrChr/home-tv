@@ -481,11 +481,17 @@ def emit_backend_event(
     return dict(event)
 
 
-def backend_event_rows(limit: int = 100, after_id: int | None = None) -> list[dict[str, Any]]:
+def backend_event_rows(
+    limit: int = 100,
+    after_id: int | None = None,
+    before_id: int | None = None,
+) -> list[dict[str, Any]]:
     with BACKEND_EVENT_LOCK:
         rows = [dict(item) for item in BACKEND_EVENTS]
     if after_id is not None:
         rows = [row for row in rows if int(row.get("id") or 0) > after_id]
+    if before_id is not None:
+        rows = [row for row in rows if int(row.get("id") or 0) < before_id]
     return rows[-limit:]
 
 
@@ -494,15 +500,36 @@ def latest_backend_event_id() -> int:
         return BACKEND_EVENT_SEQUENCE
 
 
+def oldest_backend_event_id() -> int:
+    with BACKEND_EVENT_LOCK:
+        if not BACKEND_EVENTS:
+            return 0
+        return int(BACKEND_EVENTS[0].get("id") or 0)
+
+
 @app.get("/api/admin/events")
 def admin_backend_events(
     user: User,
-    limit: int = Query(120, ge=1, le=300),
+    limit: int = Query(40, ge=1, le=120),
     after_id: int | None = Query(None, ge=0),
+    before_id: int | None = Query(None, ge=1),
 ) -> dict[str, Any]:
     require_admin(user)
-    items = backend_event_rows(limit=limit, after_id=after_id)
-    return {"items": items, "latest_id": latest_backend_event_id(), "limit": limit}
+    items = backend_event_rows(limit=limit, after_id=after_id, before_id=before_id)
+    oldest_retained_id = oldest_backend_event_id()
+    oldest_item_id = int(items[0]["id"]) if items else 0
+    newest_item_id = int(items[-1]["id"]) if items else 0
+    latest_id = latest_backend_event_id()
+    return {
+        "items": items,
+        "latest_id": latest_id,
+        "oldest_id": oldest_retained_id,
+        "newest_item_id": newest_item_id,
+        "oldest_item_id": oldest_item_id,
+        "has_more_older": bool(items and oldest_retained_id and oldest_item_id > oldest_retained_id),
+        "has_more_newer": bool(items and newest_item_id < latest_id),
+        "limit": limit,
+    }
 
 
 def clean_list_name(name: str) -> str:
@@ -4935,6 +4962,21 @@ def run_scan_job(job_id: str) -> None:
         result["playback_conversions_queued"] = (
             queue_playback_conversions_after_scan() if settings.auto_queue_playback_conversions else 0
         )
+        if result["playback_conversion_candidates"] and not result["playback_conversions_queued"]:
+            emit_backend_event(
+                "playback_conversion",
+                "Playback conversion candidates flagged",
+                detail=(
+                    f"{result['playback_conversion_candidates']} title"
+                    f"{'s' if result['playback_conversion_candidates'] != 1 else ''} flagged. "
+                    "No conversions were queued automatically."
+                ),
+                data={
+                    "job_id": job_id,
+                    "candidates": result["playback_conversion_candidates"],
+                    "auto_queue": bool(settings.auto_queue_playback_conversions),
+                },
+            )
         scan_job_update(job_id, status="complete", step="complete", detail="Scan complete", result={"status": "ok", **result})
         emit_backend_event(
             "scan",

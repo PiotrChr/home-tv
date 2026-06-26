@@ -71,6 +71,12 @@ const state = {
   backendEvents: {
     items: [],
     latestId: 0,
+    oldestRetainedId: 0,
+    beforeId: null,
+    cursorStack: [],
+    hasMoreOlder: false,
+    hasMoreNewer: false,
+    pageSize: 40,
     poll: null,
   },
   currentPlayback: null,
@@ -1401,6 +1407,18 @@ function bindEvents() {
   });
   el("events-refresh").addEventListener("click", () => loadBackendEvents({ reset: true }).catch((error) => {
     showToast("Events refresh failed", error.message, 8000);
+  }));
+  el("events-newer").addEventListener("click", () => showNewerBackendEvents().catch((error) => {
+    showToast("Events page failed", error.message, 8000);
+  }));
+  el("events-older").addEventListener("click", () => showOlderBackendEvents().catch((error) => {
+    showToast("Events page failed", error.message, 8000);
+  }));
+  el("events-newer-bottom").addEventListener("click", () => showNewerBackendEvents().catch((error) => {
+    showToast("Events page failed", error.message, 8000);
+  }));
+  el("events-older-bottom").addEventListener("click", () => showOlderBackendEvents().catch((error) => {
+    showToast("Events page failed", error.message, 8000);
   }));
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
@@ -4383,10 +4401,51 @@ async function saveMovieTaste() {
 }
 
 async function loadBackendEvents(options = {}) {
-  const data = await api("/api/admin/events?limit=120");
+  if (options.reset) {
+    state.backendEvents.beforeId = null;
+    state.backendEvents.cursorStack = [];
+  }
+  const beforeId = Object.prototype.hasOwnProperty.call(options, "beforeId")
+    ? options.beforeId
+    : state.backendEvents.beforeId;
+  const params = new URLSearchParams({ limit: String(state.backendEvents.pageSize || 40) });
+  if (beforeId) params.set("before_id", String(beforeId));
+  const data = await api(`/api/admin/events?${params.toString()}`);
   state.backendEvents.items = data.items || [];
   state.backendEvents.latestId = Number(data.latest_id || 0);
+  state.backendEvents.oldestRetainedId = Number(data.oldest_id || 0);
+  state.backendEvents.beforeId = beforeId || null;
+  state.backendEvents.hasMoreOlder = Boolean(data.has_more_older);
+  state.backendEvents.hasMoreNewer = Boolean(state.backendEvents.cursorStack.length || data.has_more_newer);
   renderBackendEvents(options);
+}
+
+async function showOlderBackendEvents() {
+  if (!state.backendEvents.hasMoreOlder || !state.backendEvents.items.length) return;
+  const oldest = Math.min(...state.backendEvents.items.map((item) => Number(item.id || 0)).filter(Boolean));
+  if (!oldest) return;
+  const previousBeforeId = state.backendEvents.beforeId;
+  state.backendEvents.cursorStack.push(previousBeforeId);
+  try {
+    await loadBackendEvents({ beforeId: oldest });
+  } catch (error) {
+    state.backendEvents.cursorStack.pop();
+    throw error;
+  }
+}
+
+async function showNewerBackendEvents() {
+  if (!state.backendEvents.cursorStack.length) {
+    await loadBackendEvents({ reset: true });
+    return;
+  }
+  const previousBeforeId = state.backendEvents.cursorStack.pop();
+  try {
+    await loadBackendEvents({ beforeId: previousBeforeId });
+  } catch (error) {
+    state.backendEvents.cursorStack.push(previousBeforeId);
+    throw error;
+  }
 }
 
 function startBackendEventPolling() {
@@ -4396,6 +4455,7 @@ function startBackendEventPolling() {
       stopBackendEventPolling();
       return;
     }
+    if (state.backendEvents.beforeId) return;
     loadBackendEvents().catch(() => {});
   }, 3000);
 }
@@ -4415,8 +4475,16 @@ function renderBackendEvents() {
   el("events-empty").classList.toggle("hidden", items.length > 0);
   const latestItem = items.length ? items[items.length - 1] : null;
   el("events-summary").textContent = items.length
-    ? `${pluralize(items.length, "event")} retained locally · latest #${state.backendEvents.latestId || latestItem?.id || 0}`
+    ? `${pluralize(items.length, "event")} shown · latest #${state.backendEvents.latestId || latestItem?.id || 0}`
     : "Recent scans, conversions, cleanups, and backend errors.";
+  for (const id of ["events-newer", "events-newer-bottom"]) {
+    el(id).disabled = !state.backendEvents.cursorStack.length;
+  }
+  for (const id of ["events-older", "events-older-bottom"]) {
+    el(id).disabled = !state.backendEvents.hasMoreOlder;
+  }
+  el("events-newer-bottom").classList.toggle("hidden", !items.length);
+  el("events-older-bottom").classList.toggle("hidden", !items.length);
   container.innerHTML = "";
   for (const event of [...items].reverse()) {
     const article = document.createElement("article");
@@ -4429,7 +4497,10 @@ function renderBackendEvents() {
         <span class="backend-event-level">${escapeHtml(level)}</span>
         <span class="backend-event-copy">
           <strong>${escapeHtml(event.message || "Backend event")}</strong>
-          <small>${escapeHtml([event.category, formatDateTime(event.created_at)].filter(Boolean).join(" · "))}</small>
+          <small>
+            ${escapeHtml([`#${event.id}`, event.category, formatDateTime(event.created_at)].filter(Boolean).join(" · "))}
+            ${event.detail ? `<span>${escapeHtml(event.detail)}</span>` : ""}
+          </small>
         </span>
         ${event.media_id ? `<span class="backend-event-ref">#${escapeHtml(event.media_id)}</span>` : ""}
       </div>
