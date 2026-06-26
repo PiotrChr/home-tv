@@ -122,6 +122,7 @@ def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeyp
         }
 
     monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
+    monkeypatch.setattr(app_module.hls, "wait_for_manifest", lambda *args, **kwargs: True)
 
     def override_db():
         yield conn
@@ -145,8 +146,10 @@ def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeyp
         assert seek_hls.status_code == 200
         assert seek_hls.json()["manifest"] == "audio-1/from-125/index.m3u8"
         assert hls_calls[-1] == (media_id, "/movies/multiaudio.mkv", 1, 125, 100.0)
-        assert app_module.parse_hls_filename("audio-1/from-125/seg00001.ts") == (1, 125, "seg00001.ts")
+        assert app_module.parse_hls_filename("audio-1/from-125/seg00001.ts") == (1, 125, False, "seg00001.ts")
+        assert app_module.parse_hls_filename("audio-1/optimized/seg00001.ts") == (1, 0, True, "seg00001.ts")
         assert app_module.hls_manifest_filename(0, 125) == "from-125/index.m3u8"
+        assert app_module.hls_manifest_filename(1, 0, optimized=True) == "audio-1/optimized/index.m3u8"
 
         missing = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 2})
         assert missing.status_code == 400
@@ -254,7 +257,8 @@ def test_hls_start_prefers_existing_optimized_vod_cache(monkeypatch) -> None:
 
         assert response.status_code == 200
         assert response.json()["start_seconds"] == 0
-        assert response.json()["manifest"] == "index.m3u8"
+        assert response.json()["optimized"] is True
+        assert response.json()["manifest"] == "optimized/index.m3u8"
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

@@ -6346,12 +6346,15 @@ def start_hls(
             ),
         )
         conn.commit()
-    if start_seconds > 0 and hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
+    optimized = False
+    if hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
         start_seconds = 0
+        optimized = True
         result = {
             "media_id": media_id,
             "audio_track": audio_track,
             "start_seconds": 0,
+            "optimized": True,
             "status": "ready",
             "ready": True,
         }
@@ -6363,35 +6366,44 @@ def start_hls(
             start_seconds,
             expected_duration_seconds=row["duration_seconds"],
         )
-    result["manifest"] = hls_manifest_filename(audio_track, start_seconds)
+        if not result.get("ready"):
+            result["ready"] = hls.wait_for_manifest(media_id, audio_track, start_seconds, seconds=12.0)
+        optimized = bool(result.get("optimized"))
+    result["manifest"] = hls_manifest_filename(audio_track, start_seconds, optimized=optimized)
     return result
 
 
-def hls_manifest_filename(audio_track: int, start_seconds: int = 0) -> str:
+def hls_manifest_filename(audio_track: int, start_seconds: int = 0, optimized: bool = False) -> str:
     audio_track = max(0, int(audio_track or 0))
     start_seconds = max(0, int(start_seconds or 0))
     parts: list[str] = []
     if audio_track > 0:
         parts.append(f"audio-{audio_track}")
+    if optimized:
+        parts.append("optimized")
     if start_seconds > 0:
         parts.append(f"from-{start_seconds}")
     parts.append("index.m3u8")
     return "/".join(parts)
 
 
-def parse_hls_filename(filename: str) -> tuple[int, int, str]:
+def parse_hls_filename(filename: str) -> tuple[int, int, bool, str]:
     audio_track = 0
     start_seconds = 0
+    optimized = False
     remainder = filename
     audio_match = re.match(r"^audio-(\d+)/(.*)$", remainder)
     if audio_match:
         audio_track = int(audio_match.group(1))
         remainder = audio_match.group(2)
+    if remainder.startswith("optimized/"):
+        optimized = True
+        remainder = remainder.removeprefix("optimized/")
     start_match = re.match(r"^from-(\d+)/(.*)$", remainder)
     if start_match:
         start_seconds = int(start_match.group(1))
         remainder = start_match.group(2)
-    return audio_track, start_seconds, remainder
+    return audio_track, start_seconds, optimized, remainder
 
 
 @app.get("/api/media/{media_id}/hls/{filename:path}")
@@ -6399,14 +6411,17 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
     row = conn.execute("SELECT path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
-    audio_track, start_seconds, asset_filename = parse_hls_filename(filename)
-    root = hls.job_dir(media_id, audio_track, start_seconds).resolve()
+    audio_track, start_seconds, optimized, asset_filename = parse_hls_filename(filename)
+    if optimized:
+        root = hls.job_dir(media_id, audio_track, start_seconds, vod=True).resolve()
+    else:
+        root = hls.job_dir(media_id, audio_track, start_seconds).resolve()
     target = (root / asset_filename).resolve()
     try:
         target.relative_to(root)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid HLS path")
-    if asset_filename == "index.m3u8" and not target.exists():
+    if asset_filename == "index.m3u8" and not target.exists() and not optimized:
         hls.start(
             media_id,
             Path(row["path"]),
@@ -6466,7 +6481,7 @@ def mark_media_playback_optimization_complete(
 
 
 def watch_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> None:
-    proc = hls.processes.get((media_id, audio_track, 0))
+    proc = hls.processes.get(hls.process_key(media_id, audio_track, 0, vod=True))
     if proc and proc.poll() is None:
         try:
             proc.wait()
@@ -6553,7 +6568,12 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
             daemon=True,
         )
         thread.start()
-    return {"status": result.get("status"), "media_id": media_id, "reason": reason, "manifest": hls_manifest_filename(audio_track, 0)}
+    return {
+        "status": result.get("status"),
+        "media_id": media_id,
+        "reason": reason,
+        "manifest": hls_manifest_filename(audio_track, 0, optimized=True),
+    }
 
 
 @app.post("/api/series/{show_title:path}/optimize-playback")

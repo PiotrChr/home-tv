@@ -78,6 +78,7 @@ const state = {
   selectedProgress: null,
   hls: null,
   hlsStartOffsetSeconds: 0,
+  hlsOptimized: false,
   hlsLoadToken: 0,
   hlsSeekTimer: null,
   pendingSeekPositionSeconds: null,
@@ -6781,6 +6782,7 @@ function startDirectPlayback() {
   }
   const video = el("video-player");
   video.src = src;
+  state.hlsOptimized = false;
   video.volume = Number(el("bar-volume").value || 1);
   attachTracks(video);
   bindPlaybackProgress(video);
@@ -6822,11 +6824,13 @@ async function startHlsPlayback(options = {}) {
   const result = await api(`/api/media/${mediaId}/hls/start?${params.toString()}`, { method: "POST" });
   if (state.hlsLoadToken !== loadToken || state.selected?.id !== mediaId) return;
   const manifestStartSeconds = Number(result.start_seconds ?? startSeconds);
-  const manifest = `/api/media/${mediaId}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds)}`;
+  const optimized = Boolean(result.optimized);
+  const manifest = `/api/media/${mediaId}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds, optimized)}`;
   const video = el("video-player");
   destroyHls();
   state.playbackMode = "hls";
   state.hlsStartOffsetSeconds = manifestStartSeconds;
+  state.hlsOptimized = optimized;
   state.pendingSeekPositionSeconds = null;
   state.selectedAudioTrackIndex = audioTrackIndex;
   state.selectedProgress = { ...(state.selectedProgress || {}), position_seconds: position, completed: false };
@@ -6849,6 +6853,7 @@ async function startHlsPlayback(options = {}) {
   } else {
     state.playbackMode = "direct";
     state.hlsStartOffsetSeconds = 0;
+    state.hlsOptimized = false;
     if (requiresTranscode) {
       throw new Error("This audio track needs HLS transcoding, but HLS playback is not supported in this browser.");
     }
@@ -6859,14 +6864,18 @@ async function startHlsPlayback(options = {}) {
   bindPlaybackProgress(video);
   updateCustomPlayerBar();
   renderAudioTrackSelector(state.selected);
+  if (!optimized && startSeconds > 0 && Number(state.selected?.playback_optimization_candidate || 0) === 1) {
+    showToast("Preparing seek", "This file is being transcoded from the new position. Use Optimize playback for faster seeking.", 5200);
+  }
   if (shouldAutoplay && !state.hls) video.play().catch(() => {});
 }
 
-function hlsManifestFilename(audioTrackIndex, startSeconds = 0) {
+function hlsManifestFilename(audioTrackIndex, startSeconds = 0, optimized = false) {
   const index = Math.max(0, Number(audioTrackIndex || 0));
   const start = Math.max(0, Math.floor(Number(startSeconds || 0)));
   const parts = [];
   if (index > 0) parts.push(`audio-${index}`);
+  if (optimized) parts.push("optimized");
   if (start > 0) parts.push(`from-${start}`);
   parts.push("index.m3u8");
   return parts.join("/");
@@ -7232,8 +7241,9 @@ function updatePlaybackModeControls() {
   hls.setAttribute("aria-pressed", String(isHls));
   direct.title = hlsRequired ? "Direct is unavailable for this codec" : "Direct";
   hls.title = hlsRequired ? "HLS transcoding is required for this title" : "HLS";
-  mode.textContent = isMusic ? "Audio" : isHls ? "HLS" : "Direct";
+  mode.textContent = isMusic ? "Audio" : isHls ? (state.hlsOptimized ? "HLS cache" : "HLS live") : "Direct";
   mode.classList.toggle("hls", isHls);
+  mode.classList.toggle("optimized", isHls && state.hlsOptimized);
 }
 
 function toggleCurrentPlayback() {

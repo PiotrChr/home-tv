@@ -52,8 +52,31 @@ def test_hls_start_stops_previous_session_for_same_media_and_audio(tmp_path, mon
     assert len(processes) == 2
     assert processes[0].terminated
     assert not processes[1].terminated
-    assert (1, 0, 0) not in manager.processes
-    assert (1, 0, 120) in manager.processes
+    assert (1, 0, 0, "event") not in manager.processes
+    assert (1, 0, 120, "event") in manager.processes
+
+
+def test_hls_vod_cache_isolated_from_event_sessions(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    processes: list[FakeProcess] = []
+
+    def fake_popen(*args, **kwargs):
+        process = FakeProcess()
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", fake_popen)
+
+    vod = manager.start(7, Path("/media/show.mkv"), audio_track=0, start_seconds=0, vod=True)
+    event = manager.start(7, Path("/media/show.mkv"), audio_track=0, start_seconds=180)
+
+    assert vod["status"] == "started"
+    assert event["status"] == "started"
+    assert manager.manifest_path(7, vod=True).parent.name == "optimized"
+    assert manager.manifest_path(7).parent.name == "7"
+    assert not processes[0].terminated
+    assert (7, 0, 0, "vod") in manager.processes
+    assert (7, 0, 180, "event") in manager.processes
 
 
 def test_hls_start_restarts_stale_incomplete_manifest(tmp_path, monkeypatch) -> None:
@@ -167,11 +190,11 @@ def test_hls_transcodes_10_bit_ac3_mkv_to_browser_safe_h264_aac(tmp_path) -> Non
     manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
     result = manager.start(10, source, expected_duration_seconds=2, vod=True)
     assert result["status"] == "started"
-    proc = manager.processes[(10, 0, 0)]
+    proc = manager.processes[(10, 0, 0, "vod")]
     assert proc.wait(timeout=30) == 0
-    segment = manager.job_dir(10).joinpath("seg00000.ts")
+    segment = manager.job_dir(10, vod=True).joinpath("seg00000.ts")
     assert segment.exists()
-    assert "#EXT-X-PLAYLIST-TYPE:VOD" in manager.manifest_path(10).read_text()
+    assert "#EXT-X-PLAYLIST-TYPE:VOD" in manager.manifest_path(10, vod=True).read_text()
 
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(segment)],

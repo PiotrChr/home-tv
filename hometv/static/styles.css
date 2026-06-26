@@ -3752,6 +3752,12 @@ video {
   background: rgba(82, 211, 153, 0.1);
 }
 
+.playback-mode-badge.optimized {
+  border-color: rgba(147, 197, 253, 0.62);
+  color: #93c5fd;
+  background: rgba(147, 197, 253, 0.1);
+}
+
 .details-panel {
   border-left: 1px solid var(--line);
   padding: 16px;
@@ -4129,7 +4135,7 @@ video {
 
 .subtitle-dialog-layout {
   display: grid;
-  grid-template-columns: minmax(300px, 0.9fr) minmax(420px, 1.1fr);
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
   grid-template-rows: auto minmax(0, 1fr);
   gap: 14px;
   height: 100%;
@@ -4149,6 +4155,7 @@ video {
 .subtitle-dialog-section {
   display: grid;
   gap: 10px;
+  min-width: 0;
   min-height: 0;
   padding: 14px;
   border: 1px solid rgba(63, 79, 85, 0.72);
@@ -4197,6 +4204,7 @@ video {
 #subtitle-provider-status {
   flex: 0 0 auto;
   max-width: 45%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4302,10 +4310,13 @@ video {
 #subtitle-results {
   display: grid;
   gap: 8px;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding-right: 4px;
+  padding-right: 8px;
+  padding-bottom: 8px;
   align-content: start;
+  scrollbar-gutter: stable;
 }
 
 #subtitle-list {
@@ -4319,9 +4330,10 @@ video {
 
 .subtitle-row {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
+  min-width: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -4340,6 +4352,11 @@ video {
   padding: 0;
 }
 
+.subtitle-row > div {
+  min-width: 0;
+  overflow: hidden;
+}
+
 .subtitle-row strong,
 .subtitle-row small {
   display: block;
@@ -4348,6 +4365,7 @@ video {
 
 .subtitle-row strong {
   overflow: hidden;
+  overflow-wrap: anywhere;
   text-overflow: ellipsis;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -4362,6 +4380,15 @@ video {
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
+  overflow: hidden;
+}
+
+.subtitle-row small span {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
 }
 
 .subtitle-status {
