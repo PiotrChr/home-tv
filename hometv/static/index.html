@@ -63,6 +63,9 @@
             <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
               <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
             </button>
+            <button class="nav" data-view="events" data-admin-only="true" data-tooltip="Backend events" title="Backend events">
+              <i data-lucide="square-terminal"></i><span>Events</span>
+            </button>
             <button class="nav" data-view="feedback" data-count-key="feedback" data-admin-only="true" data-tooltip="User feedback" title="User feedback">
               <i data-lucide="message-square-warning"></i><span>Feedback</span><small class="nav-count hidden"></small>
             </button>
@@ -389,6 +392,21 @@
           <section class="dashboard-section movie-requests-panel">
             <div id="feedback-list" class="social-list"></div>
             <div id="feedback-empty" class="empty compact-empty hidden">No unresolved feedback.</div>
+          </section>
+        </section>
+
+        <section id="events-view" class="metrics-view hidden">
+          <section class="catalog-header">
+            <div>
+              <p class="eyebrow">Admin</p>
+              <h3>Backend events</h3>
+              <p id="events-summary" class="section-subtitle">Recent scans, conversions, cleanups, and backend errors.</p>
+            </div>
+            <button id="events-refresh" type="button"><i data-lucide="refresh-cw"></i><span>Refresh</span></button>
+          </section>
+          <section class="dashboard-section backend-events-panel">
+            <div id="events-list" class="backend-event-list"></div>
+            <div id="events-empty" class="empty compact-empty hidden">No backend events yet.</div>
           </section>
         </section>
 

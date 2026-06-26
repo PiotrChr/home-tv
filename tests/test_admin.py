@@ -34,6 +34,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert client.get("/api/admin/catalog").status_code == 403
         assert client.get("/api/admin/catalog/search", params={"q": "matrix"}).status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
+        assert client.get("/api/admin/events").status_code == 403
         assert client.get("/api/admin/feedback").status_code == 403
         assert client.get("/api/admin/movie-requests").status_code == 403
 
@@ -44,6 +45,49 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert metrics.status_code == 200
         assert metrics.json()["users"]["total"] == 2
     finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_admin_backend_events_are_listed_and_paginated() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        assert client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
+
+        first = app_module.emit_backend_event("scan", "Scan started", detail="Preparing scan")
+        second = app_module.emit_backend_event(
+            "playback_conversion",
+            "Playback conversion failed",
+            level="error",
+            detail="ffmpeg exited",
+            media_id=44,
+            data={"worker": "home-tv-convert"},
+        )
+
+        listed = client.get("/api/admin/events").json()
+        assert listed["latest_id"] == second["id"]
+        assert [item["message"] for item in listed["items"]] == ["Scan started", "Playback conversion failed"]
+        assert listed["items"][1]["level"] == "error"
+        assert listed["items"][1]["media_id"] == 44
+
+        after = client.get("/api/admin/events", params={"after_id": first["id"]}).json()
+        assert [item["id"] for item in after["items"]] == [second["id"]]
+    finally:
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
         app_module.app.dependency_overrides.clear()
         conn.close()
 
@@ -595,6 +639,80 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(app_module, "settings", test_settings)
     monkeypatch.setattr(app_module, "scanner", FakeScanner())
+    class InstantThread:
+        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
+            self.target = target
+            self.args = args
+            self.kwargs = kwargs or {}
+
+        def start(self):
+            self.target(*self.args, **self.kwargs)
+
+    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    with app_module.SCAN_JOB_LOCK:
+        app_module.SCAN_JOBS.clear()
+        app_module.SCAN_JOBS["job"] = {
+            "id": "job",
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued library scan",
+            "current": None,
+            "total": None,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+        }
+    try:
+        app_module.run_scan_job("job")
+        with connect(test_settings.db_path) as conn:
+            media = conn.execute("SELECT * FROM media WHERE path = ?", ("/movies/background-arrival.mkv",)).fetchone()
+        assert media["title"] == "Background Arrival"
+        assert app_module.SCAN_JOBS["job"]["status"] == "complete"
+        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversion_candidates"] == 1
+        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 0
+    finally:
+        with app_module.SCAN_JOB_LOCK:
+            app_module.SCAN_JOBS.clear()
+
+
+def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        secret_key="test-secret",
+        auto_queue_playback_conversions=True,
+    )
+    init_db(test_settings)
+
+    class FakeScanner:
+        def scan(self, scan_conn):
+            media_id = upsert_media(
+                scan_conn,
+                {
+                    "path": "/movies/background-arrival.mkv",
+                    "title": "Background Arrival",
+                    "sort_title": "background arrival",
+                    "kind": "movie",
+                    "library": "Movies",
+                    "container": "mkv",
+                    "mime_type": "video/x-matroska",
+                    "size_bytes": 10,
+                    "duration_seconds": 120,
+                    "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng"}],
+                    "playback_optimization_candidate": 1,
+                    "playback_optimization_reason": "MKV container may need browser-safe playback cache",
+                    "source": "scan",
+                },
+            )
+            return {"media": 1, "subtitles": 0, "new_movies": 1, "ids": [media_id]}
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "scanner", FakeScanner())
     queued_rows = []
 
     class InstantThread:
@@ -624,10 +742,8 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
         }
     try:
         app_module.run_scan_job("job")
-        with connect(test_settings.db_path) as conn:
-            media = conn.execute("SELECT * FROM media WHERE path = ?", ("/movies/background-arrival.mkv",)).fetchone()
-        assert media["title"] == "Background Arrival"
         assert app_module.SCAN_JOBS["job"]["status"] == "complete"
+        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversion_candidates"] == 1
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 1
         assert [row["path"] for row in queued_rows] == ["/movies/background-arrival.mkv"]
     finally:

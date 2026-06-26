@@ -206,6 +206,7 @@ class HlsManager:
         log_path = job_dir / "ffmpeg.log"
         segment_pattern = str(job_dir / "seg%05d.m4s")
         playlist_type = "vod" if vod else "event"
+        threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -254,7 +255,7 @@ class HlsManager:
             "-ac",
             "2",
             "-threads",
-            "2",
+            str(threads),
             "-f",
             "hls",
             "-hls_time",

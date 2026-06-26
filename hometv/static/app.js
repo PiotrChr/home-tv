@@ -68,6 +68,11 @@ const state = {
     active: null,
     sequence: 0,
   },
+  backendEvents: {
+    items: [],
+    latestId: 0,
+    poll: null,
+  },
   currentPlayback: null,
   selected: null,
   selectedAudioTrackIndex: 0,
@@ -606,6 +611,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   }
   if (section === "notifications") return { ...route, view: "notifications", title: "Notifications" };
   if (section === "settings") return { ...route, view: "settings", title: "Settings" };
+  if (section === "events") return { ...route, view: "events", title: "Events" };
   if (section === "feedback") return { ...route, view: "feedback", title: "Feedback" };
   if (section === "requests") return { ...route, view: "movie-requests", title: "Requests" };
   if (section === "metrics") return { ...route, view: "metrics", title: "Metrics" };
@@ -645,6 +651,7 @@ function routeForState() {
   if (state.view === "user-profile") return state.profileUserId ? `/people/${state.profileUserId}` : "/people";
   if (state.view === "notifications") return "/notifications";
   if (state.view === "settings") return "/settings";
+  if (state.view === "events") return "/events";
   if (state.view === "feedback") return "/feedback";
   if (state.view === "movie-requests") return "/requests";
   if (state.view === "metrics") return "/metrics";
@@ -891,6 +898,28 @@ function seriesOptimizationCandidate(series) {
   return (series?.seasons || []).some((season) =>
     (season.episodes || []).some((episode) => Number(episode?.playback_optimization_candidate || 0) === 1)
   );
+}
+
+function playbackConversionBadgeMarkup(item, className = "") {
+  if (!isAdmin() || !item?.playback_conversion) return "";
+  const state = item.playback_conversion;
+  const status = state.status || "needed";
+  const icon = {
+    needed: "file-video",
+    queued: "clock",
+    running: "loader-circle",
+    ready: "check",
+    error: "triangle-alert",
+  }[status] || "file-video";
+  const label = state.label || "Playback conversion";
+  const progress = Number.isFinite(Number(state.current)) && Number.isFinite(Number(state.total)) && Number(state.total) > 0
+    ? ` ${Number(state.current)}/${Number(state.total)}`
+    : "";
+  return `
+    <span class="conversion-badge conversion-${escapeHtml(status)} ${escapeHtml(className)}" title="${escapeHtml(label + progress)}">
+      <i data-lucide="${icon}"></i><span>${escapeHtml(label)}${escapeHtml(progress)}</span>
+    </span>
+  `;
 }
 
 function mediaActionMenuMarkup(className = "", item = null) {
@@ -1370,6 +1399,9 @@ function bindEvents() {
   el("scan").addEventListener("click", () => {
     runLibraryJob("/api/libraries/scan", "Scan complete");
   });
+  el("events-refresh").addEventListener("click", () => loadBackendEvents({ reset: true }).catch((error) => {
+    showToast("Events refresh failed", error.message, 8000);
+  }));
   el("new-movies-link").addEventListener("click", () => showNewMovies());
   el("dashboard-list-form").addEventListener("submit", createDashboardList);
   el("lists-page-form").addEventListener("submit", createListFromListsPage);
@@ -2130,6 +2162,23 @@ async function loadCurrentView() {
     await loadAppMetrics();
     return;
   }
+  if (state.view === "events") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Backend events are only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
+    el("events-view").classList.remove("hidden");
+    await loadBackendEvents({ reset: true });
+    startBackendEventPolling();
+    return;
+  }
   if (state.view === "feedback") {
     if (!isAdmin()) {
       showToast("Admin access required", "Feedback is only available to admins.");
@@ -2209,6 +2258,7 @@ async function loadCurrentView() {
 
 function hideViews() {
   disconnectListObserver();
+  stopBackendEventPolling();
   [
     "dashboard-view",
     "library-view",
@@ -2219,6 +2269,7 @@ function hideViews() {
     "people-view",
     "user-profile-view",
     "settings-view",
+    "events-view",
     "feedback-view",
     "movie-requests-view",
     "metrics-view",
@@ -4331,6 +4382,72 @@ async function saveMovieTaste() {
   }
 }
 
+async function loadBackendEvents(options = {}) {
+  const data = await api("/api/admin/events?limit=120");
+  state.backendEvents.items = data.items || [];
+  state.backendEvents.latestId = Number(data.latest_id || 0);
+  renderBackendEvents(options);
+}
+
+function startBackendEventPolling() {
+  stopBackendEventPolling();
+  state.backendEvents.poll = window.setInterval(() => {
+    if (state.view !== "events") {
+      stopBackendEventPolling();
+      return;
+    }
+    loadBackendEvents().catch(() => {});
+  }, 3000);
+}
+
+function stopBackendEventPolling() {
+  if (!state.backendEvents.poll) return;
+  window.clearInterval(state.backendEvents.poll);
+  state.backendEvents.poll = null;
+}
+
+function renderBackendEvents() {
+  const container = el("events-list");
+  const items = state.backendEvents.items || [];
+  const openIds = new Set(
+    [...container.querySelectorAll("details[open][data-event-id]")].map((node) => String(node.dataset.eventId))
+  );
+  el("events-empty").classList.toggle("hidden", items.length > 0);
+  const latestItem = items.length ? items[items.length - 1] : null;
+  el("events-summary").textContent = items.length
+    ? `${pluralize(items.length, "event")} retained locally · latest #${state.backendEvents.latestId || latestItem?.id || 0}`
+    : "Recent scans, conversions, cleanups, and backend errors.";
+  container.innerHTML = "";
+  for (const event of [...items].reverse()) {
+    const article = document.createElement("article");
+    const level = event.level || "info";
+    article.className = `backend-event-row event-${level}`;
+    const data = event.data && Object.keys(event.data).length ? JSON.stringify(event.data, null, 2) : "";
+    const hasDetails = Boolean(event.detail || data);
+    article.innerHTML = `
+      <div class="backend-event-main">
+        <span class="backend-event-level">${escapeHtml(level)}</span>
+        <span class="backend-event-copy">
+          <strong>${escapeHtml(event.message || "Backend event")}</strong>
+          <small>${escapeHtml([event.category, formatDateTime(event.created_at)].filter(Boolean).join(" · "))}</small>
+        </span>
+        ${event.media_id ? `<span class="backend-event-ref">#${escapeHtml(event.media_id)}</span>` : ""}
+      </div>
+      ${
+        hasDetails
+          ? `<details data-event-id="${escapeHtml(event.id)}" ${openIds.has(String(event.id)) ? "open" : ""}>
+              <summary>Details</summary>
+              ${event.detail ? `<p>${escapeHtml(event.detail)}</p>` : ""}
+              ${data ? `<pre>${escapeHtml(data)}</pre>` : ""}
+            </details>`
+          : ""
+      }
+    `;
+    container.appendChild(article);
+  }
+  icons();
+}
+
 async function loadFeedback() {
   return withLoading("Loading feedback", async () => {
     const data = await api("/api/admin/feedback");
@@ -5358,6 +5475,7 @@ function mediaCard(item, onClick) {
       ${posterMarkup(item)}
       ${progressMarkup(item)}
       ${platformScoreBadge(item)}
+      ${playbackConversionBadgeMarkup(item)}
       <button type="button" class="card-action recommend-action" title="Recommend" aria-label="Recommend ${escapeHtml(displayTitle(item))}">
         <i data-lucide="send"></i>
       </button>
@@ -5442,6 +5560,7 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
         ${directorLine ? `<p class="media-detail-director">${escapeHtml(directorLine)}</p>` : ""}
       </div>
       <div class="media-detail-facts">${movieFactLine(item).map((part) => `<span>${escapeHtml(part)}</span>`).join("")}</div>
+      ${playbackConversionBadgeMarkup(item, "conversion-inline")}
       ${movieGenreLine(item) ? `<p class="media-detail-genres">${escapeHtml(movieGenreLine(item))}</p>` : ""}
       ${ratingBadges(item)}
       ${userPreferenceControls(item, progress)}
@@ -6179,6 +6298,7 @@ function seriesCard(show) {
   card.innerHTML = `
     <div class="poster">
       ${posterImageMarkup(show.art_media_id, "tv")}
+      ${playbackConversionBadgeMarkup(show)}
       <button type="button" class="card-action recommend-action" title="Recommend series" aria-label="Recommend ${escapeHtml(show.show_title)}">
         <i data-lucide="send"></i>
       </button>
@@ -6214,6 +6334,7 @@ async function openSeries(showTitle, options = {}) {
       <div class="collection-detail-hero">
         <div class="collection-art">
           ${data.art_media_id ? posterImageMarkup(data.art_media_id, "tv") : '<i data-lucide="tv"></i>'}
+          ${playbackConversionBadgeMarkup(data)}
         </div>
         <div class="collection-copy">
           <span>Series</span>
@@ -8167,6 +8288,7 @@ function libraryJobSummary(result) {
   if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${pluralize(result.ai_label_artwork, "artwork item")} fetched`);
   if (Number(result.ai_label_requeued || 0) > 0) parts.push(`${pluralize(result.ai_label_requeued, "label")} rechecked`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${pluralize(result.ai_label_errors, "AI label batch")} failed`);
+  if (Number(result.playback_conversion_candidates || 0) > 0) parts.push(`${pluralize(result.playback_conversion_candidates, "playback conversion candidate")} flagged`);
   if (Number(result.playback_conversions_queued || 0) > 0) parts.push(`${pluralize(result.playback_conversions_queued, "playback conversion")} queued`);
   if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);
   if (Number(result.duplicates || 0) > 0) parts.push(`${pluralize(result.duplicates, "duplicate")} hidden`);

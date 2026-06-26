@@ -320,7 +320,13 @@ def test_admin_can_queue_playback_conversion_for_all_audio_tracks(monkeypatch) -
         "manifest_ready",
         lambda media_id_arg, audio_track, *_args, **_kwargs: (media_id_arg, audio_track) in manifest_ready,
     )
+    monkeypatch.setattr(app_module, "mark_media_playback_optimization_complete", lambda *args, **kwargs: None)
     monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+        app_module.PLAYBACK_CONVERSION_JOBS.clear()
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
 
     def override_db():
         yield conn
@@ -339,7 +345,21 @@ def test_admin_can_queue_playback_conversion_for_all_audio_tracks(monkeypatch) -
             (media_id, "/movies/ac3.mkv", 0, 0, 300.0, True),
             (media_id, "/movies/ac3.mkv", 1, 0, 300.0, True),
         ]
+        detail = client.get(f"/api/media/{media_id}").json()
+        assert detail["playback_conversion"]["status"] == "ready"
+        assert detail["playback_conversion"]["current"] == 2
+        events = client.get("/api/admin/events").json()["items"]
+        assert [event["message"] for event in events] == [
+            "Queued playback conversions",
+            "Playback conversion started",
+            "Playback conversion complete",
+        ]
     finally:
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.clear()
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
         app_module.app.dependency_overrides.clear()
         conn.close()
 

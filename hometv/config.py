@@ -69,7 +69,9 @@ class Settings:
     ai_api_key: str = os.getenv("AI_API_KEY", "")
     ai_api_model: str = os.getenv("AI_API_MODEL", "")
     ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
-    playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 2)
+    playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 1)
+    playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", 1)
+    auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", False)
 
     @property
     def db_path(self) -> Path:

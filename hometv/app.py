@@ -13,7 +13,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -120,6 +120,11 @@ SCAN_ACTIVE_STATUSES = {"queued", "running"}
 METADATA_CLEANUP_JOBS: dict[str, dict[str, Any]] = {}
 METADATA_CLEANUP_JOB_LOCK = threading.Lock()
 METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
+PLAYBACK_CONVERSION_JOBS: dict[int, dict[str, Any]] = {}
+PLAYBACK_CONVERSION_JOB_LOCK = threading.Lock()
+BACKEND_EVENTS: deque[dict[str, Any]] = deque(maxlen=600)
+BACKEND_EVENT_LOCK = threading.Lock()
+BACKEND_EVENT_SEQUENCE = 0
 AI_LABEL_BATCH_SIZE = 128
 TASTE_DESCRIPTION_MAX_LENGTH = 6000
 SUPPORTED_UI_LANGUAGES = {"en", "pl", "de", "fr", "it", "es", "zh", "ja"}
@@ -445,6 +450,61 @@ def require_admin(user: dict[str, Any]) -> None:
         raise HTTPException(status_code=403, detail="Admin access is required")
 
 
+def emit_backend_event(
+    category: str,
+    message: str,
+    *,
+    level: str = "info",
+    detail: str | None = None,
+    media_id: int | None = None,
+    show_title: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    global BACKEND_EVENT_SEQUENCE
+    now = utcnow()
+    event = {
+        "id": 0,
+        "created_at": now,
+        "updated_at": now,
+        "level": level,
+        "category": category,
+        "message": message,
+        "detail": detail or "",
+        "media_id": media_id,
+        "show_title": show_title,
+        "data": data or {},
+    }
+    with BACKEND_EVENT_LOCK:
+        BACKEND_EVENT_SEQUENCE += 1
+        event["id"] = BACKEND_EVENT_SEQUENCE
+        BACKEND_EVENTS.append(event)
+    return dict(event)
+
+
+def backend_event_rows(limit: int = 100, after_id: int | None = None) -> list[dict[str, Any]]:
+    with BACKEND_EVENT_LOCK:
+        rows = [dict(item) for item in BACKEND_EVENTS]
+    if after_id is not None:
+        rows = [row for row in rows if int(row.get("id") or 0) > after_id]
+    return rows[-limit:]
+
+
+def latest_backend_event_id() -> int:
+    with BACKEND_EVENT_LOCK:
+        return BACKEND_EVENT_SEQUENCE
+
+
+@app.get("/api/admin/events")
+def admin_backend_events(
+    user: User,
+    limit: int = Query(120, ge=1, le=300),
+    after_id: int | None = Query(None, ge=0),
+) -> dict[str, Any]:
+    require_admin(user)
+    items = backend_event_rows(limit=limit, after_id=after_id)
+    return {"items": items, "latest_id": latest_backend_event_id(), "limit": limit}
+
+
 def clean_list_name(name: str) -> str:
     cleaned = " ".join(name.strip().split())
     if not cleaned:
@@ -544,6 +604,152 @@ def apply_user_media_state(item: dict[str, Any], row: sqlite3.Row | None) -> dic
     return item
 
 
+def playback_conversion_job_update(media_id: int, **updates: Any) -> dict[str, Any]:
+    now = utcnow()
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        job = dict(
+            PLAYBACK_CONVERSION_JOBS.get(media_id)
+            or {
+                "media_id": media_id,
+                "status": "queued",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        job.update(updates)
+        job["media_id"] = media_id
+        job["updated_at"] = now
+        PLAYBACK_CONVERSION_JOBS[media_id] = job
+        return dict(job)
+
+
+def playback_conversion_job_for(media_id: int | None) -> dict[str, Any] | None:
+    if not media_id:
+        return None
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        job = PLAYBACK_CONVERSION_JOBS.get(int(media_id))
+        return dict(job) if job else None
+
+
+def playback_conversion_title(item: dict[str, Any]) -> str:
+    return str(item.get("episode_title") or item.get("title") or item.get("show_title") or f"#{item.get('id')}")
+
+
+def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
+    status = str(job.get("status") or "queued")
+    labels = {
+        "queued": "Queued",
+        "running": "Converting",
+        "ready": "Converted",
+        "error": "Conversion failed",
+    }
+    return {
+        "status": status,
+        "label": labels.get(status, status.title()),
+        "detail": job.get("detail") or job.get("error") or "",
+        "current": job.get("current"),
+        "total": job.get("total"),
+        "audio_tracks": job.get("audio_tracks") or [],
+        "updated_at": job.get("updated_at"),
+        "error": job.get("error") or "",
+    }
+
+
+def apply_playback_conversion_state(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("kind") == "music":
+        item.pop("playback_conversion", None)
+        return item
+    media_id = item.get("id")
+    job = playback_conversion_job_for(int(media_id)) if media_id else None
+    if job and job.get("status") in {"queued", "running", "ready", "error"}:
+        item["playback_conversion"] = playback_conversion_state_from_job(job)
+        return item
+    if int(item.get("playback_optimization_candidate") or 0) != 1:
+        item.pop("playback_conversion", None)
+        return item
+    if item.get("playback_optimized_at") and playback_conversion_ready(item):
+        item["playback_conversion"] = {
+            "status": "ready",
+            "label": "Converted",
+            "detail": "Browser-safe playback is ready.",
+            "current": None,
+            "total": None,
+            "audio_tracks": playback_conversion_audio_tracks(item),
+            "updated_at": item.get("playback_optimized_at"),
+            "error": "",
+        }
+        return item
+    item["playback_conversion"] = {
+        "status": "needed",
+        "label": "Needs conversion",
+        "detail": item.get("playback_optimization_reason") or "This title may need browser-safe playback.",
+        "current": None,
+        "total": None,
+        "audio_tracks": playback_conversion_audio_tracks(item),
+        "updated_at": None,
+        "error": "",
+    }
+    return item
+
+
+def aggregate_playback_conversion_state(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    states = [item.get("playback_conversion") for item in items if item.get("playback_conversion")]
+    if not states:
+        return None
+    counts = Counter(str(state.get("status") or "needed") for state in states)
+    priority = ["error", "running", "queued", "needed", "ready"]
+    status = next((candidate for candidate in priority if counts.get(candidate)), "ready")
+    labels = {
+        "error": "Conversion failed",
+        "running": "Converting",
+        "queued": "Queued",
+        "needed": "Needs conversion",
+        "ready": "Converted",
+    }
+    return {
+        "status": status,
+        "label": labels.get(status, status.title()),
+        "total": len(states),
+        "ready": counts.get("ready", 0),
+        "running": counts.get("running", 0),
+        "queued": counts.get("queued", 0),
+        "needed": counts.get("needed", 0),
+        "error": counts.get("error", 0),
+    }
+
+
+def attach_series_playback_conversion_state(
+    conn: sqlite3.Connection,
+    series_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    titles = [str(item.get("show_title") or "") for item in series_items if item.get("show_title")]
+    if not titles:
+        return series_items
+    placeholders = ",".join("?" for _ in titles)
+    rows = conn.execute(
+        f"""
+        SELECT *
+          FROM media
+         WHERE kind = 'tv'
+           AND duplicate_of_id IS NULL
+           AND show_title IN ({placeholders})
+        """,
+        tuple(titles),
+    ).fetchall()
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        item = media_item_to_dict(row) or {}
+        apply_playback_conversion_state(item)
+        grouped[str(item.get("show_title") or "")].append(item)
+    for series in series_items:
+        state = aggregate_playback_conversion_state(grouped.get(str(series.get("show_title") or ""), []))
+        if state:
+            series["playback_conversion"] = state
+        else:
+            series.pop("playback_conversion", None)
+    return series_items
+
+
 def annotate_media_items_with_user_state(
     conn: sqlite3.Connection,
     user_id: int,
@@ -553,6 +759,7 @@ def annotate_media_items_with_user_state(
     for item in items:
         media_id = item.get("id")
         apply_user_media_state(item, states.get(int(media_id)) if media_id else None)
+        apply_playback_conversion_state(item)
     return items
 
 
@@ -4621,19 +4828,57 @@ def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3
     return [row for row in rows if not row["playback_optimized_at"] or not playback_conversion_ready(row)]
 
 
-def queue_playback_conversions_after_scan() -> int:
-    with connect(settings.db_path) as conn:
-        rows = playback_conversion_candidate_rows(conn)
+def queue_playback_conversion_rows(
+    rows: list[sqlite3.Row],
+    *,
+    source: str,
+    show_title: str | None = None,
+) -> int:
     if not rows:
         return 0
+    for row in rows:
+        item = media_item_to_dict(row) or {}
+        media_id = int(row["id"])
+        audio_tracks = playback_conversion_audio_tracks(item)
+        playback_conversion_job_update(
+            media_id,
+            status="queued",
+            source=source,
+            title=playback_conversion_title(item),
+            show_title=item.get("show_title") or show_title,
+            detail="Waiting for a conversion worker.",
+            current=0,
+            total=len(audio_tracks),
+            audio_tracks=audio_tracks,
+            reason=item.get("playback_optimization_reason") or "",
+            error="",
+        )
+    emit_backend_event(
+        "playback_conversion",
+        "Queued playback conversions",
+        detail=f"{len(rows)} title{'s' if len(rows) != 1 else ''} queued from {source}.",
+        show_title=show_title,
+        data={"source": source, "total": len(rows)},
+    )
     thread = threading.Thread(
         target=optimize_playback_rows,
         args=(rows,),
-        name=f"home-tv-convert-scan-{secrets.token_urlsafe(6)}",
+        name=f"home-tv-convert-{source}-{secrets.token_urlsafe(6)}",
         daemon=True,
     )
     thread.start()
     return len(rows)
+
+
+def queue_playback_conversions_after_scan() -> int:
+    with connect(settings.db_path) as conn:
+        rows = playback_conversion_candidate_rows(conn)
+    return queue_playback_conversion_rows(rows, source="scan")
+
+
+def playback_conversion_candidate_count() -> int:
+    with connect(settings.db_path) as conn:
+        return len(playback_conversion_candidate_rows(conn))
 
 
 def scan_job_update(job_id: str, **updates: Any) -> None:
@@ -4646,6 +4891,8 @@ def scan_job_update(job_id: str, **updates: Any) -> None:
 
 
 def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
+    last_event: dict[str, Any] = {"step": None, "bucket": None}
+
     def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
         scan_job_update(
             job_id,
@@ -4655,6 +4902,17 @@ def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int
             total=total,
             status="running",
         )
+        bucket = int(current / 250) if isinstance(current, int) and current >= 0 else None
+        should_emit = step != last_event.get("step") or (bucket is not None and bucket != last_event.get("bucket"))
+        if should_emit:
+            last_event["step"] = step
+            last_event["bucket"] = bucket
+            emit_backend_event(
+                "scan",
+                detail or step.replace("_", " ").title(),
+                detail=detail or "",
+                data={"job_id": job_id, "step": step, "current": current, "total": total},
+            )
 
     return progress
 
@@ -4662,6 +4920,7 @@ def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int
 def run_scan_job(job_id: str) -> None:
     stage_path: Path | None = None
     try:
+        emit_backend_event("scan", "Scan started", detail="Preparing library scan.", data={"job_id": job_id})
         progress = scan_job_progress(job_id)
         started_at = utcnow()
         progress("staging", "Preparing scan workspace", None, None)
@@ -4672,10 +4931,24 @@ def run_scan_job(job_id: str) -> None:
             final_paths = media_paths(scan_conn)
         publish_result = publish_staged_catalog(stage_path, initial_paths - final_paths, started_at, progress=progress)
         result.update(publish_result)
-        result["playback_conversions_queued"] = queue_playback_conversions_after_scan()
+        result["playback_conversion_candidates"] = playback_conversion_candidate_count()
+        result["playback_conversions_queued"] = (
+            queue_playback_conversions_after_scan() if settings.auto_queue_playback_conversions else 0
+        )
         scan_job_update(job_id, status="complete", step="complete", detail="Scan complete", result={"status": "ok", **result})
+        emit_backend_event(
+            "scan",
+            "Scan complete",
+            detail=(
+                f"{result.get('published', 0)} titles published; "
+                f"{result.get('playback_conversion_candidates', 0)} playback conversion candidates; "
+                f"{result.get('playback_conversions_queued', 0)} playback conversions queued."
+            ),
+            data={"job_id": job_id, **result},
+        )
     except Exception as exc:  # noqa: BLE001
         scan_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
+        emit_backend_event("scan", "Scan failed", level="error", detail=str(exc), data={"job_id": job_id})
     finally:
         if stage_path:
             stage_path.unlink(missing_ok=True)
@@ -4758,6 +5031,8 @@ def metadata_cleanup_job_append_log(job_id: str, entry: dict[str, Any], summary:
 
 
 def metadata_cleanup_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int | None], None]:
+    last_event: dict[str, Any] = {"step": None, "bucket": None}
+
     def progress(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
         metadata_cleanup_job_update(
             job_id,
@@ -4767,12 +5042,24 @@ def metadata_cleanup_job_progress(job_id: str) -> Callable[[str, str | None, int
             total=total,
             status="running",
         )
+        bucket = int(current / 128) if isinstance(current, int) and current >= 0 else None
+        should_emit = step != last_event.get("step") or (bucket is not None and bucket != last_event.get("bucket"))
+        if should_emit:
+            last_event["step"] = step
+            last_event["bucket"] = bucket
+            emit_backend_event(
+                "metadata_cleanup",
+                detail or step.replace("_", " ").title(),
+                detail=detail or "",
+                data={"job_id": job_id, "step": step, "current": current, "total": total},
+            )
 
     return progress
 
 
 def run_metadata_cleanup_job(job_id: str) -> None:
     try:
+        emit_backend_event("metadata_cleanup", "Metadata cleanup started", data={"job_id": job_id})
         progress = metadata_cleanup_job_progress(job_id)
         progress("ai_labels", "Preparing metadata cleanup", 0, None)
 
@@ -4799,8 +5086,20 @@ def run_metadata_cleanup_job(job_id: str) -> None:
             log=result.get("ai_label_log") or [],
             summary=result,
         )
+        emit_backend_event(
+            "metadata_cleanup",
+            "Metadata cleanup complete",
+            detail=f"{result.get('ai_label_total', 0)} titles checked; {result.get('ai_label_changed', 0)} changed.",
+            data={
+                "job_id": job_id,
+                "total": result.get("ai_label_total", 0),
+                "changed": result.get("ai_label_changed", 0),
+                "failed_batches": result.get("ai_label_failed_batches", 0),
+            },
+        )
     except Exception as exc:  # noqa: BLE001
         metadata_cleanup_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
+        emit_backend_event("metadata_cleanup", "Metadata cleanup failed", level="error", detail=str(exc), data={"job_id": job_id})
 
 
 def active_metadata_cleanup_job_locked() -> dict[str, Any] | None:
@@ -5850,7 +6149,8 @@ def list_series(
         """,
         (*params, limit, offset),
     ).fetchall()
-    return {"items": rows_to_dicts(rows), "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
+    items = attach_series_playback_conversion_state(conn, rows_to_dicts(rows))
+    return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
 
 
 @app.get("/api/series/{show_title:path}")
@@ -5867,6 +6167,8 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
     if not rows:
         raise HTTPException(status_code=404, detail="Series not found")
     items = media_rows_to_dicts(rows)
+    for item in items:
+        apply_playback_conversion_state(item)
     seasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for item in items:
         seasons[int(item.get("season_number") or 0)].append(item)
@@ -5877,6 +6179,7 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
         "episode_count": len(items),
         "art_media_id": art_media_id,
         "playback_optimization_candidate": 1 if any(int(item.get("playback_optimization_candidate") or 0) for item in items) else 0,
+        "playback_conversion": aggregate_playback_conversion_state(items),
         "seasons": [
             {"season_number": season_number, "episodes": episodes}
             for season_number, episodes in sorted(seasons.items())
@@ -5936,6 +6239,7 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
             item["playback_optimization_reason"] = optimization_reason
             if not optimization_reason:
                 item["playback_optimized_at"] = None
+    apply_playback_conversion_state(item)
     return item
 
 
@@ -6573,18 +6877,93 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
     item = media_item_to_dict(row) or {}
     audio_tracks = playback_conversion_audio_tracks(item)
     media_id = int(row["id"])
-    for audio_track in audio_tracks:
-        result = hls.start(
+    title = playback_conversion_title(item)
+    show_title = item.get("show_title")
+    try:
+        playback_conversion_job_update(
             media_id,
-            Path(row["path"]),
-            audio_track,
-            0,
-            expected_duration_seconds=row["duration_seconds"],
-            vod=True,
+            status="running",
+            title=title,
+            show_title=show_title,
+            detail="Starting playback conversion.",
+            current=0,
+            total=len(audio_tracks),
+            audio_tracks=audio_tracks,
+            error="",
         )
-        if result.get("status") != "ready":
-            wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"])
-    mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
+        emit_backend_event(
+            "playback_conversion",
+            "Playback conversion started",
+            detail=title,
+            media_id=media_id,
+            show_title=show_title,
+            data={"audio_tracks": audio_tracks},
+        )
+        completed = 0
+        for audio_track in audio_tracks:
+            playback_conversion_job_update(
+                media_id,
+                status="running",
+                detail=f"Converting audio track {completed + 1}/{len(audio_tracks)}.",
+                current=completed,
+                total=len(audio_tracks),
+            )
+            result = hls.start(
+                media_id,
+                Path(row["path"]),
+                audio_track,
+                0,
+                expected_duration_seconds=row["duration_seconds"],
+                vod=True,
+            )
+            if result.get("status") != "ready":
+                wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"])
+            if not hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
+                raise RuntimeError(f"Optimized HLS manifest was not created for audio track {audio_track}")
+            completed += 1
+            playback_conversion_job_update(
+                media_id,
+                status="running",
+                detail=f"Converted audio track {completed}/{len(audio_tracks)}.",
+                current=completed,
+                total=len(audio_tracks),
+            )
+        mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
+        playback_conversion_job_update(
+            media_id,
+            status="ready",
+            detail="Browser-safe playback is ready.",
+            current=len(audio_tracks),
+            total=len(audio_tracks),
+            error="",
+        )
+        emit_backend_event(
+            "playback_conversion",
+            "Playback conversion complete",
+            detail=title,
+            media_id=media_id,
+            show_title=show_title,
+            data={"audio_tracks": audio_tracks},
+        )
+    except Exception as exc:  # noqa: BLE001
+        playback_conversion_job_update(
+            media_id,
+            status="error",
+            detail="Playback conversion failed.",
+            error=str(exc),
+            current=None,
+            total=len(audio_tracks),
+        )
+        emit_backend_event(
+            "playback_conversion",
+            "Playback conversion failed",
+            level="error",
+            detail=f"{title}: {exc}",
+            media_id=media_id,
+            show_title=show_title,
+            data={"audio_tracks": audio_tracks},
+        )
+        raise
 
 
 def optimize_playback_rows(rows: list[sqlite3.Row]) -> None:
@@ -6653,15 +7032,20 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
     audio_tracks = playback_conversion_audio_tracks(item)
     if playback_conversion_ready(row):
         mark_media_playback_optimization_complete(media_id, audio_tracks, item.get("duration_seconds"), conn)
+        playback_conversion_job_update(
+            media_id,
+            status="ready",
+            title=playback_conversion_title(item),
+            show_title=item.get("show_title"),
+            detail="Browser-safe playback is ready.",
+            current=len(audio_tracks),
+            total=len(audio_tracks),
+            audio_tracks=audio_tracks,
+            error="",
+        )
         status = "ready"
     else:
-        thread = threading.Thread(
-            target=optimize_playback_rows,
-            args=([row],),
-            name=f"home-tv-optimize-{media_id}",
-            daemon=True,
-        )
-        thread.start()
+        queue_playback_conversion_rows([row], source="manual")
         status = "queued"
     return {
         "status": status,
@@ -6688,13 +7072,7 @@ def optimize_series_playback(show_title: str, user: User, conn: Db) -> dict[str,
         (show_title,),
     ).fetchall()
     if rows:
-        thread = threading.Thread(
-            target=optimize_playback_rows,
-            args=(rows,),
-            name=f"home-tv-optimize-series-{secrets.token_urlsafe(6)}",
-            daemon=True,
-        )
-        thread.start()
+        queue_playback_conversion_rows(rows, source="manual_series", show_title=show_title)
     return {"status": "queued", "show_title": show_title, "total": len(rows)}
 
 

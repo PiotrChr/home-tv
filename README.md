@@ -73,15 +73,19 @@ Open `http://localhost:8099`, register the first account, then scan libraries.
 
 Library scans detect media that is likely to be unreliable in browser playback,
 such as MKV files or files with AC3/DTS audio. After the staged scan is
-published, Home TV queues those titles for background conversion into a
-browser-safe H.264/AAC playback cache. Browsing is not blocked while conversion
-runs, and the player uses the `Converted` stream automatically once it is ready.
+published, Home TV flags those titles as playback conversion candidates. Admins
+can queue conversion from a title or series action menu to build a browser-safe
+H.264/AAC playback cache. Browsing is not blocked while conversion runs, and the
+player uses the `Converted` stream automatically once it is ready.
 For multi-audio titles, each discovered audio track gets its own converted
 cache, so switching tracks does not fall back to live transcoding.
 
-Conversions run in parallel with a small bounded worker pool. Set
-`HOME_TV_PLAYBACK_CONVERSION_WORKERS` to tune the number of concurrent ffmpeg
-jobs; the default is `2`.
+Conversions run through a conservative bounded worker pool by default so the
+service stays responsive while cache work runs. Set
+`HOME_TV_PLAYBACK_CONVERSION_WORKERS` to tune concurrent ffmpeg jobs and
+`HOME_TV_PLAYBACK_FFMPEG_THREADS` to tune ffmpeg threads per job; both default
+to `1`. Set `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS=true` only if scans should
+immediately queue every flagged title for conversion.
 
 ## Playback regression tests
 
