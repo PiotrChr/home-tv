@@ -898,7 +898,7 @@ function mediaActionMenuMarkup(className = "", item = null) {
     { name: "download", icon: "download", label: "Download" },
     { name: "list", icon: "list-plus", label: "Add to list" },
   ];
-  if (mediaOptimizationCandidate(item)) actions.push({ name: "optimize", icon: "gauge", label: "Optimize playback" });
+  if (mediaOptimizationCandidate(item)) actions.push({ name: "optimize", icon: "file-video", label: "Convert playback" });
   if (isAdmin()) actions.push({ name: "cleanup", icon: "wand-sparkles", label: "Fix meta" });
   return actionMenuMarkup(actions, className);
 }
@@ -914,7 +914,7 @@ function seriesActionMenuMarkup(className = "", series = null) {
     { name: "download", icon: "download", label: "Download" },
     { name: "list", icon: "list-plus", label: "Add to list" },
   ];
-  if (seriesOptimizationCandidate(series)) actions.push({ name: "optimize", icon: "gauge", label: "Optimize playback" });
+  if (seriesOptimizationCandidate(series)) actions.push({ name: "optimize", icon: "file-video", label: "Convert playback" });
   if (isAdmin()) actions.push({ name: "cleanup", icon: "wand-sparkles", label: "Fix meta" });
   return actionMenuMarkup(actions, className);
 }
@@ -1209,16 +1209,16 @@ function downloadMediaItem(item) {
 async function optimizePlaybackItem(item, options = {}) {
   if (!item?.id) return null;
   const label = displayTitle(item) || "title";
-  const toast = showToast("Optimizing playback", `${label} · building browser-safe cache`, 0);
+  const toast = showToast("Converting playback", `${label} · building browser-safe copy`, 0);
   try {
     const result = await api(`/api/media/${item.id}/optimize-playback`, { method: "POST" });
-    toast.update("Playback optimization queued", `${label} · ${result.status || "queued"}`);
+    toast.update("Playback conversion queued", `${label} · ${result.status || "queued"}`);
     window.setTimeout(toast.remove, 5200);
     if (options.card?.isConnected) await refreshMediaCard(options.card, item.id);
     await options.onComplete?.(result);
     return result;
   } catch (error) {
-    toast.update("Playback optimization failed", cleanupExceptionDetail(error));
+    toast.update("Playback conversion failed", cleanupExceptionDetail(error));
     window.setTimeout(toast.remove, 8000);
     return null;
   }
@@ -1227,14 +1227,14 @@ async function optimizePlaybackItem(item, options = {}) {
 async function optimizePlaybackSeries(series) {
   const showTitle = series?.show_title;
   if (!showTitle) return null;
-  const toast = showToast("Optimizing series playback", `${showTitle} · building browser-safe caches`, 0);
+  const toast = showToast("Converting series playback", `${showTitle} · building browser-safe copies`, 0);
   try {
     const result = await api(`/api/series/${encodeURIComponent(showTitle)}/optimize-playback`, { method: "POST" });
-    toast.update("Series optimization queued", `${showTitle} · ${pluralize(result.total || 0, "episode")}`);
+    toast.update("Series conversion queued", `${showTitle} · ${pluralize(result.total || 0, "episode")}`);
     window.setTimeout(toast.remove, 5200);
     return result;
   } catch (error) {
-    toast.update("Series optimization failed", cleanupExceptionDetail(error));
+    toast.update("Series conversion failed", cleanupExceptionDetail(error));
     window.setTimeout(toast.remove, 8000);
     return null;
   }
@@ -6826,6 +6826,7 @@ async function startHlsPlayback(options = {}) {
   const manifestStartSeconds = Number(result.start_seconds ?? startSeconds);
   const optimized = Boolean(result.optimized);
   const manifest = `/api/media/${mediaId}/hls/${result.manifest || hlsManifestFilename(audioTrackIndex, manifestStartSeconds, optimized)}`;
+  const relativeStartPosition = Math.max(0, position - manifestStartSeconds);
   const video = el("video-player");
   destroyHls();
   state.playbackMode = "hls";
@@ -6836,13 +6837,25 @@ async function startHlsPlayback(options = {}) {
   state.selectedProgress = { ...(state.selectedProgress || {}), position_seconds: position, completed: false };
   if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = manifest;
+    if (relativeStartPosition > 0) {
+      video.addEventListener("loadedmetadata", () => {
+        try {
+          video.currentTime = relativeStartPosition;
+        } catch (_error) {}
+      }, { once: true });
+    }
   } else if (window.Hls && window.Hls.isSupported()) {
     state.hls = new window.Hls({
       xhrSetup: (xhr) => { xhr.withCredentials = true; },
-      startPosition: 0,
+      startPosition: relativeStartPosition,
       lowLatencyMode: false,
     });
     state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      if (relativeStartPosition > 0) {
+        try {
+          video.currentTime = relativeStartPosition;
+        } catch (_error) {}
+      }
       if (state.hlsLoadToken === loadToken && shouldAutoplay) video.play().catch(() => {});
     });
     state.hls.on(window.Hls.Events.ERROR, (_event, data) => {
@@ -6865,7 +6878,7 @@ async function startHlsPlayback(options = {}) {
   updateCustomPlayerBar();
   renderAudioTrackSelector(state.selected);
   if (!optimized && startSeconds > 0 && Number(state.selected?.playback_optimization_candidate || 0) === 1) {
-    showToast("Preparing seek", "This file is being transcoded from the new position. Use Optimize playback for faster seeking.", 5200);
+    showToast("Preparing seek", "This file is being transcoded from the new position. Convert playback for reliable seeking.", 5200);
   }
   if (shouldAutoplay && !state.hls) video.play().catch(() => {});
 }
@@ -7241,7 +7254,7 @@ function updatePlaybackModeControls() {
   hls.setAttribute("aria-pressed", String(isHls));
   direct.title = hlsRequired ? "Direct is unavailable for this codec" : "Direct";
   hls.title = hlsRequired ? "HLS transcoding is required for this title" : "HLS";
-  mode.textContent = isMusic ? "Audio" : isHls ? (state.hlsOptimized ? "HLS cache" : "HLS live") : "Direct";
+  mode.textContent = isMusic ? "Audio" : isHls ? (state.hlsOptimized ? "Converted" : "Live HLS") : "Direct";
   mode.classList.toggle("hls", isHls);
   mode.classList.toggle("optimized", isHls && state.hlsOptimized);
 }
@@ -8154,6 +8167,7 @@ function libraryJobSummary(result) {
   if (Number(result.ai_label_artwork || 0) > 0) parts.push(`${pluralize(result.ai_label_artwork, "artwork item")} fetched`);
   if (Number(result.ai_label_requeued || 0) > 0) parts.push(`${pluralize(result.ai_label_requeued, "label")} rechecked`);
   if (Number(result.ai_label_errors || 0) > 0) parts.push(`${pluralize(result.ai_label_errors, "AI label batch")} failed`);
+  if (Number(result.playback_conversions_queued || 0) > 0) parts.push(`${pluralize(result.playback_conversions_queued, "playback conversion")} queued`);
   if (Number(result.pruned || 0) > 0) parts.push(`${pluralize(result.pruned, "ignored file")} pruned`);
   if (Number(result.duplicates || 0) > 0) parts.push(`${pluralize(result.duplicates, "duplicate")} hidden`);
   if (result.error) parts.push(result.error);

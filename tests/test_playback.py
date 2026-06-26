@@ -233,7 +233,10 @@ def test_hls_start_prefers_existing_optimized_vod_cache(monkeypatch) -> None:
             "mime_type": "video/x-matroska",
             "size_bytes": 10,
             "duration_seconds": 600.0,
-            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "audio_tracks": [
+                {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"},
+                {"index": 1, "codec": "ac3", "language": "pol", "label": "POL · AC3 · 6ch"},
+            ],
             "source": "scan",
         },
     )
@@ -253,18 +256,18 @@ def test_hls_start_prefers_existing_optimized_vod_cache(monkeypatch) -> None:
         client = TestClient(app_module.app)
         client.post("/api/auth/register", json={"username": "optimized-user", "password": "correct horse battery staple"})
 
-        response = client.post(f"/api/media/{media_id}/hls/start", params={"start_seconds": 240})
+        response = client.post(f"/api/media/{media_id}/hls/start", params={"audio_track": 1, "start_seconds": 240})
 
         assert response.status_code == 200
         assert response.json()["start_seconds"] == 0
         assert response.json()["optimized"] is True
-        assert response.json()["manifest"] == "optimized/index.m3u8"
+        assert response.json()["manifest"] == "audio-1/optimized/index.m3u8"
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
 
 
-def test_admin_can_queue_playback_optimization(monkeypatch) -> None:
+def test_admin_can_queue_playback_conversion_for_all_audio_tracks(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -280,15 +283,20 @@ def test_admin_can_queue_playback_optimization(monkeypatch) -> None:
             "mime_type": "video/x-matroska",
             "size_bytes": 10,
             "duration_seconds": 300.0,
-            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "audio_tracks": [
+                {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"},
+                {"index": 1, "codec": "ac3", "language": "pol", "label": "POL · AC3 · 6ch"},
+            ],
             "source": "scan",
         },
     )
     conn.commit()
     hls_calls = []
+    manifest_ready: set[tuple[int, int]] = set()
 
     def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0, expected_duration_seconds=None, vod=False):
         hls_calls.append((media_id_arg, str(source), audio_track, start_seconds, expected_duration_seconds, vod))
+        manifest_ready.add((media_id_arg, audio_track))
         return {
             "media_id": media_id_arg,
             "audio_track": audio_track,
@@ -297,8 +305,22 @@ def test_admin_can_queue_playback_optimization(monkeypatch) -> None:
             "ready": True,
         }
 
+    class InstantThread:
+        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
+            self.target = target
+            self.args = args
+            self.kwargs = kwargs or {}
+
+        def start(self):
+            self.target(*self.args, **self.kwargs)
+
     monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
-    monkeypatch.setattr(app_module.hls, "manifest_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        app_module.hls,
+        "manifest_ready",
+        lambda media_id_arg, audio_track, *_args, **_kwargs: (media_id_arg, audio_track) in manifest_ready,
+    )
+    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
 
     def override_db():
         yield conn
@@ -311,10 +333,124 @@ def test_admin_can_queue_playback_optimization(monkeypatch) -> None:
         response = client.post(f"/api/media/{media_id}/optimize-playback")
 
         assert response.status_code == 200
-        assert response.json()["status"] == "ready"
-        assert hls_calls == [(media_id, "/movies/ac3.mkv", 0, 0, 300.0, True)]
-        row = conn.execute("SELECT playback_optimized_at FROM media WHERE id = ?", (media_id,)).fetchone()
-        assert row["playback_optimized_at"]
+        assert response.json()["status"] == "queued"
+        assert response.json()["audio_tracks"] == 2
+        assert hls_calls == [
+            (media_id, "/movies/ac3.mkv", 0, 0, 300.0, True),
+            (media_id, "/movies/ac3.mkv", 1, 0, 300.0, True),
+        ]
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_playback_conversion_candidates_skip_music_duplicates_and_completed(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    candidate_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/ac3.mkv",
+            "title": "AC3 Movie",
+            "sort_title": "ac3 movie",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "source": "scan",
+        },
+    )
+    optimized_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/optimized.mkv",
+            "title": "Optimized",
+            "sort_title": "optimized",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "source": "scan",
+        },
+    )
+    duplicate_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/duplicate.mkv",
+            "title": "Duplicate",
+            "sort_title": "duplicate",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "source": "scan",
+        },
+    )
+    upsert_media(
+        conn,
+        {
+            "path": "/music/song.flac",
+            "title": "Song",
+            "sort_title": "song",
+            "kind": "music",
+            "library": "Music",
+            "container": "flac",
+            "mime_type": "audio/flac",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    conn.execute("UPDATE media SET playback_optimized_at = ? WHERE id = ?", (app_module.utcnow(), optimized_id))
+    conn.execute("UPDATE media SET duplicate_of_id = ? WHERE id = ?", (candidate_id, duplicate_id))
+    conn.commit()
+    monkeypatch.setattr(app_module.hls, "manifest_ready", lambda media_id, *_args, **_kwargs: media_id == optimized_id)
+
+    rows = app_module.playback_conversion_candidate_rows(conn)
+
+    assert [row["id"] for row in rows] == [candidate_id]
+    conn.close()
+
+
+def test_playback_conversion_candidates_requeue_missing_alternate_audio_cache(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/multiaudio.mkv",
+            "title": "Multi Audio",
+            "sort_title": "multi audio",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "audio_tracks": [
+                {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"},
+                {"index": 1, "codec": "ac3", "language": "pol", "label": "POL · AC3 · 6ch"},
+            ],
+            "source": "scan",
+        },
+    )
+    conn.execute("UPDATE media SET playback_optimized_at = ? WHERE id = ?", (app_module.utcnow(), media_id))
+    conn.commit()
+    monkeypatch.setattr(
+        app_module.hls,
+        "manifest_ready",
+        lambda media_id_arg, audio_track, *_args, **_kwargs: media_id_arg == media_id and audio_track == 0,
+    )
+
+    rows = app_module.playback_conversion_candidate_rows(conn)
+
+    assert [row["id"] for row in rows] == [media_id]
+    conn.close()

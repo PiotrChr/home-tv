@@ -1,4 +1,4 @@
-.PHONY: test run build push render-nomad deploy-nomad remote-build nas-deploy deploy
+.PHONY: test playback-e2e run build push render-nomad deploy-nomad remote-build nas-deploy deploy
 
 NAS_SERVER_DIR ?= ../nas-server
 NAS_ENV_FILE ?= $(NAS_SERVER_DIR)/.env
@@ -11,9 +11,16 @@ IMAGE ?= $(IMAGE_REPOSITORY):$(IMAGE_TAG)
 PLATFORM ?= linux/amd64
 REMOTE_DIR ?= /tmp/home-tv-build
 NOMAD_RENDER_OUT ?= .render/home-tv.nomad.hcl
+PLAYBACK_E2E_BROWSER ?= chrome
+PLAYBACK_E2E_SOURCE ?=
+PLAYBACK_E2E_OPTIMIZE ?= false
+PLAYBACK_E2E_OPTIMIZE_TIMEOUT ?= 180
 
 test:
 	@$(PYTHON) -m pytest -q
+
+playback-e2e:
+	@HOME_TV_PLAYBACK_E2E=1 HOME_TV_PLAYBACK_E2E_BROWSER="$(PLAYBACK_E2E_BROWSER)" HOME_TV_PLAYBACK_E2E_SOURCE="$(PLAYBACK_E2E_SOURCE)" HOME_TV_PLAYBACK_E2E_OPTIMIZE="$(PLAYBACK_E2E_OPTIMIZE)" HOME_TV_PLAYBACK_E2E_OPTIMIZE_TIMEOUT="$(PLAYBACK_E2E_OPTIMIZE_TIMEOUT)" $(PYTHON) -m pytest -q tests/test_playback_browser_e2e.py
 
 run:
 	@bash -lc 'set -euo pipefail; \

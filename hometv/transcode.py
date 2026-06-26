@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -69,6 +70,33 @@ class HlsManager:
                 continue
         return duration
 
+    def _manifest_initial_assets_ready(self, manifest: Path) -> bool:
+        if not manifest.exists():
+            return False
+        try:
+            lines = manifest.read_text(errors="ignore").splitlines()
+        except OSError:
+            return False
+        init_ready = True
+        first_segment: Path | None = None
+        for line in lines:
+            line = line.strip()
+            if line.startswith("#EXT-X-MAP:"):
+                match = re.search(r'URI="([^"]+)"', line)
+                if match:
+                    init = manifest.parent / match.group(1)
+                    try:
+                        init_ready = init.exists() and init.stat().st_size > 0
+                    except OSError:
+                        init_ready = False
+            elif line and not line.startswith("#"):
+                first_segment = manifest.parent / line
+                break
+        try:
+            return bool(init_ready and first_segment and first_segment.exists() and first_segment.stat().st_size > 0)
+        except OSError:
+            return False
+
     def _manifest_is_reusable(
         self,
         manifest: Path,
@@ -100,7 +128,12 @@ class HlsManager:
         self.processes.pop(key, None)
         if manifest.exists() and not self._manifest_is_reusable(manifest, key[2], expected_duration_seconds, require_vod):
             for child in manifest.parent.iterdir():
-                if child.is_file() and (child.name == "index.m3u8" or child.name == "ffmpeg.log" or child.name.startswith("seg")):
+                if child.is_file() and (
+                    child.name == "index.m3u8"
+                    or child.name == "ffmpeg.log"
+                    or child.name == "init.mp4"
+                    or child.name.startswith("seg")
+                ):
                     child.unlink(missing_ok=True)
 
     def job_dir(self, media_id: int, audio_track: int = 0, start_seconds: int = 0, vod: bool = False) -> Path:
@@ -158,7 +191,7 @@ class HlsManager:
                 "start_seconds": start_seconds,
                 "optimized": vod,
                 "status": "running",
-                "ready": manifest.exists(),
+                "ready": self._manifest_initial_assets_ready(manifest),
             }
         if manifest.exists():
             return {
@@ -167,11 +200,11 @@ class HlsManager:
                 "start_seconds": start_seconds,
                 "optimized": vod,
                 "status": "ready",
-                "ready": True,
+                "ready": self._manifest_initial_assets_ready(manifest),
             }
 
         log_path = job_dir / "ffmpeg.log"
-        segment_pattern = str(job_dir / "seg%05d.ts")
+        segment_pattern = str(job_dir / "seg%05d.m4s")
         playlist_type = "vod" if vod else "event"
         cmd = [
             "ffmpeg",
@@ -198,10 +231,22 @@ class HlsManager:
             "veryfast",
             "-crf",
             "23",
+            "-vf",
+            "scale='min(1280,iw)':-2",
             "-pix_fmt",
             "yuv420p",
             "-profile:v",
-            "high",
+            "main",
+            "-level:v",
+            "3.1",
+            "-g",
+            "144",
+            "-keyint_min",
+            "144",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
             "-force_key_frames",
             "expr:gte(t,n_forced*6)",
             "-c:a",
@@ -216,6 +261,10 @@ class HlsManager:
             "6",
             "-hls_flags",
             "independent_segments+temp_file",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
             "-hls_playlist_type",
             playlist_type,
             "-hls_segment_filename",
@@ -232,7 +281,7 @@ class HlsManager:
             "start_seconds": start_seconds,
             "optimized": vod,
             "status": "started",
-            "ready": manifest.exists(),
+            "ready": self._manifest_initial_assets_ready(manifest),
         }
 
     def wait_for_manifest(
@@ -246,7 +295,15 @@ class HlsManager:
         deadline = time.monotonic() + seconds
         manifest = self.manifest_path(media_id, audio_track, start_seconds, vod=vod)
         while time.monotonic() < deadline:
-            if manifest.exists():
+            if self._manifest_initial_assets_ready(manifest):
                 return True
             time.sleep(0.25)
-        return manifest.exists()
+        return self._manifest_initial_assets_ready(manifest)
+
+    def wait_for_asset(self, path: Path, seconds: float = 8.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if path.exists() and path.stat().st_size > 0:
+                return True
+            time.sleep(0.2)
+        return path.exists() and path.stat().st_size > 0

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable
@@ -4606,6 +4607,35 @@ def publish_staged_catalog(
     return {"published": len(media_rows), "album_repairs": album_repairs, "duplicates": duplicates}
 
 
+def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    rows = conn.execute(
+        """
+        SELECT *
+          FROM media
+         WHERE kind != 'music'
+           AND duplicate_of_id IS NULL
+           AND playback_optimization_candidate = 1
+         ORDER BY added_at DESC, id DESC
+        """
+    ).fetchall()
+    return [row for row in rows if not row["playback_optimized_at"] or not playback_conversion_ready(row)]
+
+
+def queue_playback_conversions_after_scan() -> int:
+    with connect(settings.db_path) as conn:
+        rows = playback_conversion_candidate_rows(conn)
+    if not rows:
+        return 0
+    thread = threading.Thread(
+        target=optimize_playback_rows,
+        args=(rows,),
+        name=f"home-tv-convert-scan-{secrets.token_urlsafe(6)}",
+        daemon=True,
+    )
+    thread.start()
+    return len(rows)
+
+
 def scan_job_update(job_id: str, **updates: Any) -> None:
     with SCAN_JOB_LOCK:
         job = SCAN_JOBS.get(job_id)
@@ -4642,6 +4672,7 @@ def run_scan_job(job_id: str) -> None:
             final_paths = media_paths(scan_conn)
         publish_result = publish_staged_catalog(stage_path, initial_paths - final_paths, started_at, progress=progress)
         result.update(publish_result)
+        result["playback_conversions_queued"] = queue_playback_conversions_after_scan()
         scan_job_update(job_id, status="complete", step="complete", detail="Scan complete", result={"status": "ok", **result})
     except Exception as exc:  # noqa: BLE001
         scan_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
@@ -6431,8 +6462,19 @@ def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
         )
         hls.wait_for_manifest(media_id, audio_track, start_seconds)
     if not target.exists():
+        hls.wait_for_asset(target, seconds=12.0 if asset_filename != "index.m3u8" else 5.0)
+    if not target.exists():
         raise HTTPException(status_code=404, detail="HLS asset not ready")
-    media_type = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"
+    if target.suffix == ".m3u8":
+        media_type = "application/vnd.apple.mpegurl"
+    elif target.suffix == ".ts":
+        media_type = "video/mp2t"
+    elif target.suffix == ".m4s":
+        media_type = "video/iso.segment"
+    elif target.suffix == ".mp4":
+        media_type = "video/mp4"
+    else:
+        media_type = "application/octet-stream"
     return FileResponse(target, media_type=media_type)
 
 
@@ -6447,13 +6489,44 @@ def optimization_audio_track(item: dict[str, Any]) -> int:
     return max(0, preferred)
 
 
+def playback_conversion_audio_tracks(item: dict[str, Any]) -> list[int]:
+    tracks = item.get("audio_tracks") if isinstance(item.get("audio_tracks"), list) else []
+    if not tracks:
+        return [0]
+    ordered: list[int] = []
+
+    def add_track(value: Any) -> None:
+        try:
+            audio_track = max(0, int(value))
+        except (TypeError, ValueError):
+            return
+        if audio_track not in ordered:
+            ordered.append(audio_track)
+
+    add_track(optimization_audio_track(item))
+    for index, track in enumerate(tracks):
+        add_track(track.get("index") if isinstance(track, dict) and track.get("index") is not None else index)
+    return ordered or [0]
+
+
+def playback_conversion_ready(row: sqlite3.Row | dict[str, Any]) -> bool:
+    item = media_item_to_dict(row) or {}
+    media_id = int(item["id"])
+    duration = item.get("duration_seconds")
+    return all(
+        hls.manifest_ready(media_id, audio_track, 0, duration, require_vod=True)
+        for audio_track in playback_conversion_audio_tracks(item)
+    )
+
+
 def mark_media_playback_optimization_complete(
     media_id: int,
-    audio_track: int,
+    audio_track: int | list[int],
     expected_duration_seconds: float | None,
     conn: sqlite3.Connection | None = None,
 ) -> None:
-    if not hls.manifest_ready(media_id, audio_track, 0, expected_duration_seconds, require_vod=True):
+    audio_tracks = audio_track if isinstance(audio_track, list) else [audio_track]
+    if not all(hls.manifest_ready(media_id, track, 0, expected_duration_seconds, require_vod=True) for track in audio_tracks):
         return
     if conn is not None:
         conn.execute(
@@ -6480,22 +6553,29 @@ def mark_media_playback_optimization_complete(
         live_conn.commit()
 
 
-def watch_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> None:
+def wait_for_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> bool:
     proc = hls.processes.get(hls.process_key(media_id, audio_track, 0, vod=True))
     if proc and proc.poll() is None:
         try:
             proc.wait()
         except Exception:
-            return
+            return False
+    return hls.manifest_ready(media_id, audio_track, 0, expected_duration_seconds, require_vod=True)
+
+
+def watch_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> None:
+    if not wait_for_playback_optimization(media_id, audio_track, expected_duration_seconds):
+        return
     mark_media_playback_optimization_complete(media_id, audio_track, expected_duration_seconds)
 
 
-def optimize_playback_rows(rows: list[sqlite3.Row]) -> None:
-    for row in rows:
-        item = media_item_to_dict(row) or {}
-        audio_track = optimization_audio_track(item)
+def optimize_playback_row(row: sqlite3.Row) -> None:
+    item = media_item_to_dict(row) or {}
+    audio_tracks = playback_conversion_audio_tracks(item)
+    media_id = int(row["id"])
+    for audio_track in audio_tracks:
         result = hls.start(
-            int(row["id"]),
+            media_id,
             Path(row["path"]),
             audio_track,
             0,
@@ -6503,9 +6583,28 @@ def optimize_playback_rows(rows: list[sqlite3.Row]) -> None:
             vod=True,
         )
         if result.get("status") != "ready":
-            watch_playback_optimization(int(row["id"]), audio_track, row["duration_seconds"])
-        else:
-            mark_media_playback_optimization_complete(int(row["id"]), audio_track, row["duration_seconds"])
+            wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"])
+    mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
+
+
+def optimize_playback_rows(rows: list[sqlite3.Row]) -> None:
+    if not rows:
+        return
+    workers = max(1, min(int(settings.playback_conversion_workers or 1), len(rows)))
+    if workers == 1:
+        for row in rows:
+            try:
+                optimize_playback_row(row)
+            except Exception:
+                continue
+        return
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="home-tv-convert") as executor:
+        futures = [executor.submit(optimize_playback_row, row) for row in rows]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception:
+                continue
 
 
 @app.post("/api/media/{media_id}/optimize-playback")
@@ -6546,33 +6645,30 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
                 ),
             )
             conn.commit()
+            row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+            item = media_item_to_dict(row) or {}
     reason = playback_optimization_reason(item)
     if not reason:
         raise HTTPException(status_code=400, detail="This title is not flagged for playback optimization")
-    audio_track = optimization_audio_track(item)
-    result = hls.start(
-        media_id,
-        Path(item["path"]),
-        audio_track,
-        0,
-        expected_duration_seconds=item.get("duration_seconds"),
-        vod=True,
-    )
-    if result.get("status") == "ready":
-        mark_media_playback_optimization_complete(media_id, audio_track, item.get("duration_seconds"), conn)
+    audio_tracks = playback_conversion_audio_tracks(item)
+    if playback_conversion_ready(row):
+        mark_media_playback_optimization_complete(media_id, audio_tracks, item.get("duration_seconds"), conn)
+        status = "ready"
     else:
         thread = threading.Thread(
-            target=watch_playback_optimization,
-            args=(media_id, audio_track, item.get("duration_seconds")),
+            target=optimize_playback_rows,
+            args=([row],),
             name=f"home-tv-optimize-{media_id}",
             daemon=True,
         )
         thread.start()
+        status = "queued"
     return {
-        "status": result.get("status"),
+        "status": status,
         "media_id": media_id,
         "reason": reason,
-        "manifest": hls_manifest_filename(audio_track, 0, optimized=True),
+        "audio_tracks": len(audio_tracks),
+        "manifest": hls_manifest_filename(optimization_audio_track(item), 0, optimized=True),
     }
 
 

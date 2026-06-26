@@ -69,6 +69,65 @@ make run
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
 
+## Playback conversion
+
+Library scans detect media that is likely to be unreliable in browser playback,
+such as MKV files or files with AC3/DTS audio. After the staged scan is
+published, Home TV queues those titles for background conversion into a
+browser-safe H.264/AAC playback cache. Browsing is not blocked while conversion
+runs, and the player uses the `Converted` stream automatically once it is ready.
+For multi-audio titles, each discovered audio track gets its own converted
+cache, so switching tracks does not fall back to live transcoding.
+
+Conversions run in parallel with a small bounded worker pool. Set
+`HOME_TV_PLAYBACK_CONVERSION_WORKERS` to tune the number of concurrent ffmpeg
+jobs; the default is `2`.
+
+## Playback regression tests
+
+The normal pytest suite includes ffmpeg-backed playback contract tests. They
+generate a browser-hostile sample video, run it through the HLS transcode path,
+seek from multiple timestamps, and verify that resulting segments decode as
+browser-safe H.264/AAC with visible video frames:
+
+```bash
+make test
+```
+
+For full browser playback coverage, install the optional Selenium dependency and
+run the opt-in e2e suite. It opens the real UI, starts playback, performs
+multiple seek operations, verifies frames advance, and checks subtitles remain
+selected after seeking:
+
+```bash
+pip install -e ".[test,playback-e2e]"
+make playback-e2e
+```
+
+The e2e target defaults to Chrome because Selenium Manager can install/manage
+Chrome for Testing in headless mode on supported developer and CI machines. Use
+`make playback-e2e PLAYBACK_E2E_BROWSER=firefox` or
+`make playback-e2e PLAYBACK_E2E_BROWSER=safari` when the matching browser
+automation driver is available.
+
+To run the browser suite against a local media file that should not be committed
+to the repo, pass it as `PLAYBACK_E2E_SOURCE`:
+
+```bash
+make playback-e2e PLAYBACK_E2E_SOURCE="/path/to/problem-title.mkv"
+```
+
+For files flagged as playback conversion candidates, test the browser-safe
+converted derivative path explicitly:
+
+```bash
+make playback-e2e PLAYBACK_E2E_SOURCE="/path/to/problem-title.mkv" PLAYBACK_E2E_OPTIMIZE=true
+```
+
+That prebuilds the local converted playback cache, then verifies playback starts
+from `Converted`, seek navigation lands on the requested timestamps, and subtitle tracks
+remain selected.
+
 ## Docker
 
 ```bash

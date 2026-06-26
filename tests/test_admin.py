@@ -595,6 +595,19 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(app_module, "settings", test_settings)
     monkeypatch.setattr(app_module, "scanner", FakeScanner())
+    queued_rows = []
+
+    class InstantThread:
+        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
+            self.target = target
+            self.args = args
+            self.kwargs = kwargs or {}
+
+        def start(self):
+            self.target(*self.args, **self.kwargs)
+
+    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    monkeypatch.setattr(app_module, "optimize_playback_rows", lambda rows: queued_rows.extend(rows))
     with app_module.SCAN_JOB_LOCK:
         app_module.SCAN_JOBS.clear()
         app_module.SCAN_JOBS["job"] = {
@@ -615,6 +628,8 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
             media = conn.execute("SELECT * FROM media WHERE path = ?", ("/movies/background-arrival.mkv",)).fetchone()
         assert media["title"] == "Background Arrival"
         assert app_module.SCAN_JOBS["job"]["status"] == "complete"
+        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 1
+        assert [row["path"] for row in queued_rows] == ["/movies/background-arrival.mkv"]
     finally:
         with app_module.SCAN_JOB_LOCK:
             app_module.SCAN_JOBS.clear()
