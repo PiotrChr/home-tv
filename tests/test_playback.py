@@ -153,3 +153,62 @@ def test_media_detail_backfills_audio_tracks_and_hls_uses_selected_track(monkeyp
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+def test_hls_asset_starts_missing_manifest_with_duration(monkeypatch, tmp_path) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/hls-needed.mkv",
+            "title": "HLS Needed",
+            "sort_title": "hls needed",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 240.0,
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    hls_calls = []
+
+    def fake_job_dir(media_id_arg, audio_track=0, start_seconds=0):
+        root = tmp_path / str(media_id_arg)
+        if audio_track > 0:
+            root = root / f"audio-{audio_track}"
+        if start_seconds > 0:
+            root = root / f"from-{start_seconds}"
+        return root
+
+    def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0, expected_duration_seconds=None):
+        hls_calls.append((media_id_arg, str(source), audio_track, start_seconds, expected_duration_seconds))
+        root = fake_job_dir(media_id_arg, audio_track, start_seconds)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "index.m3u8").write_text("#EXTM3U\n#EXT-X-ENDLIST\n")
+        return {"media_id": media_id_arg, "audio_track": audio_track, "start_seconds": start_seconds, "status": "started", "ready": True}
+
+    monkeypatch.setattr(app_module.hls, "job_dir", fake_job_dir)
+    monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
+    monkeypatch.setattr(app_module.hls, "wait_for_manifest", lambda *args, **kwargs: True)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "hls-asset-user", "password": "correct horse battery staple"})
+
+        response = client.get(f"/api/media/{media_id}/hls/index.m3u8")
+
+        assert response.status_code == 200
+        assert "#EXTM3U" in response.text
+        assert hls_calls == [(media_id, "/movies/hls-needed.mkv", 0, 0, 240.0)]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

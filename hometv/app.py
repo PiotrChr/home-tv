@@ -6344,7 +6344,7 @@ def parse_hls_filename(filename: str) -> tuple[int, int, str]:
 
 @app.get("/api/media/{media_id}/hls/{filename:path}")
 def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+    row = conn.execute("SELECT path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     audio_track, start_seconds, asset_filename = parse_hls_filename(filename)
