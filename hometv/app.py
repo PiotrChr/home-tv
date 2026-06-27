@@ -798,6 +798,46 @@ def playback_conversion_title(item: dict[str, Any]) -> str:
     return str(item.get("episode_title") or item.get("title") or item.get("show_title") or f"#{item.get('id')}")
 
 
+def playback_conversion_eta_seconds(
+    *,
+    track_started_at: float,
+    now: float,
+    expected_duration_seconds: float | None,
+    converted_seconds: float | None,
+    track_number: int,
+    track_total: int,
+) -> float | None:
+    elapsed_wall = max(0.0, now - track_started_at)
+    expected = float(expected_duration_seconds or 0)
+    converted = float(converted_seconds or 0)
+    if elapsed_wall < 1 or expected <= 0 or converted <= 0 or track_number < 1 or track_total < 1:
+        return None
+    estimated_track_wall_total = elapsed_wall * (expected / converted)
+    current_track_remaining = max(0.0, estimated_track_wall_total - elapsed_wall)
+    remaining_tracks = max(0, track_total - track_number) * estimated_track_wall_total
+    return max(0.0, current_track_remaining + remaining_tracks)
+
+
+def playback_conversion_estimated_completion_at(eta_seconds: float | None) -> str | None:
+    if eta_seconds is None:
+        return None
+    return (datetime.now(timezone.utc) + timedelta(seconds=max(0.0, eta_seconds))).isoformat()
+
+
+def playback_conversion_eta_label(eta_seconds: float | None) -> str | None:
+    if eta_seconds is None:
+        return None
+    total = max(0, int(round(eta_seconds)))
+    if total < 60:
+        return f"{total}s"
+    minutes = int(round(total / 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    rest = minutes % 60
+    return f"{hours}h {rest}m" if rest else f"{hours}h"
+
+
 def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
     status = str(job.get("status") or "queued")
     labels = {
@@ -816,6 +856,8 @@ def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
         "track_total": job.get("track_total"),
         "percent": job.get("percent"),
         "seconds": job.get("seconds"),
+        "eta_seconds": job.get("eta_seconds"),
+        "estimated_completion_at": job.get("estimated_completion_at"),
         "audio_tracks": job.get("audio_tracks") or [],
         "updated_at": job.get("updated_at"),
         "error": job.get("error") or "",
@@ -5020,6 +5062,8 @@ def queue_playback_conversion_rows(
             track_total=len(audio_tracks),
             percent=None,
             seconds=None,
+            eta_seconds=None,
+            estimated_completion_at=None,
             audio_tracks=audio_tracks,
             reason=item.get("playback_optimization_reason") or "",
             error="",
@@ -7090,6 +7134,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             track_total=len(audio_tracks),
             percent=None,
             seconds=None,
+            eta_seconds=None,
+            estimated_completion_at=None,
             audio_tracks=audio_tracks,
             error="",
         )
@@ -7106,6 +7152,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             track_number = completed + 1
             track_total = len(audio_tracks)
             last_progress_event: dict[str, Any] = {"at": 0.0, "bucket": None}
+            track_started_at = time.monotonic()
 
             def report_track_progress(force: bool = False) -> None:
                 progress = hls.conversion_progress(
@@ -7119,8 +7166,21 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 seconds = progress.get("seconds")
                 percent_number = float(percent) if isinstance(percent, int | float) else None
                 seconds_number = float(seconds) if isinstance(seconds, int | float) else None
+                now = time.monotonic()
+                eta_seconds = playback_conversion_eta_seconds(
+                    track_started_at=track_started_at,
+                    now=now,
+                    expected_duration_seconds=row["duration_seconds"],
+                    converted_seconds=seconds_number,
+                    track_number=track_number,
+                    track_total=track_total,
+                )
+                estimated_completion_at = playback_conversion_estimated_completion_at(eta_seconds)
+                eta_label = playback_conversion_eta_label(eta_seconds)
                 percent_text = f"{percent_number:.0f}%" if percent_number is not None else "working"
                 detail = f"Converting audio track {track_number}/{track_total} · {percent_text}"
+                if eta_label:
+                    detail = f"{detail} · ETA {eta_label}"
                 playback_conversion_job_update(
                     media_id,
                     status="running",
@@ -7131,9 +7191,10 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                     track_total=track_total,
                     percent=percent_number,
                     seconds=seconds_number,
+                    eta_seconds=eta_seconds,
+                    estimated_completion_at=estimated_completion_at,
                     error="",
                 )
-                now = time.monotonic()
                 bucket = int(percent_number // 5) if percent_number is not None else None
                 should_emit = (
                     force
@@ -7156,6 +7217,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                         "tracks": track_total,
                         "percent": percent_number,
                         "seconds": seconds_number,
+                        "eta_seconds": eta_seconds,
+                        "estimated_completion_at": estimated_completion_at,
                         "duration_seconds": row["duration_seconds"],
                     },
                 )
@@ -7170,6 +7233,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 track_total=track_total,
                 percent=None,
                 seconds=None,
+                eta_seconds=None,
+                estimated_completion_at=None,
             )
             result = hls.start(
                 media_id,
@@ -7195,6 +7260,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 track_total=len(audio_tracks),
                 percent=100.0,
                 seconds=row["duration_seconds"],
+                eta_seconds=None,
+                estimated_completion_at=None,
             )
         mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
         playback_conversion_job_update(
@@ -7207,6 +7274,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             track_total=len(audio_tracks),
             percent=100.0,
             seconds=row["duration_seconds"],
+            eta_seconds=0.0,
+            estimated_completion_at=utcnow(),
             error="",
         )
         emit_backend_event(
@@ -7226,6 +7295,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             current=None,
             total=len(audio_tracks),
             percent=None,
+            eta_seconds=None,
+            estimated_completion_at=None,
         )
         emit_backend_event(
             "playback_conversion",
@@ -7313,6 +7384,12 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
             detail="Browser-safe playback is ready.",
             current=len(audio_tracks),
             total=len(audio_tracks),
+            track_current=len(audio_tracks),
+            track_total=len(audio_tracks),
+            percent=100.0,
+            seconds=item.get("duration_seconds"),
+            eta_seconds=0.0,
+            estimated_completion_at=utcnow(),
             audio_tracks=audio_tracks,
             error="",
         )

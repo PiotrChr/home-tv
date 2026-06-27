@@ -1,5 +1,6 @@
 import sqlite3
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
@@ -29,6 +30,19 @@ def test_hls_manager_reads_ffmpeg_conversion_progress(tmp_path) -> None:
     assert progress["seconds"] == 150
     assert progress["percent"] == 50
     assert progress["complete"] is False
+
+
+def test_playback_conversion_eta_seconds_estimates_remaining_tracks() -> None:
+    eta = app_module.playback_conversion_eta_seconds(
+        track_started_at=100.0,
+        now=130.0,
+        expected_duration_seconds=300.0,
+        converted_seconds=126.0,
+        track_number=1,
+        track_total=2,
+    )
+
+    assert eta == pytest.approx(112.857142, rel=0.001)
 
 
 def test_current_playback_survives_pause_and_clears_on_stop() -> None:
@@ -444,6 +458,7 @@ def test_playback_conversion_emits_percent_progress_event(monkeypatch) -> None:
     monkeypatch.setattr(app_module, "wait_for_playback_optimization", fake_wait)
     monkeypatch.setattr(app_module, "mark_media_playback_optimization_complete", lambda *args, **kwargs: None)
     monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    monkeypatch.setattr(app_module, "playback_conversion_eta_seconds", lambda **kwargs: 90.0)
     with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
         app_module.PLAYBACK_CONVERSION_JOBS.clear()
     with app_module.BACKEND_EVENT_LOCK:
@@ -468,7 +483,10 @@ def test_playback_conversion_emits_percent_progress_event(monkeypatch) -> None:
         assert len(progress_events) == 1
         assert "1/1" in progress_events[0]["detail"]
         assert "42%" in progress_events[0]["detail"]
+        assert "ETA" in progress_events[0]["detail"]
         assert progress_events[0]["data"]["percent"] == 42.0
+        assert progress_events[0]["data"]["eta_seconds"] == 90.0
+        assert progress_events[0]["data"]["estimated_completion_at"]
     finally:
         with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
             app_module.PLAYBACK_CONVERSION_JOBS.clear()

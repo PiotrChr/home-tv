@@ -923,10 +923,12 @@ function playbackConversionBadgeMarkup(item, className = "") {
   const trackCurrent = Number(state.track_current);
   const trackTotal = Number(state.track_total);
   const percent = Number(state.percent);
+  const etaSeconds = Number(state.eta_seconds);
   let progress = "";
   if (status === "running" && Number.isFinite(trackCurrent) && Number.isFinite(trackTotal) && trackTotal > 0) {
     progress = ` ${trackCurrent}/${trackTotal}`;
     if (Number.isFinite(percent)) progress += ` · ${Math.round(percent)}%`;
+    if (Number.isFinite(etaSeconds) && etaSeconds > 0) progress += ` · ETA ${formatEta(etaSeconds)}`;
   } else if (Number.isFinite(current) && Number.isFinite(total) && total > 0) {
     progress = ` ${current}/${total}`;
   }
@@ -8506,6 +8508,16 @@ function formatDuration(seconds) {
     return `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
   return `${minutes}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatEta(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.round(total / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
 }
 
 function formatRuntime(seconds) {
