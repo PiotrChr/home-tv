@@ -915,11 +915,49 @@ def aggregate_playback_conversion_state(items: list[dict[str, Any]]) -> dict[str
         "needed": "Needs conversion",
         "ready": "Converted",
     }
+    total = len(states)
+    ready = counts.get("ready", 0)
+    progress_units = float(ready)
+    running_states = [state for state in states if state.get("status") == "running"]
+    eta_values: list[float] = []
+    for state in running_states:
+        track_current = state.get("track_current")
+        track_total = state.get("track_total")
+        percent = state.get("percent")
+        try:
+            track_total_number = float(track_total or 0)
+            track_current_number = float(track_current or 0)
+            percent_number = float(percent or 0)
+        except (TypeError, ValueError):
+            track_total_number = 0
+            track_current_number = 0
+            percent_number = 0
+        if track_total_number > 0:
+            completed_tracks = max(0.0, track_current_number - 1)
+            progress_units += max(0.0, min(1.0, (completed_tracks + (percent_number / 100.0)) / track_total_number))
+        try:
+            eta = float(state.get("eta_seconds"))
+        except (TypeError, ValueError):
+            eta = 0
+        if eta > 0:
+            eta_values.append(eta)
+    percent = max(0.0, min(100.0, (progress_units / total) * 100.0)) if total else None
+    detail_parts = [f"{ready}/{total} title{'s' if total != 1 else ''} converted"]
+    if counts.get("running"):
+        detail_parts.append(f"{counts['running']} running")
+    if counts.get("queued"):
+        detail_parts.append(f"{counts['queued']} queued")
+    if counts.get("error"):
+        detail_parts.append(f"{counts['error']} failed")
     return {
         "status": status,
         "label": labels.get(status, status.title()),
-        "total": len(states),
-        "ready": counts.get("ready", 0),
+        "detail": " · ".join(detail_parts),
+        "current": ready,
+        "total": total,
+        "percent": percent,
+        "eta_seconds": max(eta_values) if eta_values else None,
+        "ready": ready,
         "running": counts.get("running", 0),
         "queued": counts.get("queued", 0),
         "needed": counts.get("needed", 0),
@@ -7247,6 +7285,50 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             if result.get("status") != "ready":
                 report_track_progress(force=True)
                 wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"], report_track_progress)
+                if result.get("mode") == "fast_remux" and not hls.manifest_ready(
+                    media_id,
+                    audio_track,
+                    0,
+                    row["duration_seconds"],
+                    require_vod=True,
+                ):
+                    detail = f"Fast remux failed for audio track {track_number}/{track_total}; retrying full transcode."
+                    playback_conversion_job_update(
+                        media_id,
+                        status="running",
+                        detail=detail,
+                        current=completed,
+                        total=track_total,
+                        track_current=track_number,
+                        track_total=track_total,
+                        percent=None,
+                        seconds=None,
+                        eta_seconds=None,
+                        estimated_completion_at=None,
+                        error="",
+                    )
+                    emit_backend_event(
+                        "playback_conversion",
+                        "Playback conversion retrying full transcode",
+                        level="warning",
+                        detail=f"{title}: {detail}",
+                        media_id=media_id,
+                        show_title=show_title,
+                        data={"audio_track": audio_track, "track": track_number, "tracks": track_total},
+                    )
+                    track_started_at = time.monotonic()
+                    result = hls.start(
+                        media_id,
+                        Path(row["path"]),
+                        audio_track,
+                        0,
+                        expected_duration_seconds=row["duration_seconds"],
+                        vod=True,
+                        force_transcode=True,
+                    )
+                    if result.get("status") != "ready":
+                        report_track_progress(force=True)
+                        wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"], report_track_progress)
             if not hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
                 raise RuntimeError(f"Optimized HLS manifest was not created for audio track {audio_track}")
             completed += 1

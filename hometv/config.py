@@ -23,6 +23,10 @@ def _path_env(name: str, default: str) -> Path:
     return Path(os.getenv(name, default)).expanduser()
 
 
+def _default_ffmpeg_threads() -> int:
+    return max(1, min(4, os.cpu_count() or 1))
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = _path_env("HOME_TV_DATA_DIR", "/data")
@@ -70,7 +74,8 @@ class Settings:
     ai_api_model: str = os.getenv("AI_API_MODEL", "")
     ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
     playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 1)
-    playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", 1)
+    playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", _default_ffmpeg_threads())
+    playback_fast_remux_enabled: bool = _bool_env("HOME_TV_PLAYBACK_FAST_REMUX", True)
     auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", False)
 
     @property

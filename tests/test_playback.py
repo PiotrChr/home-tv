@@ -45,6 +45,32 @@ def test_playback_conversion_eta_seconds_estimates_remaining_tracks() -> None:
     assert eta == pytest.approx(112.857142, rel=0.001)
 
 
+def test_series_playback_conversion_aggregate_includes_progress_and_eta() -> None:
+    state = app_module.aggregate_playback_conversion_state(
+        [
+            {"playback_conversion": {"status": "ready"}},
+            {
+                "playback_conversion": {
+                    "status": "running",
+                    "track_current": 1,
+                    "track_total": 2,
+                    "percent": 50.0,
+                    "eta_seconds": 120.0,
+                }
+            },
+            {"playback_conversion": {"status": "queued"}},
+        ]
+    )
+
+    assert state is not None
+    assert state["status"] == "running"
+    assert state["current"] == 1
+    assert state["total"] == 3
+    assert state["percent"] == pytest.approx(41.666666, rel=0.001)
+    assert state["eta_seconds"] == 120.0
+    assert "1/3" in state["detail"]
+
+
 def test_current_playback_survives_pause_and_clears_on_stop() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

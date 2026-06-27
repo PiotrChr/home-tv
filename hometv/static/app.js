@@ -929,6 +929,10 @@ function playbackConversionBadgeMarkup(item, className = "") {
     progress = ` ${trackCurrent}/${trackTotal}`;
     if (Number.isFinite(percent)) progress += ` · ${Math.round(percent)}%`;
     if (Number.isFinite(etaSeconds) && etaSeconds > 0) progress += ` · ETA ${formatEta(etaSeconds)}`;
+  } else if (status === "running" && Number.isFinite(current) && Number.isFinite(total) && total > 0) {
+    progress = ` ${current}/${total}`;
+    if (Number.isFinite(percent)) progress += ` · ${Math.round(percent)}%`;
+    if (Number.isFinite(etaSeconds) && etaSeconds > 0) progress += ` · ETA ${formatEta(etaSeconds)}`;
   } else if (Number.isFinite(current) && Number.isFinite(total) && total > 0) {
     progress = ` ${current}/${total}`;
   }
@@ -1271,7 +1275,7 @@ async function optimizePlaybackItem(item, options = {}) {
   }
 }
 
-async function optimizePlaybackSeries(series) {
+async function optimizePlaybackSeries(series, options = {}) {
   const showTitle = series?.show_title;
   if (!showTitle) return null;
   const toast = showToast("Converting series playback", `${showTitle} · building browser-safe copies`, 0);
@@ -1279,6 +1283,15 @@ async function optimizePlaybackSeries(series) {
     const result = await api(`/api/series/${encodeURIComponent(showTitle)}/optimize-playback`, { method: "POST" });
     toast.update("Series conversion queued", `${showTitle} · ${pluralize(result.total || 0, "episode")}`);
     window.setTimeout(toast.remove, 5200);
+    const watchOptions = { ...options };
+    if (options.card?.isConnected) {
+      const refreshed = await refreshSeriesCard(options.card, showTitle);
+      watchOptions.card = refreshed.card;
+    }
+    if (options.refreshDetail && state.activeSeriesTitle === showTitle) {
+      updateSeriesDetailPlaybackBadge(await loadSeriesDetail(showTitle));
+    }
+    watchSeriesPlaybackConversion(showTitle, watchOptions);
     return result;
   } catch (error) {
     toast.update("Series conversion failed", cleanupExceptionDetail(error));
@@ -5560,6 +5573,54 @@ async function refreshMediaCard(card, mediaId) {
   return updated;
 }
 
+async function refreshSeriesCard(card, showTitle) {
+  const updated = await loadSeriesDetail(showTitle);
+  if (!card?.isConnected) return { data: updated, card: null };
+  const nextCard = seriesCard(updated);
+  card.replaceWith(nextCard);
+  icons();
+  return { data: updated, card: nextCard };
+}
+
+function playbackConversionActive(item) {
+  const status = item?.playback_conversion?.status;
+  return status === "queued" || status === "running";
+}
+
+function updateSeriesDetailPlaybackBadge(series) {
+  const art = el("series-detail")?.querySelector(".collection-art");
+  if (!art) return;
+  art.querySelectorAll(".conversion-badge").forEach((badge) => badge.remove());
+  const markup = playbackConversionBadgeMarkup(series);
+  if (markup) art.insertAdjacentHTML("beforeend", markup);
+  icons();
+}
+
+function watchSeriesPlaybackConversion(showTitle, options = {}) {
+  let card = options.card || null;
+  let attempts = 0;
+  const maxAttempts = 120;
+  const poll = async () => {
+    if (++attempts > maxAttempts) return;
+    await sleep(5000);
+    try {
+      let updated;
+      if (card?.isConnected) {
+        const refreshed = await refreshSeriesCard(card, showTitle);
+        updated = refreshed.data;
+        card = refreshed.card;
+      } else {
+        updated = await loadSeriesDetail(showTitle);
+      }
+      if (options.refreshDetail && state.activeSeriesTitle === showTitle && state.view === "series") updateSeriesDetailPlaybackBadge(updated);
+      if (playbackConversionActive(updated)) poll();
+    } catch (_) {
+      // Conversion status refresh is best-effort; the conversion worker continues server-side.
+    }
+  };
+  poll();
+}
+
 function replaceCleanupCard(card, nextCard) {
   nextCard.classList.add("cleanup-complete-flash");
   card.replaceWith(nextCard);
@@ -6349,6 +6410,7 @@ function appendSeriesList(items, loadedCount = items.length) {
 
 function seriesCard(show) {
   const card = interactiveCard(() => openSeries(show.show_title));
+  card.dataset.seriesTitle = show.show_title || "";
   card.innerHTML = `
     <div class="poster">
       ${posterImageMarkup(show.art_media_id, "tv")}
@@ -6366,7 +6428,7 @@ function seriesCard(show) {
   bindActionMenu(card, {
     download: () => downloadSeries(show),
     list: () => openListDialog(seriesListPayload(show)),
-    optimize: () => optimizePlaybackSeries(show),
+    optimize: () => optimizePlaybackSeries(show, { card }),
     cleanup: () => cleanupSeries(show, { card }),
   });
   card.querySelector(".recommend-action").addEventListener("click", (event) => {
@@ -6407,7 +6469,7 @@ async function openSeries(showTitle, options = {}) {
     bindActionMenu(detail, {
       download: () => downloadSeries(data),
       list: () => openListDialog(seriesListPayload(data)),
-      optimize: () => optimizePlaybackSeries(data),
+      optimize: () => optimizePlaybackSeries(data, { refreshDetail: true }),
       cleanup: () => cleanupSeries(data, { refreshDetail: true }),
     });
     const episodeQueue = (data.seasons || []).flatMap((season) => season.episodes || []);

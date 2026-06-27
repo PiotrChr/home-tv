@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import time
 from pathlib import Path
 
 from .config import Settings
+
+
+FAST_REMUX_AUDIO_COPY_CODECS = {"aac"}
+FAST_REMUX_VIDEO_CODECS = {"h264"}
+FAST_REMUX_PIX_FMTS = {"yuv420p"}
 
 
 class HlsManager:
@@ -127,15 +133,20 @@ class HlsManager:
             return
         self.processes.pop(key, None)
         if manifest.exists() and not self._manifest_is_reusable(manifest, key[2], expected_duration_seconds, require_vod):
-            for child in manifest.parent.iterdir():
-                if child.is_file() and (
-                    child.name == "index.m3u8"
-                    or child.name == "ffmpeg.log"
-                    or child.name == "progress.log"
-                    or child.name == "init.mp4"
-                    or child.name.startswith("seg")
-                ):
-                    child.unlink(missing_ok=True)
+            self._remove_hls_assets(manifest.parent)
+
+    def _remove_hls_assets(self, job_dir: Path) -> None:
+        if not job_dir.exists():
+            return
+        for child in job_dir.iterdir():
+            if child.is_file() and (
+                child.name == "index.m3u8"
+                or child.name == "ffmpeg.log"
+                or child.name == "progress.log"
+                or child.name == "init.mp4"
+                or child.name.startswith("seg")
+            ):
+                child.unlink(missing_ok=True)
 
     def job_dir(self, media_id: int, audio_track: int = 0, start_seconds: int = 0, vod: bool = False) -> Path:
         start_seconds = max(0, int(start_seconds or 0))
@@ -153,6 +164,75 @@ class HlsManager:
 
     def progress_path(self, media_id: int, audio_track: int = 0, start_seconds: int = 0, vod: bool = False) -> Path:
         return self.job_dir(media_id, audio_track, start_seconds, vod=vod) / "progress.log"
+
+    def _probe_streams(self, source: Path) -> list[dict[str, object]]:
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_streams",
+                    "-of",
+                    "json",
+                    str(source),
+                ],
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            streams = json.loads(result.stdout or "{}").get("streams", [])
+        except Exception:
+            return []
+        return [stream for stream in streams if isinstance(stream, dict)]
+
+    def _selected_audio_stream(self, streams: list[dict[str, object]], audio_track: int) -> dict[str, object] | None:
+        audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+        if not audio_streams:
+            return None
+        if 0 <= audio_track < len(audio_streams):
+            return audio_streams[audio_track]
+        return audio_streams[0]
+
+    @staticmethod
+    def _video_stream_can_fast_remux(stream: dict[str, object] | None) -> bool:
+        if not stream:
+            return False
+        codec = str(stream.get("codec_name") or "").lower()
+        pix_fmt = str(stream.get("pix_fmt") or "").lower()
+        profile = str(stream.get("profile") or "").lower()
+        raw_bits = str(stream.get("bits_per_raw_sample") or stream.get("bits_per_sample") or "").strip()
+        if codec not in FAST_REMUX_VIDEO_CODECS or pix_fmt not in FAST_REMUX_PIX_FMTS:
+            return False
+        if "10" in profile:
+            return False
+        try:
+            return not raw_bits or int(raw_bits) <= 8
+        except ValueError:
+            return True
+
+    def _conversion_plan(
+        self,
+        source: Path,
+        audio_track: int,
+        *,
+        vod: bool,
+        force_transcode: bool,
+    ) -> dict[str, object]:
+        if not vod or force_transcode or not bool(getattr(self.settings, "playback_fast_remux_enabled", True)):
+            return {"mode": "transcode", "copy_video": False, "copy_audio": False}
+        streams = self._probe_streams(source)
+        video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+        if not self._video_stream_can_fast_remux(video):
+            return {"mode": "transcode", "copy_video": False, "copy_audio": False}
+        audio = self._selected_audio_stream(streams, audio_track)
+        audio_codec = str((audio or {}).get("codec_name") or "").lower()
+        return {
+            "mode": "fast_remux",
+            "copy_video": True,
+            "copy_audio": audio_codec in FAST_REMUX_AUDIO_COPY_CODECS,
+        }
 
     @staticmethod
     def _parse_ffmpeg_time(value: str) -> float | None:
@@ -233,6 +313,7 @@ class HlsManager:
         start_seconds: int = 0,
         expected_duration_seconds: float | None = None,
         vod: bool = False,
+        force_transcode: bool = False,
     ) -> dict[str, str | int | bool]:
         audio_track = max(0, int(audio_track or 0))
         start_seconds = max(0, int(start_seconds or 0))
@@ -241,7 +322,11 @@ class HlsManager:
         job_dir.mkdir(parents=True, exist_ok=True)
         manifest = self.manifest_path(media_id, audio_track, start_seconds, vod=vod)
         self._stop_other_sessions(media_id, audio_track, key)
-        self._discard_stale_manifest(manifest, key, expected_duration_seconds, require_vod=vod)
+        if force_transcode:
+            self._stop_process(key)
+            self._remove_hls_assets(job_dir)
+        else:
+            self._discard_stale_manifest(manifest, key, expected_duration_seconds, require_vod=vod)
         job_dir.mkdir(parents=True, exist_ok=True)
         proc = self.processes.get(key)
         if proc and proc.poll() is None:
@@ -251,15 +336,17 @@ class HlsManager:
                 "start_seconds": start_seconds,
                 "optimized": vod,
                 "status": "running",
+                "mode": "running",
                 "ready": self._manifest_initial_assets_ready(manifest),
             }
-        if manifest.exists():
+        if manifest.exists() and not force_transcode:
             return {
                 "media_id": media_id,
                 "audio_track": audio_track,
                 "start_seconds": start_seconds,
                 "optimized": vod,
                 "status": "ready",
+                "mode": "cached",
                 "ready": self._manifest_initial_assets_ready(manifest),
             }
 
@@ -269,6 +356,38 @@ class HlsManager:
         segment_pattern = str(job_dir / "seg%05d.m4s")
         playlist_type = "vod" if vod else "event"
         threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
+        plan = self._conversion_plan(source, audio_track, vod=vod, force_transcode=force_transcode)
+        video_args = (
+            ["-c:v", "copy"]
+            if plan["copy_video"]
+            else [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "main",
+                "-level:v",
+                "3.1",
+                "-g",
+                "144",
+                "-keyint_min",
+                "144",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*6)",
+            ]
+        )
+        audio_args = ["-c:a", "copy"] if plan["copy_audio"] else ["-c:a", "aac", "-ac", "2"]
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -291,34 +410,8 @@ class HlsManager:
             "0:v:0",
             "-map",
             f"0:a:{audio_track}?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-vf",
-            "scale='min(1280,iw)':-2",
-            "-pix_fmt",
-            "yuv420p",
-            "-profile:v",
-            "main",
-            "-level:v",
-            "3.1",
-            "-g",
-            "144",
-            "-keyint_min",
-            "144",
-            "-sc_threshold",
-            "0",
-            "-bf",
-            "0",
-            "-force_key_frames",
-            "expr:gte(t,n_forced*6)",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
+            *video_args,
+            *audio_args,
             "-threads",
             str(threads),
             "-f",
@@ -347,6 +440,7 @@ class HlsManager:
             "start_seconds": start_seconds,
             "optimized": vod,
             "status": "started",
+            "mode": str(plan["mode"]),
             "ready": self._manifest_initial_assets_ready(manifest),
         }
 

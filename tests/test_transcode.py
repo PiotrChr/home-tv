@@ -14,6 +14,8 @@ from hometv.transcode import HlsManager
 class DummySettings:
     def __init__(self, transcode_dir: Path):
         self.transcode_dir = transcode_dir
+        self.playback_ffmpeg_threads = 2
+        self.playback_fast_remux_enabled = True
 
 
 class FakeProcess:
@@ -158,6 +160,148 @@ def test_hls_start_restarts_complete_but_short_manifest(tmp_path, monkeypatch) -
     assert len(spawned) == 1
     assert not stale_init.exists()
     assert not stale_segment.exists()
+
+
+def test_hls_vod_fast_remux_copies_browser_safe_h264_video(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    commands: list[list[str]] = []
+
+    def fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            stdout=json.dumps(
+                {
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "codec_name": "h264",
+                            "pix_fmt": "yuv420p",
+                            "profile": "High",
+                            "bits_per_raw_sample": "8",
+                        },
+                        {"codec_type": "audio", "codec_name": "ac3"},
+                    ]
+                }
+            ),
+            stderr="",
+        )
+
+    def fake_popen(cmd, *args, **kwargs):
+        commands.append(cmd)
+        return FakeProcess()
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", fake_run)
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", fake_popen)
+
+    result = manager.start(20, Path("/media/h264-ac3.mkv"), expected_duration_seconds=120, vod=True)
+
+    assert result["status"] == "started"
+    assert result["mode"] == "fast_remux"
+    cmd = commands[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert "libx264" not in cmd
+    assert "-vf" not in cmd
+
+
+def test_hls_vod_transcodes_unsafe_h264_10_bit_video(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    commands: list[list[str]] = []
+
+    def fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            stdout=json.dumps(
+                {
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "codec_name": "h264",
+                            "pix_fmt": "yuv420p10le",
+                            "profile": "High 10",
+                            "bits_per_raw_sample": "10",
+                        },
+                        {"codec_type": "audio", "codec_name": "aac"},
+                    ]
+                }
+            ),
+            stderr="",
+        )
+
+    def fake_popen(cmd, *args, **kwargs):
+        commands.append(cmd)
+        return FakeProcess()
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", fake_run)
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", fake_popen)
+
+    result = manager.start(21, Path("/media/high10.mkv"), expected_duration_seconds=120, vod=True)
+
+    assert result["status"] == "started"
+    assert result["mode"] == "transcode"
+    cmd = commands[0]
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+
+
+def test_hls_fast_remuxes_8_bit_h264_and_transcodes_audio(tmp_path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required")
+    source = tmp_path / "source.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "192k",
+            str(source),
+        ],
+        check=True,
+    )
+
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    result = manager.start(9, source, expected_duration_seconds=2, vod=True)
+    assert result["status"] == "started"
+    assert result["mode"] == "fast_remux"
+    proc = manager.processes[(9, 0, 0, "vod")]
+    assert proc.wait(timeout=30) == 0
+    combined = _combined_segment(manager, 9, 0)
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(combined)],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    streams = json.loads(probe.stdout)["streams"]
+    video = next(stream for stream in streams if stream["codec_type"] == "video")
+    audio = next(stream for stream in streams if stream["codec_type"] == "audio")
+
+    assert video["codec_name"] == "h264"
+    assert video["pix_fmt"] == "yuv420p"
+    assert audio["codec_name"] == "aac"
+    assert audio["channels"] == 2
 
 
 def test_hls_transcodes_10_bit_ac3_mkv_to_browser_safe_h264_aac(tmp_path) -> None:

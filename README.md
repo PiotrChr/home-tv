@@ -90,9 +90,13 @@ cache, so switching tracks does not fall back to live transcoding.
 Conversions run through a conservative bounded worker pool by default so the
 service stays responsive while cache work runs. Set
 `HOME_TV_PLAYBACK_CONVERSION_WORKERS` to tune concurrent ffmpeg jobs and
-`HOME_TV_PLAYBACK_FFMPEG_THREADS` to tune ffmpeg threads per job; both default
-to `1`. Set `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS=true` only if scans should
-immediately queue every flagged title for conversion.
+`HOME_TV_PLAYBACK_FFMPEG_THREADS` to tune ffmpeg threads per job; conversion
+workers default to `1`, while ffmpeg threads default to up to `4` host cores.
+When video is already browser-safe H.264, `HOME_TV_PLAYBACK_FAST_REMUX=true`
+keeps the video stream intact and converts only incompatible audio, which is
+substantially faster than a full encode. Set it to `false` to force the older
+full transcode path. Set `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS=true` only if
+scans should immediately queue every flagged title for conversion.
 
 ## Playback regression tests
 
