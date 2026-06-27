@@ -918,12 +918,23 @@ function playbackConversionBadgeMarkup(item, className = "") {
     error: "triangle-alert",
   }[status] || "file-video";
   const label = state.label || "Playback conversion";
-  const current = Number(state.current);
-  const total = Number(state.total);
-  const trackCurrent = Number(state.track_current);
-  const trackTotal = Number(state.track_total);
-  const percent = Number(state.percent);
-  const etaSeconds = Number(state.eta_seconds);
+  const progress = playbackConversionProgressSuffix(state);
+  const title = [label + progress, state.detail || ""].filter(Boolean).join(" · ");
+  return `
+    <span class="conversion-badge conversion-${escapeHtml(status)} ${escapeHtml(className)}" title="${escapeHtml(title)}">
+      <i data-lucide="${icon}"></i><span>${escapeHtml(label)}${escapeHtml(progress)}</span>
+    </span>
+  `;
+}
+
+function playbackConversionProgressSuffix(state) {
+  const status = state?.status || "";
+  const current = Number(state?.current);
+  const total = Number(state?.total);
+  const trackCurrent = Number(state?.track_current);
+  const trackTotal = Number(state?.track_total);
+  const percent = Number(state?.percent);
+  const etaSeconds = Number(state?.eta_seconds);
   let progress = "";
   if (status === "running" && Number.isFinite(trackCurrent) && Number.isFinite(trackTotal) && trackTotal > 0) {
     progress = ` ${trackCurrent}/${trackTotal}`;
@@ -936,12 +947,11 @@ function playbackConversionBadgeMarkup(item, className = "") {
   } else if (Number.isFinite(current) && Number.isFinite(total) && total > 0) {
     progress = ` ${current}/${total}`;
   }
-  const title = [label + progress, state.detail || ""].filter(Boolean).join(" · ");
-  return `
-    <span class="conversion-badge conversion-${escapeHtml(status)} ${escapeHtml(className)}" title="${escapeHtml(title)}">
-      <i data-lucide="${icon}"></i><span>${escapeHtml(label)}${escapeHtml(progress)}</span>
-    </span>
-  `;
+  return progress;
+}
+
+function playbackConversionSummary(state) {
+  return `${state?.label || "Playback conversion"}${playbackConversionProgressSuffix(state)}`;
 }
 
 function mediaActionMenuMarkup(className = "", item = null) {
@@ -1261,14 +1271,16 @@ async function optimizePlaybackItem(item, options = {}) {
   if (!item?.id) return null;
   const label = displayTitle(item) || "title";
   const toast = showToast("Converting playback", `${label} · building browser-safe copy`, 0);
+  toast?.setProgress(null);
   try {
     const result = await api(`/api/media/${item.id}/optimize-playback`, { method: "POST" });
     toast.update("Playback conversion queued", `${label} · ${result.status || "queued"}`);
-    window.setTimeout(toast.remove, 5200);
-    if (options.card?.isConnected) await refreshMediaCard(options.card, item.id);
+    if (options.card?.isConnected) await updateMediaCardPlaybackConversionBadge(options.card, item.id);
+    watchMediaPlaybackConversion(item.id, { ...options, label, toast });
     await options.onComplete?.(result);
     return result;
   } catch (error) {
+    toast?.setProgress(false);
     toast.update("Playback conversion failed", cleanupExceptionDetail(error));
     window.setTimeout(toast.remove, 8000);
     return null;
@@ -5573,6 +5585,77 @@ async function refreshMediaCard(card, mediaId) {
   return updated;
 }
 
+async function loadMediaPlaybackConversion(mediaId) {
+  return api(`/api/media/${mediaId}/playback-conversion`);
+}
+
+function setPosterPlaybackConversionBadge(poster, conversion) {
+  if (!poster) return;
+  poster.querySelectorAll(".conversion-badge").forEach((badge) => badge.remove());
+  const markup = playbackConversionBadgeMarkup({ playback_conversion: conversion });
+  if (markup) poster.insertAdjacentHTML("beforeend", markup);
+  icons();
+}
+
+async function updateMediaCardPlaybackConversionBadge(card, mediaId) {
+  const conversion = await loadMediaPlaybackConversion(mediaId);
+  if (card?.isConnected) setPosterPlaybackConversionBadge(card.querySelector(".poster"), conversion);
+  return conversion;
+}
+
+function updateMediaDetailPlaybackConversionBadge(mediaId, conversion) {
+  const content = el("media-detail-content");
+  if (!content || String(content.dataset.mediaId || "") !== String(mediaId)) return;
+  const copy = content.querySelector(".media-detail-copy");
+  if (!copy) return;
+  copy.querySelectorAll(".conversion-badge").forEach((badge) => badge.remove());
+  const markup = playbackConversionBadgeMarkup({ playback_conversion: conversion }, "conversion-inline");
+  const anchor = copy.querySelector(".media-detail-facts");
+  if (markup && anchor) anchor.insertAdjacentHTML("afterend", markup);
+  icons();
+}
+
+function conversionToastPercent(conversion) {
+  const percent = Number(conversion?.percent);
+  if (Number.isFinite(percent)) return percent;
+  if (conversion?.status === "ready") return 100;
+  if (conversion?.status === "queued" || conversion?.status === "running") return null;
+  return false;
+}
+
+function watchMediaPlaybackConversion(mediaId, options = {}) {
+  let attempts = 0;
+  const maxAttempts = 240;
+  const poll = async () => {
+    if (++attempts > maxAttempts) {
+      options.toast?.update("Playback conversion", `${options.label || "Title"} · still running in background`);
+      options.toast?.setProgress(null);
+      if (options.toast) window.setTimeout(options.toast.remove, 8000);
+      return;
+    }
+    await sleep(2000);
+    try {
+      const conversion = options.card?.isConnected
+        ? await updateMediaCardPlaybackConversionBadge(options.card, mediaId)
+        : await loadMediaPlaybackConversion(mediaId);
+      if (options.refreshDetail) updateMediaDetailPlaybackConversionBadge(mediaId, conversion);
+      options.toast?.setProgress(conversionToastPercent(conversion));
+      options.toast?.update(playbackConversionSummary(conversion), conversion.detail || options.label || "");
+      if (conversion.status === "queued" || conversion.status === "running") {
+        poll();
+        return;
+      }
+      if (options.toast) window.setTimeout(options.toast.remove, conversion.status === "ready" ? 5000 : 9000);
+      if (conversion.status === "ready" && options.card?.isConnected) await refreshMediaCard(options.card, mediaId);
+    } catch (error) {
+      options.toast?.setProgress(false);
+      options.toast?.update("Playback conversion status failed", cleanupExceptionDetail(error));
+      if (options.toast) window.setTimeout(options.toast.remove, 9000);
+    }
+  };
+  poll();
+}
+
 async function refreshSeriesCard(card, showTitle) {
   const updated = await loadSeriesDetail(showTitle);
   if (!card?.isConnected) return { data: updated, card: null };
@@ -5659,6 +5742,7 @@ async function openMediaDetail(id, playOptions = {}) {
 
 function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
   const content = el("media-detail-content");
+  content.dataset.mediaId = item.id || "";
   content.style.setProperty("--detail-art", `url("/api/media/${item.id}/art")`);
   const directorLine = item.directors?.length ? `Directed by ${item.directors.slice(0, 2).join(", ")}` : item.studio || "";
   const summary = item.summary || item.tagline || "No synopsis available yet.";
@@ -5723,7 +5807,7 @@ function renderMediaDetail(item, progress, subtitles, playOptions = {}) {
     download: () => downloadMediaItem(item),
     list: () => openListDialog(mediaListPayload(item)),
     optimize: async () => {
-      const result = await optimizePlaybackItem(item, { refresh: false });
+      const result = await optimizePlaybackItem(item, { refreshDetail: true });
       if (!result) return;
       const [updated, updatedProgress, updatedSubtitles] = await Promise.all([
         api(`/api/media/${item.id}`),

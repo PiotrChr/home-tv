@@ -7488,6 +7488,34 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
     }
 
 
+@app.get("/api/media/{media_id}/playback-conversion")
+def get_media_playback_conversion(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    item = media_item_to_dict(row) or {}
+    apply_playback_conversion_state(item)
+    conversion = item.get("playback_conversion") or {
+        "status": "none",
+        "label": "No conversion",
+        "detail": "",
+        "current": None,
+        "total": None,
+        "track_current": None,
+        "track_total": None,
+        "percent": None,
+        "seconds": None,
+        "eta_seconds": None,
+        "estimated_completion_at": None,
+        "audio_tracks": [],
+        "updated_at": None,
+        "error": "",
+    }
+    conversion["media_id"] = media_id
+    return conversion
+
+
 @app.post("/api/series/{show_title:path}/optimize-playback")
 def optimize_series_playback(show_title: str, user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)

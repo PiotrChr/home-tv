@@ -523,6 +523,70 @@ def test_playback_conversion_emits_percent_progress_event(monkeypatch) -> None:
         conn.close()
 
 
+def test_admin_can_poll_single_title_playback_conversion_status() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/american-beauty.mkv",
+            "title": "American Beauty",
+            "sort_title": "american beauty",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng"}],
+            "playback_optimization_candidate": 1,
+            "playback_optimization_reason": "AC3 audio may need browser-safe playback cache",
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+        app_module.PLAYBACK_CONVERSION_JOBS.clear()
+    app_module.playback_conversion_job_update(
+        media_id,
+        status="running",
+        title="American Beauty",
+        detail="Converting audio track 1/1 · 42% · ETA 1m",
+        current=0,
+        total=1,
+        track_current=1,
+        track_total=1,
+        percent=42.0,
+        seconds=126.0,
+        eta_seconds=60.0,
+        audio_tracks=[0],
+        error="",
+    )
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "conversion-status-admin", "password": "correct horse battery staple"})
+
+        body = client.get(f"/api/media/{media_id}/playback-conversion").json()
+
+        assert body["media_id"] == media_id
+        assert body["status"] == "running"
+        assert body["track_current"] == 1
+        assert body["track_total"] == 1
+        assert body["percent"] == 42.0
+        assert body["eta_seconds"] == 60.0
+    finally:
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.clear()
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_playback_conversion_candidates_skip_music_duplicates_and_completed(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
