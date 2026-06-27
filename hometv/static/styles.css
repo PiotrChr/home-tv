@@ -1123,6 +1123,7 @@ nav {
   left: 8px;
   bottom: 18px;
   min-height: 26px;
+  max-width: calc(100% - 16px);
   border-radius: 999px;
   background: rgba(17, 20, 21, 0.82);
   color: var(--text);
@@ -1133,6 +1134,7 @@ nav {
   font-size: 12px;
   font-weight: 900;
   backdrop-filter: blur(8px);
+  z-index: 4;
 }
 
 .platform-score svg {
@@ -1161,6 +1163,10 @@ nav {
   line-height: 1;
   backdrop-filter: blur(8px);
   z-index: 4;
+}
+
+.poster:has(.platform-score) .conversion-badge {
+  bottom: 50px;
 }
 
 .conversion-badge svg {
