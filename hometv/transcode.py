@@ -131,6 +131,7 @@ class HlsManager:
                 if child.is_file() and (
                     child.name == "index.m3u8"
                     or child.name == "ffmpeg.log"
+                    or child.name == "progress.log"
                     or child.name == "init.mp4"
                     or child.name.startswith("seg")
                 ):
@@ -149,6 +150,65 @@ class HlsManager:
 
     def manifest_path(self, media_id: int, audio_track: int = 0, start_seconds: int = 0, vod: bool = False) -> Path:
         return self.job_dir(media_id, audio_track, start_seconds, vod=vod) / "index.m3u8"
+
+    def progress_path(self, media_id: int, audio_track: int = 0, start_seconds: int = 0, vod: bool = False) -> Path:
+        return self.job_dir(media_id, audio_track, start_seconds, vod=vod) / "progress.log"
+
+    @staticmethod
+    def _parse_ffmpeg_time(value: str) -> float | None:
+        text = str(value or "").strip()
+        if not text or text.upper() == "N/A":
+            return None
+        parts = text.split(":")
+        try:
+            if len(parts) == 3:
+                hours = float(parts[0])
+                minutes = float(parts[1])
+                seconds = float(parts[2])
+                return hours * 3600 + minutes * 60 + seconds
+            return float(text)
+        except ValueError:
+            return None
+
+    def conversion_progress(
+        self,
+        media_id: int,
+        audio_track: int = 0,
+        start_seconds: int = 0,
+        expected_duration_seconds: float | None = None,
+        vod: bool = False,
+    ) -> dict[str, float | bool | None]:
+        progress_path = self.progress_path(media_id, audio_track, start_seconds, vod=vod)
+        seconds: float | None = None
+        complete = False
+        if progress_path.exists():
+            try:
+                for line in progress_path.read_text(errors="ignore").splitlines():
+                    key, _, value = line.partition("=")
+                    if key == "out_time_ms":
+                        try:
+                            seconds = max(seconds or 0.0, float(value) / 1_000_000)
+                        except ValueError:
+                            continue
+                    elif key == "out_time":
+                        parsed = self._parse_ffmpeg_time(value)
+                        if parsed is not None:
+                            seconds = max(seconds or 0.0, parsed)
+                    elif key == "progress" and value.strip() == "end":
+                        complete = True
+            except OSError:
+                pass
+        if seconds is None:
+            manifest = self.manifest_path(media_id, audio_track, start_seconds, vod=vod)
+            duration = self._manifest_duration_seconds(manifest)
+            if duration > 0:
+                seconds = duration
+        expected = float(expected_duration_seconds or 0)
+        remaining = max(0.0, expected - max(0, int(start_seconds or 0)))
+        percent = None
+        if seconds is not None and remaining > 0:
+            percent = max(0.0, min(100.0, (seconds / remaining) * 100))
+        return {"seconds": seconds, "percent": percent, "complete": complete}
 
     def manifest_ready(
         self,
@@ -204,6 +264,8 @@ class HlsManager:
             }
 
         log_path = job_dir / "ffmpeg.log"
+        progress_path = self.progress_path(media_id, audio_track, start_seconds, vod=vod)
+        progress_path.unlink(missing_ok=True)
         segment_pattern = str(job_dir / "seg%05d.m4s")
         playlist_type = "vod" if vod else "event"
         threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
@@ -211,6 +273,9 @@ class HlsManager:
             "ffmpeg",
             "-hide_banner",
             "-nostdin",
+            "-nostats",
+            "-progress",
+            str(progress_path),
             "-y",
             *(
                 [

@@ -10,6 +10,7 @@ import mimetypes
 import re
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -811,6 +812,10 @@ def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
         "detail": job.get("detail") or job.get("error") or "",
         "current": job.get("current"),
         "total": job.get("total"),
+        "track_current": job.get("track_current"),
+        "track_total": job.get("track_total"),
+        "percent": job.get("percent"),
+        "seconds": job.get("seconds"),
         "audio_tracks": job.get("audio_tracks") or [],
         "updated_at": job.get("updated_at"),
         "error": job.get("error") or "",
@@ -5011,6 +5016,10 @@ def queue_playback_conversion_rows(
             detail="Waiting for a conversion worker.",
             current=0,
             total=len(audio_tracks),
+            track_current=None,
+            track_total=len(audio_tracks),
+            percent=None,
+            seconds=None,
             audio_tracks=audio_tracks,
             reason=item.get("playback_optimization_reason") or "",
             error="",
@@ -7034,13 +7043,25 @@ def mark_media_playback_optimization_complete(
         live_conn.commit()
 
 
-def wait_for_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> bool:
+def wait_for_playback_optimization(
+    media_id: int,
+    audio_track: int,
+    expected_duration_seconds: float | None,
+    progress_callback: Callable[[], None] | None = None,
+) -> bool:
     proc = hls.processes.get(hls.process_key(media_id, audio_track, 0, vod=True))
     if proc and proc.poll() is None:
-        try:
-            proc.wait()
-        except Exception:
-            return False
+        while proc.poll() is None:
+            if progress_callback:
+                progress_callback()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:
+                return False
+    if progress_callback:
+        progress_callback()
     return hls.manifest_ready(media_id, audio_track, 0, expected_duration_seconds, require_vod=True)
 
 
@@ -7065,6 +7086,10 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             detail="Starting playback conversion.",
             current=0,
             total=len(audio_tracks),
+            track_current=None,
+            track_total=len(audio_tracks),
+            percent=None,
+            seconds=None,
             audio_tracks=audio_tracks,
             error="",
         )
@@ -7078,12 +7103,73 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
         )
         completed = 0
         for audio_track in audio_tracks:
+            track_number = completed + 1
+            track_total = len(audio_tracks)
+            last_progress_event: dict[str, Any] = {"at": 0.0, "bucket": None}
+
+            def report_track_progress(force: bool = False) -> None:
+                progress = hls.conversion_progress(
+                    media_id,
+                    audio_track,
+                    0,
+                    row["duration_seconds"],
+                    vod=True,
+                )
+                percent = progress.get("percent")
+                seconds = progress.get("seconds")
+                percent_number = float(percent) if isinstance(percent, int | float) else None
+                seconds_number = float(seconds) if isinstance(seconds, int | float) else None
+                percent_text = f"{percent_number:.0f}%" if percent_number is not None else "working"
+                detail = f"Converting audio track {track_number}/{track_total} · {percent_text}"
+                playback_conversion_job_update(
+                    media_id,
+                    status="running",
+                    detail=detail,
+                    current=completed,
+                    total=track_total,
+                    track_current=track_number,
+                    track_total=track_total,
+                    percent=percent_number,
+                    seconds=seconds_number,
+                    error="",
+                )
+                now = time.monotonic()
+                bucket = int(percent_number // 5) if percent_number is not None else None
+                should_emit = (
+                    force
+                    or (bucket is not None and bucket != last_progress_event.get("bucket"))
+                    or (bucket is None and now - float(last_progress_event.get("at") or 0) >= 30)
+                )
+                if not should_emit:
+                    return
+                last_progress_event["at"] = now
+                last_progress_event["bucket"] = bucket
+                emit_backend_event(
+                    "playback_conversion",
+                    "Playback conversion progress",
+                    detail=f"{title}: {detail}",
+                    media_id=media_id,
+                    show_title=show_title,
+                    data={
+                        "audio_track": audio_track,
+                        "track": track_number,
+                        "tracks": track_total,
+                        "percent": percent_number,
+                        "seconds": seconds_number,
+                        "duration_seconds": row["duration_seconds"],
+                    },
+                )
+
             playback_conversion_job_update(
                 media_id,
                 status="running",
-                detail=f"Converting audio track {completed + 1}/{len(audio_tracks)}.",
+                detail=f"Converting audio track {track_number}/{track_total}.",
                 current=completed,
-                total=len(audio_tracks),
+                total=track_total,
+                track_current=track_number,
+                track_total=track_total,
+                percent=None,
+                seconds=None,
             )
             result = hls.start(
                 media_id,
@@ -7094,7 +7180,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 vod=True,
             )
             if result.get("status") != "ready":
-                wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"])
+                report_track_progress(force=True)
+                wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"], report_track_progress)
             if not hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
                 raise RuntimeError(f"Optimized HLS manifest was not created for audio track {audio_track}")
             completed += 1
@@ -7104,6 +7191,10 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 detail=f"Converted audio track {completed}/{len(audio_tracks)}.",
                 current=completed,
                 total=len(audio_tracks),
+                track_current=completed,
+                track_total=len(audio_tracks),
+                percent=100.0,
+                seconds=row["duration_seconds"],
             )
         mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
         playback_conversion_job_update(
@@ -7112,6 +7203,10 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             detail="Browser-safe playback is ready.",
             current=len(audio_tracks),
             total=len(audio_tracks),
+            track_current=len(audio_tracks),
+            track_total=len(audio_tracks),
+            percent=100.0,
+            seconds=row["duration_seconds"],
             error="",
         )
         emit_backend_event(
@@ -7130,6 +7225,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             error=str(exc),
             current=None,
             total=len(audio_tracks),
+            percent=None,
         )
         emit_backend_event(
             "playback_conversion",

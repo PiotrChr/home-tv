@@ -3,8 +3,32 @@ import sqlite3
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
+from hometv.config import Settings
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
+from hometv.transcode import HlsManager
+
+
+def test_hls_manager_reads_ffmpeg_conversion_progress(tmp_path) -> None:
+    settings = Settings(data_dir=tmp_path / "data")
+    manager = HlsManager(settings)
+    progress_path = manager.progress_path(42, audio_track=1, vod=True)
+    progress_path.parent.mkdir(parents=True, exist_ok=True)
+    progress_path.write_text(
+        "frame=10\n"
+        "out_time_ms=60000000\n"
+        "progress=continue\n"
+        "frame=20\n"
+        "out_time=00:02:30.000000\n"
+        "progress=continue\n",
+        encoding="utf-8",
+    )
+
+    progress = manager.conversion_progress(42, audio_track=1, expected_duration_seconds=300, vod=True)
+
+    assert progress["seconds"] == 150
+    assert progress["percent"] == 50
+    assert progress["complete"] is False
 
 
 def test_current_playback_survives_pause_and_clears_on_stop() -> None:
@@ -354,6 +378,97 @@ def test_admin_can_queue_playback_conversion_for_all_audio_tracks(monkeypatch) -
             "Playback conversion started",
             "Playback conversion complete",
         ]
+    finally:
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.clear()
+        with app_module.BACKEND_EVENT_LOCK:
+            app_module.BACKEND_EVENTS.clear()
+            app_module.BACKEND_EVENT_SEQUENCE = 0
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_playback_conversion_emits_percent_progress_event(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/ac3-progress.mkv",
+            "title": "AC3 Progress Movie",
+            "sort_title": "ac3 progress movie",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "duration_seconds": 300.0,
+            "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}],
+            "playback_optimization_candidate": 1,
+            "playback_optimization_reason": "AC3 audio may need browser-safe playback cache",
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def fake_hls_start(media_id_arg, source, audio_track=0, start_seconds=0, expected_duration_seconds=None, vod=False):
+        return {
+            "media_id": media_id_arg,
+            "audio_track": audio_track,
+            "start_seconds": start_seconds,
+            "status": "started",
+            "ready": False,
+        }
+
+    ready = {"value": False}
+
+    def fake_wait(media_id_arg, audio_track, expected_duration_seconds, progress_callback=None):
+        if progress_callback:
+            progress_callback()
+        ready["value"] = True
+        return True
+
+    class InstantThread:
+        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
+            self.target = target
+            self.args = args
+            self.kwargs = kwargs or {}
+
+        def start(self):
+            self.target(*self.args, **self.kwargs)
+
+    monkeypatch.setattr(app_module.hls, "start", fake_hls_start)
+    monkeypatch.setattr(app_module.hls, "manifest_ready", lambda *args, **kwargs: ready["value"])
+    monkeypatch.setattr(app_module.hls, "conversion_progress", lambda *args, **kwargs: {"seconds": 126.0, "percent": 42.0, "complete": False})
+    monkeypatch.setattr(app_module, "wait_for_playback_optimization", fake_wait)
+    monkeypatch.setattr(app_module, "mark_media_playback_optimization_complete", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+        app_module.PLAYBACK_CONVERSION_JOBS.clear()
+    with app_module.BACKEND_EVENT_LOCK:
+        app_module.BACKEND_EVENTS.clear()
+        app_module.BACKEND_EVENT_SEQUENCE = 0
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "progress-admin", "password": "correct horse battery staple"})
+
+        response = client.post(f"/api/media/{media_id}/optimize-playback")
+
+        assert response.status_code == 200
+        detail = client.get(f"/api/media/{media_id}").json()
+        assert detail["playback_conversion"]["status"] == "ready"
+        events = client.get("/api/admin/events").json()["items"]
+        progress_events = [event for event in events if event["message"] == "Playback conversion progress"]
+        assert len(progress_events) == 1
+        assert "1/1" in progress_events[0]["detail"]
+        assert "42%" in progress_events[0]["detail"]
+        assert progress_events[0]["data"]["percent"] == 42.0
     finally:
         with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
             app_module.PLAYBACK_CONVERSION_JOBS.clear()

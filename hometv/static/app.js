@@ -918,11 +918,21 @@ function playbackConversionBadgeMarkup(item, className = "") {
     error: "triangle-alert",
   }[status] || "file-video";
   const label = state.label || "Playback conversion";
-  const progress = Number.isFinite(Number(state.current)) && Number.isFinite(Number(state.total)) && Number(state.total) > 0
-    ? ` ${Number(state.current)}/${Number(state.total)}`
-    : "";
+  const current = Number(state.current);
+  const total = Number(state.total);
+  const trackCurrent = Number(state.track_current);
+  const trackTotal = Number(state.track_total);
+  const percent = Number(state.percent);
+  let progress = "";
+  if (status === "running" && Number.isFinite(trackCurrent) && Number.isFinite(trackTotal) && trackTotal > 0) {
+    progress = ` ${trackCurrent}/${trackTotal}`;
+    if (Number.isFinite(percent)) progress += ` · ${Math.round(percent)}%`;
+  } else if (Number.isFinite(current) && Number.isFinite(total) && total > 0) {
+    progress = ` ${current}/${total}`;
+  }
+  const title = [label + progress, state.detail || ""].filter(Boolean).join(" · ");
   return `
-    <span class="conversion-badge conversion-${escapeHtml(status)} ${escapeHtml(className)}" title="${escapeHtml(label + progress)}">
+    <span class="conversion-badge conversion-${escapeHtml(status)} ${escapeHtml(className)}" title="${escapeHtml(title)}">
       <i data-lucide="${icon}"></i><span>${escapeHtml(label)}${escapeHtml(progress)}</span>
     </span>
   `;
