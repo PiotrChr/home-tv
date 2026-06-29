@@ -8216,6 +8216,8 @@ function syncSubtitleTrackModes(video = el("video-player")) {
 function attachTracks(video) {
   [...video.querySelectorAll("track")].forEach((track) => track.remove());
   const subtitles = state.selected.subtitles || [];
+  const subtitleOffset = Math.max(0, Number(hlsStartOffsetSeconds() || 0));
+  const subtitleOffsetQuery = subtitleOffset > 0 ? `?offset_seconds=${encodeURIComponent(String(subtitleOffset))}` : "";
   if (!subtitleExists(state.selectedSubtitleId, subtitles)) {
     state.selectedSubtitleId = defaultSubtitleId(subtitles);
   }
@@ -8225,7 +8227,7 @@ function attachTracks(video) {
     track.kind = "subtitles";
     track.label = subtitleDisplayTitle(subtitle);
     track.srclang = subtitle.language;
-    track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content`;
+    track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content${subtitleOffsetQuery}`;
     track.dataset.subtitleId = String(subtitle.id);
     track.default = String(subtitle.id) === String(state.selectedSubtitleId);
     track.addEventListener("load", () => syncSubtitleTrackModes(video));

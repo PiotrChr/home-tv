@@ -6840,13 +6840,19 @@ def list_subtitles(media_id: int, user: User, conn: Db) -> dict[str, Any]:
 
 
 @app.get("/api/media/{media_id}/subtitles/{subtitle_id}/content")
-def get_subtitle(media_id: int, subtitle_id: int, user: User, conn: Db) -> Response:
+def get_subtitle(
+    media_id: int,
+    subtitle_id: int,
+    user: User,
+    conn: Db,
+    offset_seconds: float = Query(0, ge=0),
+) -> Response:
     row = conn.execute(
         "SELECT * FROM subtitles WHERE id = ? AND media_id = ?", (subtitle_id, media_id)
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Subtitle not found")
-    body, media_type = subtitle_body(Path(row["path"]))
+    body, media_type = subtitle_body(Path(row["path"]), offset_seconds=offset_seconds)
     return PlainTextResponse(body, media_type=media_type)
 
 

@@ -19,6 +19,13 @@ except ImportError:  # pragma: no cover - optional quality improvement.
     from_bytes = None
 
 
+VTT_TIMESTAMP_PATTERN = r"(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}"
+VTT_TIMING_LINE_RE = re.compile(
+    rf"^(?P<prefix>\s*)(?P<start>{VTT_TIMESTAMP_PATTERN})\s+-->\s+"
+    rf"(?P<end>{VTT_TIMESTAMP_PATTERN})(?P<suffix>.*)$"
+)
+
+
 def srt_to_vtt(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
@@ -28,6 +35,70 @@ def srt_to_vtt(text: str) -> str:
             line = line.replace(",", ".")
         output.append(line)
     return "\n".join(output)
+
+
+def parse_vtt_timestamp(value: str) -> float | None:
+    parts = value.split(":")
+    if len(parts) not in {2, 3}:
+        return None
+    try:
+        seconds, millis = parts[-1].split(".", 1)
+        if len(parts) == 3:
+            hours = int(parts[0])
+            minutes = int(parts[1])
+        else:
+            hours = 0
+            minutes = int(parts[0])
+        return (hours * 3600) + (minutes * 60) + int(seconds) + (int(millis) / 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def format_vtt_timestamp(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(total_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{whole_seconds:02}.{millis:03}"
+
+
+def shifted_vtt_body(text: str, offset_seconds: float = 0.0) -> str:
+    try:
+        offset = max(0.0, float(offset_seconds or 0.0))
+    except (TypeError, ValueError):
+        offset = 0.0
+    if offset <= 0:
+        return text
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    shifted_blocks: list[str] = []
+    for block in re.split(r"\n{2,}", normalized):
+        if not block.strip():
+            continue
+        lines = block.split("\n")
+        timing_index = next((index for index, line in enumerate(lines) if "-->" in line), None)
+        if timing_index is None:
+            shifted_blocks.append(block)
+            continue
+
+        timing = VTT_TIMING_LINE_RE.match(lines[timing_index])
+        if not timing:
+            shifted_blocks.append(block)
+            continue
+        start = parse_vtt_timestamp(timing.group("start"))
+        end = parse_vtt_timestamp(timing.group("end"))
+        if start is None or end is None:
+            shifted_blocks.append(block)
+            continue
+        if end <= offset:
+            continue
+
+        lines[timing_index] = (
+            f"{timing.group('prefix')}{format_vtt_timestamp(max(0.0, start - offset))} --> "
+            f"{format_vtt_timestamp(max(0.0, end - offset))}{timing.group('suffix')}"
+        )
+        shifted_blocks.append("\n".join(lines))
+    return "\n\n".join(shifted_blocks)
 
 
 def decode_subtitle_bytes(body: bytes) -> str:
@@ -159,12 +230,12 @@ def rank_subtitle_items(context: dict[str, Any], items: list[dict[str, Any]]) ->
     return ranked
 
 
-def subtitle_body(path: Path) -> tuple[str, str]:
+def subtitle_body(path: Path, offset_seconds: float = 0.0) -> tuple[str, str]:
     text = decode_subtitle_bytes(path.read_bytes())
     if path.suffix.lower() == ".vtt":
-        return text, "text/vtt; charset=utf-8"
+        return shifted_vtt_body(text, offset_seconds), "text/vtt; charset=utf-8"
     if path.suffix.lower() == ".srt":
-        return srt_to_vtt(text), "text/vtt; charset=utf-8"
+        return shifted_vtt_body(srt_to_vtt(text), offset_seconds), "text/vtt; charset=utf-8"
     return text, "text/plain; charset=utf-8"
 
 

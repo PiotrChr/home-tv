@@ -18,7 +18,7 @@ from hometv.media import (
     upsert_media,
     upsert_subtitle,
 )
-from hometv.subtitles import rank_subtitle_items, subtitle_body, srt_to_vtt
+from hometv.subtitles import rank_subtitle_items, shifted_vtt_body, subtitle_body, srt_to_vtt
 
 
 def make_sparse_file(path: Path, size: int) -> None:
@@ -324,6 +324,33 @@ def test_subtitle_body_decodes_polish_cp1250(tmp_path: Path) -> None:
     assert media_type == "text/vtt; charset=utf-8"
     assert "Zawsze będę twoją matką." in body
     assert "�" not in body
+
+
+def test_shifted_vtt_body_rebases_cues_for_hls_start_offset() -> None:
+    body = shifted_vtt_body(
+        "WEBVTT\n\n"
+        "00:00:04.000 --> 00:00:06.000\nExpired cue\n\n"
+        "00:00:07.500 --> 00:00:10.000\nOverlapping cue\n\n"
+        "00:00:12.000 --> 00:00:14.250 line:90%\nLater cue\n",
+        offset_seconds=8,
+    )
+
+    assert "Expired cue" not in body
+    assert "00:00:00.000 --> 00:00:02.000" in body
+    assert "Overlapping cue" in body
+    assert "00:00:04.000 --> 00:00:06.250 line:90%" in body
+    assert "Later cue" in body
+
+
+def test_subtitle_body_rebases_srt_cues_for_hls_start_offset(tmp_path: Path) -> None:
+    subtitle = tmp_path / "movie.en.srt"
+    subtitle.write_text("1\n00:00:10,000 --> 00:00:12,500\nAfter seek\n", encoding="utf-8")
+
+    body, media_type = subtitle_body(subtitle, offset_seconds=8)
+
+    assert media_type == "text/vtt; charset=utf-8"
+    assert "00:00:02.000 --> 00:00:04.500" in body
+    assert "After seek" in body
 
 
 def test_subtitle_ranking_marks_best_release_match() -> None:
