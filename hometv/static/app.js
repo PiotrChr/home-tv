@@ -8,6 +8,9 @@ const state = {
   media: [],
   albums: [],
   series: [],
+  catalogRevision: null,
+  catalogRevisionCheckedAt: 0,
+  catalogResponseCache: new Map(),
   listSort: {
     all: "title_asc",
     movie: "title_asc",
@@ -555,7 +558,51 @@ async function api(path, options = {}) {
     error.detail = rawDetail;
     throw error;
   }
-  return response.json();
+  const result = await response.json();
+  if (String(options.method || "GET").toUpperCase() !== "GET") {
+    state.catalogRevisionCheckedAt = 0;
+  }
+  return result;
+}
+
+function cloneCatalogPayload(payload) {
+  return JSON.parse(JSON.stringify(payload));
+}
+
+function acceptCatalogRevision(payload) {
+  const revision = Number(payload?.catalog_revision);
+  if (!Number.isFinite(revision)) return state.catalogRevision;
+  if (state.catalogRevision !== revision) state.catalogResponseCache.clear();
+  state.catalogRevision = revision;
+  state.catalogRevisionCheckedAt = Date.now();
+  return revision;
+}
+
+async function refreshCatalogRevision(options = {}) {
+  const maxAgeMs = 1500;
+  if (
+    !options.force
+    && state.catalogRevision !== null
+    && Date.now() - state.catalogRevisionCheckedAt <= maxAgeMs
+  ) return state.catalogRevision;
+  const result = await api("/api/catalog/revision");
+  return acceptCatalogRevision(result);
+}
+
+async function catalogApi(path) {
+  if (state.catalogRevision !== null) await refreshCatalogRevision();
+  const existingKey = state.catalogRevision === null ? null : `${state.catalogRevision}:${path}`;
+  if (existingKey && state.catalogResponseCache.has(existingKey)) {
+    return cloneCatalogPayload(state.catalogResponseCache.get(existingKey));
+  }
+  const result = await api(path);
+  const revision = acceptCatalogRevision(result);
+  const cacheKey = `${revision ?? "unknown"}:${path}`;
+  state.catalogResponseCache.set(cacheKey, cloneCatalogPayload(result));
+  while (state.catalogResponseCache.size > 128) {
+    state.catalogResponseCache.delete(state.catalogResponseCache.keys().next().value);
+  }
+  return result;
 }
 
 function formatApiDetail(detail) {
@@ -2329,6 +2376,7 @@ function hideViews() {
 async function loadDashboard() {
   return withLoading("Loading dashboard", async () => {
     const dashboard = await api("/api/dashboard");
+    acceptCatalogRevision(dashboard);
     const mediaStats = dashboard.stats.media || {};
     const storageStats = dashboard.stats.storage || {};
     el("dashboard-summary").innerHTML = `
@@ -5315,7 +5363,7 @@ function fetchMediaPage() {
   for (const [key, value] of Object.entries(state.filters)) {
     if (value !== undefined && value !== null && value !== "") params.set(key, value);
   }
-  return api(`/api/media?${params}`);
+  return catalogApi(`/api/media?${params}`);
 }
 
 function fetchAlbumPage() {
@@ -5324,7 +5372,7 @@ function fetchAlbumPage() {
     offset: String(state.pagedList.offset),
     sort: currentListSort("albums"),
   });
-  return api(`/api/albums?${params}`);
+  return catalogApi(`/api/albums?${params}`);
 }
 
 function listLoadMoreId(mode) {
@@ -6330,7 +6378,7 @@ function trackRow(track, index, queueItems = null, source = "") {
 
 async function loadCatalog() {
   return withLoading("Loading catalog", async () => {
-    const catalog = await api("/api/catalog");
+    const catalog = await catalogApi("/api/catalog");
     renderCatalog(catalog);
   });
 }
@@ -6476,7 +6524,7 @@ function fetchSeriesPage() {
     sort: currentListSort("series"),
   });
   if (state.query) params.set("q", state.query);
-  return api(`/api/series?${params}`);
+  return catalogApi(`/api/series?${params}`);
 }
 
 function appendSeriesList(items, loadedCount = items.length) {
@@ -8403,6 +8451,7 @@ async function runLibraryJob(path, label) {
     progressToast?.setProgress(100);
     progressToast?.update(label, summary);
     window.setTimeout(() => progressToast?.remove(), 8000);
+    await refreshCatalogRevision({ force: true });
     await loadSidebarCounts();
     await loadCurrentView();
   } catch (error) {

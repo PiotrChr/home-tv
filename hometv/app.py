@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import copy
 import hashlib
 import inspect
 import itertools
@@ -17,7 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from .config import settings
 from .database import (
     album_sort_title,
     backfill_media_album_ids,
+    catalog_revision,
     connect,
     ensure_album_for_media,
     init_db,
@@ -111,6 +113,46 @@ SERIES_SORT_ORDERS = {
     "rating_desc": "COALESCE(avg_rating, 0) DESC, show_title COLLATE NOCASE ASC",
 }
 
+MEDIA_CARD_COLUMNS = (
+    "id",
+    "title",
+    "sort_title",
+    "kind",
+    "library",
+    "container",
+    "year",
+    "duration_seconds",
+    "artist",
+    "album",
+    "album_id",
+    "track",
+    "content_rating",
+    "rating",
+    "audience_rating",
+    "external_ratings",
+    "genres",
+    "tags",
+    "show_title",
+    "season_number",
+    "episode_number",
+    "episode_title",
+    "parent_title",
+    "grandparent_title",
+    "art_source",
+    "playback_optimization_candidate",
+    "playback_optimization_reason",
+    "playback_optimized_at",
+    "hls_status",
+    "hls_version",
+    "added_at",
+    "updated_at",
+)
+
+
+def media_card_projection(alias: str | None = None) -> str:
+    prefix = f"{alias}." if alias else ""
+    return ",\n               ".join(f"{prefix}{column}" for column in MEDIA_CARD_COLUMNS)
+
 app = FastAPI(title="Home TV", version="0.1.0", swagger_ui_parameters={"persistAuthorization": True})
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 api_bearer = HTTPBearer(auto_error=False)
@@ -126,6 +168,10 @@ METADATA_CLEANUP_JOB_LOCK = threading.Lock()
 METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
 PLAYBACK_CONVERSION_JOBS: dict[int, dict[str, Any]] = {}
 PLAYBACK_CONVERSION_JOB_LOCK = threading.Lock()
+CATALOG_CACHE_MAX_ENTRIES = 256
+CATALOG_CACHE: OrderedDict[tuple[str, int, tuple[Any, ...]], Any] = OrderedDict()
+CATALOG_CACHE_LOCK = threading.Lock()
+CATALOG_CACHE_REVISIONS: dict[str, int] = {}
 PLAYBACK_CONVERSION_QUEUE: queue.PriorityQueue[tuple[int, int, int, sqlite3.Row, str]] = queue.PriorityQueue()
 PLAYBACK_CONVERSION_QUEUE_SEQUENCE = itertools.count()
 PLAYBACK_CONVERSION_QUEUE_TOKENS: dict[int, str] = {}
@@ -135,6 +181,57 @@ PLAYBACK_CONVERSION_WORKERS: list[threading.Thread] = []
 PLAYBACK_CONVERSION_WORKER_LOCK = threading.Lock()
 BACKEND_EVENTS: deque[dict[str, Any]] = deque(maxlen=600)
 BACKEND_EVENT_LOCK = threading.Lock()
+
+
+def database_cache_namespace(conn: sqlite3.Connection) -> str:
+    row = next((row for row in conn.execute("PRAGMA database_list") if row[1] == "main"), None)
+    path = str(row[2] or "") if row else ""
+    if path:
+        return str(Path(path).resolve())
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS catalog_cache_namespace (value TEXT NOT NULL)")
+    namespace_row = conn.execute("SELECT value FROM catalog_cache_namespace LIMIT 1").fetchone()
+    if namespace_row:
+        return f"memory:{namespace_row[0]}"
+    value = secrets.token_hex(12)
+    conn.execute("INSERT INTO catalog_cache_namespace (value) VALUES (?)", (value,))
+    return f"memory:{value}"
+
+
+def cached_catalog_value(
+    conn: sqlite3.Connection,
+    key: tuple[Any, ...],
+    loader: Callable[[], Any],
+) -> tuple[int, Any]:
+    """Return a revision-bound copy of catalog data without caching user state."""
+
+    namespace = database_cache_namespace(conn)
+    for _attempt in range(2):
+        revision = catalog_revision(conn)
+        cache_key = (namespace, revision, key)
+        with CATALOG_CACHE_LOCK:
+            previous_revision = CATALOG_CACHE_REVISIONS.get(namespace)
+            if previous_revision != revision:
+                stale_keys = [candidate for candidate in CATALOG_CACHE if candidate[0] == namespace]
+                for stale_key in stale_keys:
+                    CATALOG_CACHE.pop(stale_key, None)
+                CATALOG_CACHE_REVISIONS[namespace] = revision
+            cached = CATALOG_CACHE.get(cache_key)
+            if cached is not None:
+                CATALOG_CACHE.move_to_end(cache_key)
+                return revision, copy.deepcopy(cached)
+
+        value = loader()
+        if catalog_revision(conn) != revision:
+            continue
+        with CATALOG_CACHE_LOCK:
+            CATALOG_CACHE[cache_key] = copy.deepcopy(value)
+            CATALOG_CACHE.move_to_end(cache_key)
+            while len(CATALOG_CACHE) > CATALOG_CACHE_MAX_ENTRIES:
+                CATALOG_CACHE.popitem(last=False)
+        return revision, value
+
+    revision = catalog_revision(conn)
+    return revision, loader()
 BACKEND_EVENT_SEQUENCE = 0
 BACKEND_EVENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 AI_LABEL_BATCH_SIZE = 128
@@ -475,13 +572,13 @@ LIST_ITEM_META_FIELDS = {
     "context_list_name",
     "context_list_kind",
 }
-LIST_ITEM_SELECT = """
+LIST_ITEM_SELECT = f"""
 SELECT i.id AS item_id,
        i.item_type,
        i.media_id,
        i.show_title AS item_show_title,
        i.created_at AS item_added_at,
-       m.*
+       {media_card_projection("m")}
   FROM user_list_items i
   LEFT JOIN media m ON m.id = i.media_id
 """
@@ -919,7 +1016,11 @@ def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def apply_playback_conversion_state(item: dict[str, Any]) -> dict[str, Any]:
+def apply_playback_conversion_state(
+    item: dict[str, Any],
+    *,
+    validate_package: bool = True,
+) -> dict[str, Any]:
     if item.get("kind") == "music":
         item.pop("playback_conversion", None)
         return item
@@ -931,7 +1032,12 @@ def apply_playback_conversion_state(item: dict[str, Any]) -> dict[str, Any]:
     if int(item.get("playback_optimization_candidate") or 0) != 1:
         item.pop("playback_conversion", None)
         return item
-    if item.get("playback_optimized_at") and playback_conversion_ready(item):
+    package_ready = (
+        playback_conversion_ready(item)
+        if validate_package
+        else item.get("hls_status") == "ready" and bool(item.get("hls_version"))
+    )
+    if item.get("playback_optimized_at") and package_ready:
         item["playback_conversion"] = {
             "status": "ready",
             "label": "Converted",
@@ -1030,18 +1136,27 @@ def attach_series_playback_conversion_state(
     placeholders = ",".join("?" for _ in titles)
     rows = conn.execute(
         f"""
-        SELECT *
-          FROM media
+        SELECT id,
+               show_title,
+               kind,
+               playback_optimization_candidate,
+               playback_optimization_reason,
+               playback_optimized_at,
+               hls_status,
+               hls_version
+         FROM media
          WHERE kind = 'tv'
            AND duplicate_of_id IS NULL
+           AND show_title IS NOT NULL
+           AND show_title != ''
            AND show_title IN ({placeholders})
         """,
         tuple(titles),
     ).fetchall()
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
-        item = media_item_to_dict(row) or {}
-        apply_playback_conversion_state(item)
+        item = row_to_dict(row) or {}
+        apply_playback_conversion_state(item, validate_package=False)
         grouped[str(item.get("show_title") or "")].append(item)
     for series in series_items:
         state = aggregate_playback_conversion_state(grouped.get(str(series.get("show_title") or ""), []))
@@ -1061,7 +1176,7 @@ def annotate_media_items_with_user_state(
     for item in items:
         media_id = item.get("id")
         apply_user_media_state(item, states.get(int(media_id)) if media_id else None)
-        apply_playback_conversion_state(item)
+        apply_playback_conversion_state(item, validate_package=False)
     return items
 
 
@@ -1226,27 +1341,35 @@ def get_user_list(conn: sqlite3.Connection, user_id: int, list_id: int) -> sqlit
 
 
 def series_summary(conn: sqlite3.Connection, show_title: str) -> dict[str, Any]:
-    row = conn.execute(
-        """
-        SELECT ? AS show_title,
-               COUNT(*) AS episode_count,
-               COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
-               MIN(year) AS first_year,
-               MAX(year) AS last_year,
-               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
-          FROM media
-         WHERE kind = 'tv' AND show_title = ?
-        """,
-        (show_title, show_title),
-    ).fetchone()
-    return row_to_dict(row) or {
-        "show_title": show_title,
-        "episode_count": 0,
-        "season_count": 0,
-        "first_year": None,
-        "last_year": None,
-        "art_media_id": None,
-    }
+    def load_summary() -> dict[str, Any]:
+        row = conn.execute(
+            """
+            SELECT ? AS show_title,
+                   COUNT(*) AS episode_count,
+                   COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+                   MIN(year) AS first_year,
+                   MAX(year) AS last_year,
+                   COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+             FROM media
+             WHERE kind = 'tv'
+               AND duplicate_of_id IS NULL
+               AND show_title IS NOT NULL
+               AND show_title != ''
+               AND show_title = ?
+            """,
+            (show_title, show_title),
+        ).fetchone()
+        return row_to_dict(row) or {
+            "show_title": show_title,
+            "episode_count": 0,
+            "season_count": 0,
+            "first_year": None,
+            "last_year": None,
+            "art_media_id": None,
+        }
+
+    _revision, summary = cached_catalog_value(conn, ("series-summary", show_title), load_summary)
+    return summary
 
 
 def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, Any]]:
@@ -2325,7 +2448,7 @@ def list_context_items(
                    l.id AS context_list_id,
                    l.name AS context_list_name,
                    l.kind AS context_list_kind,
-                   m.*
+                   {media_card_projection("m")}
               FROM user_list_items i
               JOIN user_lists l ON l.id = i.list_id
               LEFT JOIN media m ON m.id = i.media_id
@@ -4196,6 +4319,18 @@ def static_shell_version() -> str:
 STATIC_ASSET_VERSION = static_shell_version()
 
 
+@app.middleware("http")
+async def cache_versioned_static_assets(request: Request, call_next: Callable[..., Any]) -> Response:
+    response = await call_next(request)
+    if (
+        response.status_code == 200
+        and request.url.path.startswith("/assets/")
+        and request.query_params.get("v") == STATIC_ASSET_VERSION
+    ):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
 def rendered_index_html() -> str:
     template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     return template.replace("{{ASSET_VERSION}}", STATIC_ASSET_VERSION)
@@ -5031,6 +5166,7 @@ def run_library_scan(
         ).fetchone()["count"]
         or 0
     )
+    conn.execute("ANALYZE")
     conn.commit()
     if progress:
         progress("complete", "Scan complete", None, None)
@@ -5126,6 +5262,7 @@ def publish_staged_catalog(
                     progress("publishing", "Publishing subtitles", current, total)
             album_repairs = reconcile_music_albums(live_conn)
             duplicates = mark_duplicate_media(live_conn)
+            live_conn.execute("ANALYZE")
             current = total
             if progress:
                 progress("publishing", "Finalizing updated catalog", current, total)
@@ -5938,39 +6075,6 @@ def update_movie_request(
     return {"status": "ok", "request": update_movie_request_status_value(conn, request_id, payload.status, user, payload.force)}
 
 
-def movie_duplicates_need_marking(conn: sqlite3.Connection) -> bool:
-    title_variant = conn.execute(
-        """
-        SELECT 1
-          FROM media
-         WHERE duplicate_of_id IS NULL
-           AND kind IN ('movie', 'video')
-           AND sort_title IS NOT NULL
-           AND sort_title != ''
-           AND year IS NOT NULL
-         GROUP BY lower(sort_title), year
-        HAVING COUNT(*) > 1
-         LIMIT 1
-        """
-    ).fetchone()
-    if title_variant:
-        return True
-    plex_variant = conn.execute(
-        """
-        SELECT 1
-          FROM media
-         WHERE duplicate_of_id IS NULL
-           AND kind IN ('movie', 'video')
-           AND (sort_title IS NULL OR sort_title = '' OR year IS NULL)
-           AND plex_rating_key IS NOT NULL
-         GROUP BY plex_rating_key
-        HAVING COUNT(*) > 1
-         LIMIT 1
-        """
-    ).fetchone()
-    return bool(plex_variant)
-
-
 @app.get("/api/media")
 def list_media(
     user: User,
@@ -5991,9 +6095,6 @@ def list_media(
     offset: int = Query(0, ge=0),
     sort: str = Query("title_asc"),
 ) -> dict[str, Any]:
-    if (not kind or kind in {"all", "movie", "video"}) and movie_duplicates_need_marking(conn):
-        if mark_duplicate_media(conn):
-            conn.commit()
     clauses = ["duplicate_of_id IS NULL"]
     params: list[Any] = []
     if kind and kind != "all":
@@ -6036,25 +6137,57 @@ def list_media(
         clauses.append("album = ?")
         params.append(album)
     if added_within_days:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=added_within_days)).isoformat()
+        cutoff_day = (datetime.now(timezone.utc) - timedelta(days=added_within_days)).date().isoformat()
+        cutoff = f"{cutoff_day}T00:00:00+00:00"
         clauses.append("added_at >= ?")
         params.append(cutoff)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     sort_key = sort if sort in MEDIA_SORT_ORDERS else "title_asc"
     order_by = MEDIA_SORT_ORDERS[sort_key]
-    total = conn.execute(f"SELECT COUNT(*) AS count FROM media {where}", params).fetchone()["count"]
-    rows = conn.execute(
-        f"""
-        SELECT *
-          FROM media
-          {where}
-         ORDER BY {order_by}
-         LIMIT ? OFFSET ?
-        """,
-        (*params, limit, offset),
-    ).fetchall()
-    items = annotate_media_items_with_user_state(conn, int(user["id"]), media_rows_to_dicts(rows))
-    return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
+    cache_key = (
+        "media",
+        kind,
+        q,
+        library,
+        genre,
+        tag,
+        collection,
+        year,
+        show,
+        season,
+        artist,
+        album,
+        added_within_days,
+        datetime.now(timezone.utc).date().isoformat() if added_within_days else None,
+        limit,
+        offset,
+        sort_key,
+    )
+
+    def load_page() -> dict[str, Any]:
+        total = conn.execute(f"SELECT COUNT(*) AS count FROM media {where}", params).fetchone()["count"]
+        rows = conn.execute(
+            f"""
+            SELECT {media_card_projection()}
+              FROM media
+              {where}
+             ORDER BY {order_by}
+             LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return {"items": media_rows_to_dicts(rows), "total": int(total or 0)}
+
+    revision, page = cached_catalog_value(conn, cache_key, load_page)
+    items = annotate_media_items_with_user_state(conn, int(user["id"]), page["items"])
+    return {
+        "items": items,
+        "total": page["total"],
+        "limit": limit,
+        "offset": offset,
+        "sort": sort_key,
+        "catalog_revision": revision,
+    }
 
 
 def media_with_progress_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -6063,8 +6196,8 @@ def media_with_progress_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 
 def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] | None:
     row = conn.execute(
-        """
-        SELECT m.*,
+        f"""
+        SELECT {media_card_projection("m")},
                s.position_seconds AS progress_seconds,
                s.duration_seconds AS progress_duration_seconds,
                s.status AS playback_status,
@@ -6097,11 +6230,11 @@ def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] |
 @app.get("/api/dashboard")
 def dashboard(user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).date().isoformat()
     now_playing = current_playback(conn, user_id)
     continue_rows = conn.execute(
-        """
-        SELECT m.*,
+        f"""
+        SELECT {media_card_projection("m")},
                p.position_seconds AS progress_seconds,
                p.duration_seconds AS progress_duration_seconds,
                p.completed AS progress_completed,
@@ -6112,6 +6245,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
          WHERE p.user_id = ?
            AND p.completed = 0
            AND p.position_seconds > 0
+           AND m.duplicate_of_id IS NULL
            AND (p.duration_seconds IS NULL OR p.position_seconds < p.duration_seconds * 0.92)
          ORDER BY CASE
                     WHEN ? IS NOT NULL AND m.id = ? THEN 0
@@ -6123,8 +6257,8 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         (user_id, now_playing.get("id") if now_playing else None, now_playing.get("id") if now_playing else None),
     ).fetchall()
     recent_rows = conn.execute(
-        """
-        SELECT m.*,
+        f"""
+        SELECT {media_card_projection("m")},
                p.position_seconds AS progress_seconds,
                p.duration_seconds AS progress_duration_seconds,
                p.completed AS progress_completed,
@@ -6133,40 +6267,52 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
           FROM user_media_progress p
           JOIN media m ON m.id = p.media_id
          WHERE p.user_id = ?
+           AND m.duplicate_of_id IS NULL
          ORDER BY p.last_watched_at DESC
          LIMIT 16
         """,
         (user_id,),
     ).fetchall()
-    new_movie_rows = conn.execute(
-        """
-        SELECT *
-         FROM media
-         WHERE kind IN ('movie', 'video') AND added_at >= ?
-           AND duplicate_of_id IS NULL
-         ORDER BY added_at DESC, sort_title
-        """,
-        (cutoff,),
-    ).fetchall()
-    stat_rows = conn.execute("SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind").fetchall()
-    media_stats = {row["kind"]: row["count"] for row in stat_rows}
-    media_stats["movie"] = int(media_stats.get("movie") or 0) + int(media_stats.get("video") or 0)
-    size_rows = conn.execute(
-        "SELECT kind, COALESCE(SUM(size_bytes), 0) AS size_bytes FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
-    ).fetchall()
-    storage_stats = {row["kind"]: int(row["size_bytes"] or 0) for row in size_rows}
-    storage_stats["movie"] = int(storage_stats.get("movie") or 0) + int(storage_stats.get("video") or 0)
+    def load_dashboard_catalog() -> dict[str, Any]:
+        new_movie_rows = conn.execute(
+            f"""
+            SELECT {media_card_projection()}
+              FROM media
+             WHERE kind IN ('movie', 'video') AND added_at >= ?
+               AND duplicate_of_id IS NULL
+             ORDER BY added_at DESC, sort_title COLLATE NOCASE
+             LIMIT 24
+            """,
+            (cutoff,),
+        ).fetchall()
+        stat_rows = conn.execute(
+            "SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+        ).fetchall()
+        media_stats = {row["kind"]: row["count"] for row in stat_rows}
+        media_stats["movie"] = int(media_stats.get("movie") or 0) + int(media_stats.get("video") or 0)
+        size_rows = conn.execute(
+            "SELECT kind, COALESCE(SUM(size_bytes), 0) AS size_bytes FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+        ).fetchall()
+        storage_stats = {row["kind"]: int(row["size_bytes"] or 0) for row in size_rows}
+        storage_stats["movie"] = int(storage_stats.get("movie") or 0) + int(storage_stats.get("video") or 0)
+        return {
+            "new_movies": media_rows_to_dicts(new_movie_rows),
+            "media_stats": media_stats,
+            "storage_stats": storage_stats,
+        }
+
+    revision, catalog_data = cached_catalog_value(conn, ("dashboard", cutoff), load_dashboard_catalog)
     completed = conn.execute(
         "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
         (user_id,),
     ).fetchone()["count"]
-    continue_items = annotate_media_items_with_user_state(conn, user_id, media_with_progress_rows(continue_rows))
-    recent_items = annotate_media_items_with_user_state(conn, user_id, media_with_progress_rows(recent_rows))
-    new_movie_items = annotate_media_items_with_user_state(conn, user_id, dedupe_media_items(media_rows_to_dicts(new_movie_rows))[:24])
+    continue_items = annotate_media_items_with_user_state(conn, user_id, media_rows_to_dicts(continue_rows))
+    recent_items = annotate_media_items_with_user_state(conn, user_id, media_rows_to_dicts(recent_rows))
+    new_movie_items = annotate_media_items_with_user_state(conn, user_id, catalog_data["new_movies"])
     return {
         "stats": {
-            "media": media_stats,
-            "storage": storage_stats,
+            "media": catalog_data["media_stats"],
+            "storage": catalog_data["storage_stats"],
             "completed": completed,
         },
         "continue_watching": continue_items,
@@ -6176,6 +6322,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         "now_playing": now_playing,
         "resume_items": continue_items,
         "current_playback": now_playing,
+        "catalog_revision": revision,
     }
 
 
@@ -6363,51 +6510,78 @@ def counter_rows(counter: Counter[str], limit: int = 100) -> list[dict[str, Any]
 
 @app.get("/api/catalog")
 def catalog(user: User, conn: Db) -> dict[str, Any]:
-    rows = conn.execute("SELECT * FROM media WHERE duplicate_of_id IS NULL").fetchall()
-    items = dedupe_media_items(media_rows_to_dicts(rows))
-    kinds: Counter[str] = Counter()
-    libraries: Counter[str] = Counter()
-    years: Counter[str] = Counter()
-    content_ratings: Counter[str] = Counter()
-    sources: Counter[str] = Counter()
-    genres: Counter[str] = Counter()
-    tags: Counter[str] = Counter()
-    collections: Counter[str] = Counter()
-    shows: Counter[str] = Counter()
-    artists: Counter[str] = Counter()
-    albums: Counter[str] = Counter()
-    for item in items:
-        kinds.update([item["kind"]])
-        libraries.update([item["library"]])
-        if item.get("year"):
-            years.update([str(item["year"])])
-        if item.get("content_rating"):
-            content_ratings.update([item["content_rating"]])
-        if item.get("source"):
-            sources.update([item["source"]])
-        genres.update(item.get("genres") or [])
-        tags.update(item.get("tags") or [])
-        collections.update(item.get("collections") or [])
-        if item.get("show_title"):
-            shows.update([item["show_title"]])
-        if item.get("artist"):
-            artists.update([item["artist"]])
-        if item.get("album"):
-            albums.update([item["album"]])
-    return {
-        "total": len(items),
-        "kinds": counter_rows(kinds),
-        "libraries": counter_rows(libraries),
-        "years": counter_rows(years),
-        "content_ratings": counter_rows(content_ratings),
-        "sources": counter_rows(sources),
-        "genres": counter_rows(genres),
-        "tags": counter_rows(tags),
-        "collections": counter_rows(collections),
-        "shows": counter_rows(shows),
-        "artists": counter_rows(artists),
-        "albums": counter_rows(albums),
-    }
+    def load_catalog() -> dict[str, Any]:
+        rows = conn.execute(
+            """
+            SELECT kind,
+                   library,
+                   year,
+                   content_rating,
+                   source,
+                   genres,
+                   tags,
+                   collections,
+                   show_title,
+                   artist,
+                   album
+              FROM media
+             WHERE duplicate_of_id IS NULL
+            """
+        ).fetchall()
+        items = media_rows_to_dicts(rows)
+        kinds: Counter[str] = Counter()
+        libraries: Counter[str] = Counter()
+        years: Counter[str] = Counter()
+        content_ratings: Counter[str] = Counter()
+        sources: Counter[str] = Counter()
+        genres: Counter[str] = Counter()
+        tags: Counter[str] = Counter()
+        collections: Counter[str] = Counter()
+        shows: Counter[str] = Counter()
+        artists: Counter[str] = Counter()
+        albums: Counter[str] = Counter()
+        for item in items:
+            kinds.update([item["kind"]])
+            libraries.update([item["library"]])
+            if item.get("year"):
+                years.update([str(item["year"])])
+            if item.get("content_rating"):
+                content_ratings.update([item["content_rating"]])
+            if item.get("source"):
+                sources.update([item["source"]])
+            genres.update(item.get("genres") or [])
+            tags.update(item.get("tags") or [])
+            collections.update(item.get("collections") or [])
+            if item.get("show_title"):
+                shows.update([item["show_title"]])
+            if item.get("artist"):
+                artists.update([item["artist"]])
+            if item.get("album"):
+                albums.update([item["album"]])
+        return {
+            "total": len(items),
+            "kinds": counter_rows(kinds),
+            "libraries": counter_rows(libraries),
+            "years": counter_rows(years),
+            "content_ratings": counter_rows(content_ratings),
+            "sources": counter_rows(sources),
+            "genres": counter_rows(genres),
+            "tags": counter_rows(tags),
+            "collections": counter_rows(collections),
+            "shows": counter_rows(shows),
+            "artists": counter_rows(artists),
+            "albums": counter_rows(albums),
+        }
+
+    revision, result = cached_catalog_value(conn, ("catalog",), load_catalog)
+    result["catalog_revision"] = revision
+    return result
+
+
+@app.get("/api/catalog/revision")
+def get_catalog_revision(response: Response, user: User, conn: Db) -> dict[str, int]:
+    response.headers["Cache-Control"] = "no-store"
+    return {"catalog_revision": catalog_revision(conn)}
 
 
 @app.get("/api/albums")
@@ -6419,8 +6593,6 @@ def list_albums(
     offset: int = Query(0, ge=0),
     sort: str = Query("artist_asc"),
 ) -> dict[str, Any]:
-    if repair_music_album_index(conn):
-        conn.commit()
     clauses = ["m.kind = 'music'"]
     params: list[Any] = []
     if q:
@@ -6428,41 +6600,52 @@ def list_albums(
         like = f"%{q}%"
         params.extend([like, like])
     where = " AND ".join(clauses)
-    total = conn.execute(
-        f"""
-        SELECT COUNT(DISTINCT a.id) AS count
-          FROM albums a
-          JOIN media m ON m.album_id = a.id
-         WHERE {where}
-        """,
-        params,
-    ).fetchone()["count"]
     sort_key = sort if sort in ALBUM_SORT_ORDERS else "artist_asc"
     order_by = ALBUM_SORT_ORDERS[sort_key]
-    rows = conn.execute(
-        f"""
-        SELECT a.id,
-               a.artist,
-               a.title AS album,
-               a.folder_key,
-               COUNT(m.id) AS track_count,
-               COALESCE(a.year, MIN(m.year)) AS year,
-               COALESCE(a.year, MIN(m.year)) AS display_year,
-               a.folder_title,
-               COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id,
-               MIN(m.sort_title) AS first_sort_title,
-               MIN(m.added_at) AS earliest_added_at,
-               MAX(m.added_at) AS latest_added_at
-          FROM albums a
-          JOIN media m ON m.album_id = a.id
-         WHERE {where}
-         GROUP BY a.id
-         ORDER BY {order_by}
-         LIMIT ? OFFSET ?
-        """,
-        (*params, limit, offset),
-    ).fetchall()
-    return {"items": rows_to_dicts(rows), "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
+    def load_page() -> dict[str, Any]:
+        total = conn.execute(
+            f"""
+            SELECT COUNT(DISTINCT a.id) AS count
+              FROM albums a
+              JOIN media m ON m.album_id = a.id
+             WHERE {where}
+            """,
+            params,
+        ).fetchone()["count"]
+        rows = conn.execute(
+            f"""
+            SELECT a.id,
+                   a.artist,
+                   a.title AS album,
+                   a.folder_key,
+                   COUNT(m.id) AS track_count,
+                   COALESCE(a.year, MIN(m.year)) AS year,
+                   COALESCE(a.year, MIN(m.year)) AS display_year,
+                   a.folder_title,
+                   COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id,
+                   MIN(m.sort_title) AS first_sort_title,
+                   MIN(m.added_at) AS earliest_added_at,
+                   MAX(m.added_at) AS latest_added_at
+              FROM albums a
+              JOIN media m ON m.album_id = a.id
+             WHERE {where}
+             GROUP BY a.id
+             ORDER BY {order_by}
+             LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return {"items": rows_to_dicts(rows), "total": int(total or 0)}
+
+    revision, page = cached_catalog_value(conn, ("albums", q, limit, offset, sort_key), load_page)
+    return {
+        "items": page["items"],
+        "total": page["total"],
+        "limit": limit,
+        "offset": offset,
+        "sort": sort_key,
+        "catalog_revision": revision,
+    }
 
 
 @app.get("/api/albums/detail")
@@ -6474,8 +6657,6 @@ def get_album(
     album: str | None = None,
     folder_key: str | None = None,
 ) -> dict[str, Any]:
-    if repair_music_album_index(conn):
-        conn.commit()
     album_row: sqlite3.Row | None = None
     rows: list[sqlite3.Row] = []
     if album_id is not None:
@@ -6553,48 +6734,59 @@ def list_series(
     offset: int = Query(0, ge=0),
     sort: str = Query("title_asc"),
 ) -> dict[str, Any]:
-    clauses = ["kind = 'tv'", "show_title IS NOT NULL", "show_title != ''"]
+    clauses = ["kind = 'tv'", "duplicate_of_id IS NULL", "show_title IS NOT NULL", "show_title != ''"]
     params: list[Any] = []
     if q:
         clauses.append("show_title LIKE ?")
         params.append(f"%{q}%")
     where = " AND ".join(clauses)
-    total = conn.execute(
-        f"""
-        SELECT COUNT(*) AS count
-          FROM (
-            SELECT show_title
+    sort_key = sort if sort in SERIES_SORT_ORDERS else "title_asc"
+    order_by = SERIES_SORT_ORDERS[sort_key]
+    def load_page() -> dict[str, Any]:
+        total = conn.execute(
+            f"""
+            SELECT COUNT(*) AS count
+              FROM (
+                SELECT show_title
+                  FROM media
+                 WHERE {where}
+                 GROUP BY show_title
+              )
+            """,
+            params,
+        ).fetchone()["count"]
+        rows = conn.execute(
+            f"""
+            SELECT show_title,
+                   COUNT(*) AS episode_count,
+                   COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+                   MIN(year) AS first_year,
+                   MAX(year) AS last_year,
+                   AVG(COALESCE(audience_rating, rating)) AS avg_rating,
+                   MIN(added_at) AS earliest_added_at,
+                   MAX(added_at) AS latest_added_at,
+                   MAX(COALESCE(playback_optimization_candidate, 0)) AS playback_optimization_candidate,
+                   COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
               FROM media
              WHERE {where}
              GROUP BY show_title
-          )
-        """,
-        params,
-    ).fetchone()["count"]
-    sort_key = sort if sort in SERIES_SORT_ORDERS else "title_asc"
-    order_by = SERIES_SORT_ORDERS[sort_key]
-    rows = conn.execute(
-        f"""
-        SELECT show_title,
-               COUNT(*) AS episode_count,
-               COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
-               MIN(year) AS first_year,
-               MAX(year) AS last_year,
-               AVG(COALESCE(audience_rating, rating)) AS avg_rating,
-               MIN(added_at) AS earliest_added_at,
-               MAX(added_at) AS latest_added_at,
-               MAX(COALESCE(playback_optimization_candidate, 0)) AS playback_optimization_candidate,
-               COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
-          FROM media
-         WHERE {where}
-         GROUP BY show_title
-         ORDER BY {order_by}
-         LIMIT ? OFFSET ?
-        """,
-        (*params, limit, offset),
-    ).fetchall()
-    items = attach_series_playback_conversion_state(conn, rows_to_dicts(rows))
-    return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset, "sort": sort_key}
+             ORDER BY {order_by}
+             LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return {"items": rows_to_dicts(rows), "total": int(total or 0)}
+
+    revision, page = cached_catalog_value(conn, ("series", q, limit, offset, sort_key), load_page)
+    items = attach_series_playback_conversion_state(conn, page["items"])
+    return {
+        "items": items,
+        "total": page["total"],
+        "limit": limit,
+        "offset": offset,
+        "sort": sort_key,
+        "catalog_revision": revision,
+    }
 
 
 @app.get("/api/series/{show_title:path}")
@@ -6602,8 +6794,12 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
     rows = conn.execute(
         """
         SELECT *
-          FROM media
-         WHERE kind = 'tv' AND show_title = ?
+         FROM media
+         WHERE kind = 'tv'
+           AND duplicate_of_id IS NULL
+           AND show_title IS NOT NULL
+           AND show_title != ''
+           AND show_title = ?
          ORDER BY COALESCE(season_number, 0), COALESCE(episode_number, 0), sort_title
         """,
         (show_title,),
@@ -6612,7 +6808,7 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Series not found")
     items = media_rows_to_dicts(rows)
     for item in items:
-        apply_playback_conversion_state(item)
+        apply_playback_conversion_state(item, validate_package=False)
     seasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for item in items:
         seasons[int(item.get("season_number") or 0)].append(item)

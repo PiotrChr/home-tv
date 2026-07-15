@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.database import SCHEMA
-from hometv.media import upsert_media
+from hometv.media import mark_duplicate_media, upsert_media
 
 
 def test_media_genre_tag_edit_and_backfill() -> None:
@@ -64,7 +64,7 @@ def test_media_genre_tag_edit_and_backfill() -> None:
         conn.close()
 
 
-def test_movie_listing_deduplicates_parts_and_title_variants() -> None:
+def test_movie_listing_uses_scan_deduplication_for_parts_and_title_variants() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -130,6 +130,7 @@ def test_movie_listing_deduplicates_parts_and_title_variants() -> None:
             "source": "scan",
         },
     )
+    assert mark_duplicate_media(conn) == 2
     conn.commit()
 
     def override_db():

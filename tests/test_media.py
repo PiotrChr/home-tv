@@ -1099,7 +1099,7 @@ def test_album_detail_falls_back_after_album_id_is_merged() -> None:
         conn.close()
 
 
-def test_album_list_repairs_tracks_with_missing_album_id() -> None:
+def test_album_list_does_not_run_repairs_during_read() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -1131,11 +1131,9 @@ def test_album_list_repairs_tracks_with_missing_album_id() -> None:
         client = TestClient(app_module.app)
         client.post("/api/auth/register", json={"username": "album-repair-user", "password": "correct horse battery"})
         albums = client.get("/api/albums", params={"q": "Division Bell"}).json()["items"]
-        assert [(album["artist"], album["album"], album["track_count"]) for album in albums] == [
-            ("Pink Floyd", "The Division Bell", 1)
-        ]
+        assert albums == []
         media = conn.execute("SELECT album_id FROM media WHERE id = ?", (media_id,)).fetchone()
-        assert media["album_id"] is not None
+        assert media["album_id"] is None
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

@@ -343,6 +343,69 @@ CREATE INDEX IF NOT EXISTS idx_movie_requests_status
 
 CREATE INDEX IF NOT EXISTS idx_movie_requests_user
   ON movie_requests(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_state (
+  key TEXT PRIMARY KEY,
+  value INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO app_state (key, value, updated_at)
+VALUES ('catalog_revision', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+
+CREATE TRIGGER IF NOT EXISTS trg_media_catalog_insert
+AFTER INSERT ON media
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_media_catalog_update
+AFTER UPDATE ON media
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_media_catalog_delete
+AFTER DELETE ON media
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_albums_catalog_insert
+AFTER INSERT ON albums
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_albums_catalog_update
+AFTER UPDATE ON albums
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_albums_catalog_delete
+AFTER DELETE ON albums
+BEGIN
+  UPDATE app_state
+     SET value = value + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE key = 'catalog_revision';
+END;
 """
 
 
@@ -677,8 +740,10 @@ def init_db(settings: Settings) -> None:
         conn.executescript(SCHEMA)
         ensure_media_columns(conn)
         ensure_album_schema(conn)
+        ensure_catalog_indexes(conn)
         backfill_media_album_ids(conn)
         reconcile_music_albums(conn)
+        conn.execute("ANALYZE")
         ensure_user_settings_columns(conn)
         ensure_user_media_progress_columns(conn)
         ensure_user_list_columns(conn)
@@ -693,6 +758,66 @@ def ensure_media_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_plex_guid ON media(plex_guid)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_duplicate_of ON media(duplicate_of_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_album_id ON media(album_id)")
+
+
+def ensure_catalog_indexes(conn: sqlite3.Connection) -> None:
+    """Install indexes that match the catalog's real filters and sort orders."""
+
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_media_movies_title_visible
+          ON media(
+            sort_title COLLATE NOCASE,
+            COALESCE(year, 0),
+            title COLLATE NOCASE,
+            id
+          )
+          WHERE duplicate_of_id IS NULL AND kind IN ('movie', 'video');
+
+        CREATE INDEX IF NOT EXISTS idx_media_movies_added_visible
+          ON media(added_at DESC, id DESC)
+          WHERE duplicate_of_id IS NULL AND kind IN ('movie', 'video');
+
+        CREATE INDEX IF NOT EXISTS idx_media_kind_title_visible
+          ON media(
+            kind,
+            sort_title COLLATE NOCASE,
+            COALESCE(year, 0),
+            title COLLATE NOCASE,
+            id
+          )
+          WHERE duplicate_of_id IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_media_kind_added_visible
+          ON media(kind, added_at DESC, id DESC)
+          WHERE duplicate_of_id IS NULL;
+
+        DROP INDEX IF EXISTS idx_media_tv_show_episode_visible;
+
+        CREATE INDEX idx_media_tv_show_episode_visible
+          ON media(show_title, season_number, episode_number, sort_title COLLATE NOCASE, id)
+          WHERE kind = 'tv'
+            AND duplicate_of_id IS NULL
+            AND show_title IS NOT NULL
+            AND show_title != '';
+
+        CREATE INDEX IF NOT EXISTS idx_media_movie_identity_visible
+          ON media(lower(sort_title), year)
+          WHERE duplicate_of_id IS NULL
+            AND kind IN ('movie', 'video')
+            AND sort_title IS NOT NULL
+            AND sort_title != ''
+            AND year IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_user_notifications_user_ordered
+          ON user_notifications(user_id, created_at DESC, id DESC);
+        """
+    )
+
+
+def catalog_revision(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM app_state WHERE key = 'catalog_revision'").fetchone()
+    return int(row["value"] if isinstance(row, sqlite3.Row) else row[0]) if row else 0
 
 
 def ensure_album_schema(conn: sqlite3.Connection) -> None:
