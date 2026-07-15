@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -197,6 +198,16 @@ MUSIC_CATEGORY_FOLDERS = {
 }
 MUSIC_LIBRARY_ROOTS = {"data", "downloads", "music", "movies", "tv", "plex"}
 MUSIC_DISC_FOLDER_RE = re.compile(r"^(?:cd|disc|disk)\s*[-_ ]?\s*0*\d{1,2}(?:\s*(?:[\[(].*[\])]|\b.*))?$", flags=re.I)
+VIDEO_RELEASE_MARKER_RE = re.compile(
+    r"\b(?:1080p?|720p?|2160p?|4k|uhd|bluray|blu[-_. ]?ray|web[-_. ]?dl|webrip|hdtv|hdrip|dvdrip|"
+    r"x264|x265|h\.?264|h\.?265|hevc|remux|amzn|nf|ddp|aac|dts)\b",
+    flags=re.I,
+)
+RELEASE_SOURCE_PREFIX_RE = re.compile(
+    r"^\s*(?:www\.)?[A-Za-z0-9][A-Za-z0-9.-]*\.(?:com|org|net|tv|to|cc|io|me|info|biz|co|ws)"
+    r"\s*(?:[-–—:]+|\s{2,})\s*",
+    flags=re.I,
+)
 GROUPED_EPISODE_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])(?P<episode>\d{2,3})(?![A-Za-z0-9])")
 GROUPED_EPISODE_SPECIAL_RE = re.compile(
     r"(?<![A-Za-z0-9])(?P<marker>OP|ED)(?P<index>\d{0,2})(?![A-Za-z0-9])",
@@ -269,6 +280,52 @@ def clean_title(raw: str) -> tuple[str, int | None]:
     name = re.sub(r"\b(1080p|720p|2160p|4k|bluray|webrip|web-dl|x264|x265|h264|h265)\b", "", name, flags=re.I)
     name = clean_title_punctuation(name)
     return (name or raw, year)
+
+
+def clean_video_release_title(raw: str) -> tuple[str, int | None]:
+    return clean_title(RELEASE_SOURCE_PREFIX_RE.sub("", raw))
+
+
+def generic_video_folder_name(value: str | None) -> bool:
+    if not value:
+        return True
+    text = re.sub(r"[\s._-]+", " ", value).strip().lower()
+    return text in {"data", "downloads", "download", "movies", "movie", "tv", "video", "videos"} or bool(
+        re.fullmatch(r"season\s*\d{1,3}", text)
+    )
+
+
+def video_title_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def video_stem_looks_like_release_stub(raw: str, title: str, year: int | None, parent_title: str) -> bool:
+    if year or not VIDEO_RELEASE_MARKER_RE.search(raw):
+        return False
+    title_key = video_title_key(title)
+    parent_key = video_title_key(parent_title)
+    if title_key and title_key == parent_key:
+        return True
+    scene_name = re.match(r"^(?P<group>[A-Za-z0-9]{1,8})[-_](?P<title>.+)$", title)
+    if not scene_name or scene_name.group("group").lower() in TITLE_SMALL_WORDS:
+        return False
+    scene_title_key = video_title_key(VIDEO_RELEASE_MARKER_RE.sub("", scene_name.group("title")))
+    return bool(scene_title_key and parent_key and SequenceMatcher(None, scene_title_key, parent_key).ratio() >= 0.85)
+
+
+def infer_video_title_from_path(path: Path, title: str, year: int | None) -> tuple[str, int | None]:
+    parent_raw = path.parent.name
+    if generic_video_folder_name(parent_raw):
+        return title, year
+    parent_title, parent_year = clean_video_release_title(parent_raw)
+    if generic_video_folder_name(parent_title):
+        return title, year
+    parent_has_release_signal = bool(parent_year or VIDEO_RELEASE_MARKER_RE.search(parent_raw) or RELEASE_SOURCE_PREFIX_RE.search(parent_raw))
+    if not parent_has_release_signal:
+        return title, year
+    if video_stem_looks_like_release_stub(path.stem, title, year, parent_title):
+        return parent_title, parent_year or year
+    return title, year
 
 
 def collapse_whitespace(value: str) -> str:
@@ -785,6 +842,8 @@ def parse_media_file(
     if episode:
         kind = "tv"
         title = episode["episode_title"] or f"S{episode['season_number']:02d}E{episode['episode_number']:02d}"
+    elif kind in {"movie", "video"}:
+        title, year = infer_video_title_from_path(path, title, year)
     artist = album = None
     track = None
     if kind == "music":

@@ -165,6 +165,42 @@ def test_scanner_requires_strong_group_evidence_for_bare_episode_numbers(tmp_pat
     assert all(row["episode_number"] is None for row in rows)
 
 
+def test_parse_media_file_prefers_release_folder_for_scene_stub() -> None:
+    item = parse_media_file(
+        Path(
+            "/downloads/www.UIndex.org    -    Citizen.Vigilante.2026.1080P.WEB.H264-GOREHOUNDS/"
+            "gh-citiyenvigilante-1080.mkv"
+        ),
+        "Downloads",
+        "download",
+    )
+    assert item["kind"] == "video"
+    assert item["title"] == "Citizen Vigilante"
+    assert item["year"] == 2026
+    assert item["sort_title"] == "citizen vigilante"
+
+
+def test_parse_media_file_uses_release_folder_year_when_title_matches() -> None:
+    item = parse_media_file(
+        Path("/downloads/Citizen.Vigilante.2026.1080p.WEB.H264-GOREHOUNDS/Citizen.Vigilante.1080p.mkv"),
+        "Downloads",
+        "download",
+    )
+    assert item["title"] == "Citizen Vigilante"
+    assert item["year"] == 2026
+
+
+def test_parse_media_file_preserves_movie_title_inside_release_collection() -> None:
+    item = parse_media_file(
+        Path("/downloads/Christopher.Nolan.Collection.1080p/Inception.1080p.mkv"),
+        "Downloads",
+        "download",
+    )
+    assert item["title"] == "Inception"
+    assert item["year"] is None
+    assert item["sort_title"] == "inception"
+
+
 def test_parse_media_file_sanitizes_music_release_folders() -> None:
     item = parse_media_file(
         Path(
