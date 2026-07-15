@@ -150,6 +150,8 @@ class HlsManager:
         self._process_lock = threading.Lock()
         self._media_locks: dict[int, threading.Lock] = {}
         self._media_locks_lock = threading.Lock()
+        self._cancelled_media: set[int] = set()
+        self._cancelled_media_lock = threading.Lock()
 
     def process_key(
         self,
@@ -180,6 +182,27 @@ class HlsManager:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=timeout)
+
+    def request_cancel(self, media_id: int) -> None:
+        selected = int(media_id)
+        with self._cancelled_media_lock:
+            self._cancelled_media.add(selected)
+        with self._process_lock:
+            keys = [key for key in self.processes if key[0] == selected]
+        for key in keys:
+            self._stop_process(key)
+
+    def clear_cancel(self, media_id: int) -> None:
+        with self._cancelled_media_lock:
+            self._cancelled_media.discard(int(media_id))
+
+    def cancellation_requested(self, media_id: int) -> bool:
+        with self._cancelled_media_lock:
+            return int(media_id) in self._cancelled_media
+
+    def _raise_if_cancelled(self, media_id: int) -> None:
+        if self.cancellation_requested(media_id):
+            raise RuntimeError("HLS packaging yielded to an on-demand playback request")
 
     def media_root(self, media_id: int) -> Path:
         return self.settings.transcode_dir / str(int(media_id))
@@ -521,12 +544,18 @@ class HlsManager:
         return f"v{digest[:16]}"
 
     def _run_ffmpeg(self, media_id: int, command: list[str], log_path: Path) -> None:
+        self._raise_if_cancelled(media_id)
         key = (int(media_id), 0, 0, "package")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
             with self._process_lock:
                 self.processes[key] = process
+            try:
+                self._raise_if_cancelled(media_id)
+            except RuntimeError:
+                self._stop_process(key)
+                raise
             return_code = process.wait()
             with self._process_lock:
                 if self.processes.get(key) is process:
@@ -926,8 +955,11 @@ class HlsManager:
         media_id = int(media_id)
         source = source.resolve()
         with self._media_lock(media_id):
+            self._raise_if_cancelled(media_id)
             source_probe = probe or self.probe_source(source)
+            self._raise_if_cancelled(media_id)
             processing_plan = plan or self.build_plan(source, source_probe, subtitle_sources=subtitle_sources)
+            self._raise_if_cancelled(media_id)
             version = self._package_version(source, processing_plan)
             final_root = self.version_dir(media_id, version)
             if final_root.exists():
@@ -955,12 +987,14 @@ class HlsManager:
                 if progress:
                     progress("processing", completed, max(1, work_items))
                 if hls_plan.get("video"):
+                    self._raise_if_cancelled(media_id)
                     self._package_video(media_id, source, temporary_root, hls_plan["video"])
                     completed += 1
                     if progress:
                         progress("video", completed, work_items)
                 audio_names: list[str] = []
                 for audio in hls_plan.get("audio", []):
+                    self._raise_if_cancelled(media_id)
                     audio_names.append(self._package_audio(media_id, source, temporary_root, audio))
                     completed += 1
                     if progress:
@@ -970,6 +1004,7 @@ class HlsManager:
                 for subtitle in hls_plan.get("subtitles", []):
                     if subtitle.get("kind") != "text" or subtitle.get("action") == "unsupported":
                         continue
+                    self._raise_if_cancelled(media_id)
                     subtitle_names.append(self._package_subtitle(media_id, source, temporary_root, subtitle, duration))
                     completed += 1
                     if progress:

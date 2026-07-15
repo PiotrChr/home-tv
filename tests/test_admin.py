@@ -776,6 +776,7 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
             app_module.PLAYBACK_CONVERSION_JOBS.clear()
             app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS.clear()
             app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES.clear()
+            app_module.PLAYBACK_CONVERSION_PREEMPTIONS.clear()
 
 
 def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, monkeypatch) -> None:

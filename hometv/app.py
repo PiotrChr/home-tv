@@ -128,6 +128,7 @@ PLAYBACK_CONVERSION_QUEUE: queue.PriorityQueue[tuple[int, int, int, sqlite3.Row,
 PLAYBACK_CONVERSION_QUEUE_SEQUENCE = itertools.count()
 PLAYBACK_CONVERSION_QUEUE_TOKENS: dict[int, str] = {}
 PLAYBACK_CONVERSION_QUEUE_PRIORITIES: dict[int, int] = {}
+PLAYBACK_CONVERSION_PREEMPTIONS: set[int] = set()
 PLAYBACK_CONVERSION_WORKERS: list[threading.Thread] = []
 PLAYBACK_CONVERSION_WORKER_LOCK = threading.Lock()
 BACKEND_EVENTS: deque[dict[str, Any]] = deque(maxlen=600)
@@ -5114,10 +5115,17 @@ def playback_conversion_worker() -> None:
             except Exception:
                 pass
             finally:
+                preempted = False
                 with PLAYBACK_CONVERSION_JOB_LOCK:
+                    preempted = media_id in PLAYBACK_CONVERSION_PREEMPTIONS
+                    PLAYBACK_CONVERSION_PREEMPTIONS.discard(media_id)
                     if PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) == token:
                         PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
                         PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+                if preempted:
+                    hls.clear_cancel(media_id)
+                    _persist_hls_state(media_id, hls_status="pending", hls_error=None, hls_updated_at=utcnow())
+                    queue_playback_conversion_rows([row], source="scan")
         finally:
             PLAYBACK_CONVERSION_QUEUE.task_done()
 
@@ -5135,6 +5143,37 @@ def ensure_playback_conversion_workers() -> None:
             )
             worker.start()
             PLAYBACK_CONVERSION_WORKERS.append(worker)
+
+
+def preempt_background_conversion_for_playback(media_id: int) -> int | None:
+    desired = max(1, int(settings.playback_conversion_workers or 1))
+    victim_id: int | None = None
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        target = PLAYBACK_CONVERSION_JOBS.get(int(media_id))
+        if target and target.get("status") == "running":
+            return None
+        running = [
+            (candidate_id, job)
+            for candidate_id, job in PLAYBACK_CONVERSION_JOBS.items()
+            if job.get("status") == "running"
+        ]
+        if len(running) < desired:
+            return None
+        candidates = [
+            (candidate_id, job)
+            for candidate_id, job in running
+            if candidate_id != int(media_id)
+            and job.get("source") == "scan"
+            and candidate_id not in PLAYBACK_CONVERSION_PREEMPTIONS
+        ]
+        if not candidates:
+            return None
+        victim_id, victim = min(candidates, key=lambda candidate: str(candidate[1].get("updated_at") or ""))
+        PLAYBACK_CONVERSION_PREEMPTIONS.add(victim_id)
+        victim["detail"] = "Yielding to an on-demand playback request."
+        victim["updated_at"] = utcnow()
+    hls.request_cancel(victim_id)
+    return victim_id
 
 
 def queue_playback_conversion_rows(
@@ -5186,6 +5225,9 @@ def queue_playback_conversion_rows(
     if not queued_rows:
         return 0
     ensure_playback_conversion_workers()
+    if source == "playback":
+        for row in queued_rows:
+            preempt_background_conversion_for_playback(int(row["id"]))
     emit_backend_event(
         "playback_conversion",
         "Queued HLS packages",
@@ -7332,6 +7374,17 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             data={"version": version, "warnings": plan.get("warnings") or []},
         )
     except Exception as exc:  # noqa: BLE001
+        if hls.cancellation_requested(media_id):
+            playback_conversion_job_update(
+                media_id,
+                status="yielding",
+                detail="Yielding to an on-demand playback request.",
+                error="",
+                percent=None,
+                eta_seconds=None,
+                estimated_completion_at=None,
+            )
+            raise
         _persist_hls_state(media_id, hls_status="failed", hls_error=str(exc), hls_updated_at=utcnow())
         playback_conversion_job_update(
             media_id,

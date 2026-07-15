@@ -94,6 +94,7 @@ def test_playback_request_reprioritizes_title_already_queued_by_scan(monkeypatch
         app_module.PLAYBACK_CONVERSION_JOBS.clear()
         app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS.clear()
         app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES.clear()
+        app_module.PLAYBACK_CONVERSION_PREEMPTIONS.clear()
     try:
         assert app_module.queue_playback_conversion_rows([row], source="scan") == 1
         scan_token = app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS[media_id]
@@ -108,7 +109,36 @@ def test_playback_request_reprioritizes_title_already_queued_by_scan(monkeypatch
             app_module.PLAYBACK_CONVERSION_JOBS.clear()
             app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS.clear()
             app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES.clear()
+            app_module.PLAYBACK_CONVERSION_PREEMPTIONS.clear()
         conn.close()
+
+
+def test_playback_preempts_one_saturated_background_worker(monkeypatch) -> None:
+    class QueueSettings:
+        playback_conversion_workers = 2
+
+    cancelled: list[int] = []
+    monkeypatch.setattr(app_module, "settings", QueueSettings())
+    monkeypatch.setattr(app_module.hls, "request_cancel", cancelled.append)
+    with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+        app_module.PLAYBACK_CONVERSION_JOBS.clear()
+        app_module.PLAYBACK_CONVERSION_PREEMPTIONS.clear()
+        app_module.PLAYBACK_CONVERSION_JOBS.update(
+            {
+                11: {"status": "running", "source": "scan", "updated_at": "2026-01-01T00:00:00Z"},
+                12: {"status": "running", "source": "scan", "updated_at": "2026-01-01T00:00:01Z"},
+                13: {"status": "queued", "source": "playback", "updated_at": "2026-01-01T00:00:02Z"},
+            }
+        )
+    try:
+        assert app_module.preempt_background_conversion_for_playback(13) == 11
+        assert cancelled == [11]
+        assert app_module.PLAYBACK_CONVERSION_PREEMPTIONS == {11}
+        assert "Yielding" in app_module.PLAYBACK_CONVERSION_JOBS[11]["detail"]
+    finally:
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.clear()
+            app_module.PLAYBACK_CONVERSION_PREEMPTIONS.clear()
 
 
 def test_hls_start_returns_one_master_for_every_audio_language(monkeypatch) -> None:

@@ -209,6 +209,19 @@ def test_processing_plan_reports_non_h264_level_and_styled_subtitle_accurately(t
     assert any("advanced positioning and styling may be lost" in warning for warning in plan["warnings"])
 
 
+def test_package_honors_background_yield_before_starting_ffmpeg(tmp_path) -> None:
+    source = make_source(tmp_path / "yielded.mkv", duration=3, audio_codecs=("aac",))
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    manager.request_cancel(77)
+
+    with pytest.raises(RuntimeError, match="yielded to an on-demand playback request"):
+        manager.package(77, source)
+
+    assert not manager.processes
+    assert not (tmp_path / "hls" / "77" / "current.json").exists()
+    manager.clear_cancel(77)
+
+
 def test_package_builds_shared_video_alternate_audio_master_and_atomic_version(tmp_path) -> None:
     source = make_source(tmp_path / "multi-audio.mkv")
     manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
