@@ -132,6 +132,11 @@ only when the Home TV TLS certificate is not trusted by the Mac. `--once` is
 useful for a one-job smoke test. The worker never opens or modifies
 `home-tv.sqlite` and never writes `current.json`.
 
+Set `HOME_TV_TRANSCODE_DIR` on the server when immutable HLS packages should
+live on a different volume from the database and artwork. Remote workers must
+use the same shared directory via `--publish-root`; staging and final packages
+must remain on one filesystem so publication can stay atomic.
+
 ## Playback regression tests
 
 The normal pytest suite includes FFmpeg-backed playback contract tests. They

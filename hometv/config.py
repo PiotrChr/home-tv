@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -23,6 +23,11 @@ def _path_env(name: str, default: str) -> Path:
     return Path(os.getenv(name, default)).expanduser()
 
 
+def _optional_path_env(name: str) -> Path | None:
+    raw = os.getenv(name, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
 def _default_ffmpeg_threads() -> int:
     return max(1, min(4, os.cpu_count() or 1))
 
@@ -30,6 +35,9 @@ def _default_ffmpeg_threads() -> int:
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = _path_env("HOME_TV_DATA_DIR", "/data")
+    transcode_root: Path | None = field(
+        default_factory=lambda: _optional_path_env("HOME_TV_TRANSCODE_DIR")
+    )
     movies_dir: Path = _path_env("HOME_TV_MOVIES_DIR", "/data/movies")
     tv_dir: Path = _path_env("HOME_TV_TV_DIR", "/data/tv")
     music_dir: Path = _path_env("HOME_TV_MUSIC_DIR", "/data/music")
@@ -96,7 +104,7 @@ class Settings:
 
     @property
     def transcode_dir(self) -> Path:
-        return self.data_dir / "transcodes"
+        return self.transcode_root or self.data_dir / "transcodes"
 
     @property
     def remote_processing_dir(self) -> Path:

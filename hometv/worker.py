@@ -189,6 +189,7 @@ class RemoteConversionWorker:
             hls_config = job.get("hls") if isinstance(job.get("hls"), dict) else {}
             worker_settings = Settings(
                 data_dir=scratch,
+                transcode_root=None,
                 playback_ffmpeg_threads=max(1, int(hls_config.get("ffmpeg_threads") or 4)),
                 hls_x264_preset=str(hls_config.get("x264_preset") or "veryfast"),
                 hls_x264_crf=int(hls_config.get("x264_crf") or 20),
