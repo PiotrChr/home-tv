@@ -69,6 +69,7 @@ from .transcode import HlsManager
 
 SESSION_COOKIE = "home_tv_session"
 STATIC_DIR = Path(__file__).parent / "static"
+STATIC_SHELL_FILES = ("index.html", "styles.css", "app.js")
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 GENERATED_ART_SOURCE = "generated"
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
@@ -4183,6 +4184,23 @@ def user_activity_items(conn: sqlite3.Connection, user_id: int, limit: int = 12)
     return media_with_progress_rows(rows)
 
 
+def static_shell_version() -> str:
+    digest = hashlib.sha256()
+    for filename in STATIC_SHELL_FILES:
+        digest.update(filename.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((STATIC_DIR / filename).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+STATIC_ASSET_VERSION = static_shell_version()
+
+
+def rendered_index_html() -> str:
+    template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    return template.replace("{{ASSET_VERSION}}", STATIC_ASSET_VERSION)
+
+
 def set_session_cookie(response: Response, user_id: int) -> None:
     token = sign_session({"uid": user_id}, settings.secret_key)
     response.set_cookie(
@@ -4196,8 +4214,11 @@ def set_session_cookie(response: Response, user_id: int) -> None:
 
 
 @app.get("/", response_class=HTMLResponse)
-def index() -> str:
-    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+def index() -> HTMLResponse:
+    return HTMLResponse(
+        rendered_index_html(),
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
 
 
 @app.get("/healthz")
@@ -7998,7 +8019,7 @@ async def mcp_endpoint(request: Request, user: User, conn: Db) -> Response:
 
 
 @app.get("/{full_path:path}", response_class=HTMLResponse)
-def app_route_fallback(full_path: str) -> str:
+def app_route_fallback(full_path: str) -> HTMLResponse:
     if full_path.startswith(("api/", "assets/")):
         raise HTTPException(status_code=404, detail="Not found")
     return index()
