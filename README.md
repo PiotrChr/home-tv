@@ -1,8 +1,8 @@
 # Home TV
 
 Home TV is a small self-hosted media server for personal libraries. It catalogs
-movie, TV, and music folders, streams files with HTTP range support, can start
-HLS transcodes with ffmpeg, imports Plex library database entries, manages
+movie, TV, and music folders, packages all playback as fragmented MP4 HLS,
+imports Plex library database entries, manages
 downloaded and searched subtitles, supports audio track selection, builds music
 playlists with queue/shuffle playback, and supports direct HTTP(S) imports for
 media you are allowed to use.
@@ -76,34 +76,39 @@ files under `HOME_TV_DATA_DIR/events/backend-events-YYYY-MM-DD.jsonl`. The UI
 loads logs by date so scans, metadata cleanup, and playback conversion activity
 remain reviewable after a restart or redeploy.
 
-## Playback conversion
+## HLS media processing
 
-Library scans detect media that is likely to be unreliable in browser playback,
-such as MKV files or files with AC3/DTS audio. After the staged scan is
-published, Home TV flags those titles as playback conversion candidates. Admins
-can queue conversion from a title or series action menu to build a browser-safe
-H.264/AAC playback cache. Browsing is not blocked while conversion runs, and the
-player uses the `Converted` stream automatically once it is ready.
-For multi-audio titles, each discovered audio track gets its own converted
-cache, so switching tracks does not fall back to live transcoding.
+Playback is HLS-only. A library scan probes every source with `ffprobe`, stores
+the inspectable stream metadata, and queues background packaging. Playback HTTP
+requests never run FFmpeg and source files are not exposed through a streaming
+route.
 
-Conversions run through a conservative bounded worker pool by default so the
-service stays responsive while cache work runs. Set
-`HOME_TV_PLAYBACK_CONVERSION_WORKERS` to tune concurrent ffmpeg jobs and
-`HOME_TV_PLAYBACK_FFMPEG_THREADS` to tune ffmpeg threads per job; conversion
-workers default to `1`, while ffmpeg threads default to up to `4` host cores.
-When video is already browser-safe H.264, `HOME_TV_PLAYBACK_FAST_REMUX=true`
-keeps the video stream intact and converts only incompatible audio, which is
-substantially faster than a full encode. Set it to `false` to force the older
-full transcode path. Set `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS=true` only if
-scans should immediately queue every flagged title for conversion.
+Each title is published as one immutable, versioned VOD package containing a
+master playlist, one shared video rendition, separate audio renditions for every
+language, and WebVTT subtitle renditions. Video and audio decisions are
+independent: compatible H.264 with safe keyframe spacing is copied, compatible
+AAC-LC is copied, and only incompatible streams are encoded. High-bit-depth,
+interlaced, legacy-codec, or poorly fragmented video becomes H.264/yuv420p;
+FLAC, AC-3, DTS, TrueHD, Opus, and other incompatible audio becomes AAC.
+
+Packages use four-second fragmented MP4 segments and independent segment
+signaling. FFmpeg writes into an isolated processing directory; Home TV checks
+all playlist references and probes the generated streams before atomically
+publishing the version. Existing playback sessions therefore continue using
+their original version during a rebuild.
+
+Processing uses a bounded worker pool so browsing remains responsive. Tune it
+with `HOME_TV_PLAYBACK_CONVERSION_WORKERS` and
+`HOME_TV_PLAYBACK_FFMPEG_THREADS`. `HOME_TV_HLS_X264_PRESET` (default
+`veryfast`) and `HOME_TV_HLS_X264_CRF` (default `20`) control the video encoder
+only when the source actually requires video transcoding.
 
 ## Playback regression tests
 
-The normal pytest suite includes ffmpeg-backed playback contract tests. They
-generate a browser-hostile sample video, run it through the HLS transcode path,
-seek from multiple timestamps, and verify that resulting segments decode as
-browser-safe H.264/AAC with visible video frames:
+The normal pytest suite includes FFmpeg-backed playback contract tests. They
+exercise remux and transcode plans, multilingual master playlists, audio-only
+HLS, text subtitles, sparse keyframe handling, atomic publication, immutable
+HTTP delivery, and independently decodable browser-safe segments:
 
 ```bash
 make test
@@ -132,16 +137,9 @@ to the repo, pass it as `PLAYBACK_E2E_SOURCE`:
 make playback-e2e PLAYBACK_E2E_SOURCE="/path/to/problem-title.mkv"
 ```
 
-For files flagged as playback conversion candidates, test the browser-safe
-converted derivative path explicitly:
-
-```bash
-make playback-e2e PLAYBACK_E2E_SOURCE="/path/to/problem-title.mkv" PLAYBACK_E2E_OPTIMIZE=true
-```
-
-That prebuilds the local converted playback cache, then verifies playback starts
-from `Converted`, seek navigation lands on the requested timestamps, and subtitle tracks
-remain selected.
+The browser fixture packages the source before playback, then verifies that the
+master playlist starts, native HLS seeking lands at multiple positions, decoded
+frames advance, and subtitle selection remains active.
 
 ## Docker
 
@@ -216,6 +214,17 @@ metadata/artwork.
 - `HOME_TV_MOVIES_DIR`, `HOME_TV_TV_DIR`, `HOME_TV_MUSIC_DIR`: library roots.
 - `HOME_TV_DOWNLOADS_DIR`: direct import target.
 - `HOME_TV_SUBTITLES_DIR`: optional external subtitle store.
+- `HOME_TV_PROBE_ON_SCAN`: probe every discovered source before planning HLS;
+  defaults to `true` and should remain enabled for HLS-only playback.
+- `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS`: queue missing or stale HLS packages
+  after scans and recover unfinished work at startup; defaults to `true`.
+- `HOME_TV_PLAYBACK_CONVERSION_WORKERS`: concurrent title packages; defaults to
+  `1` to avoid saturating a small server.
+- `HOME_TV_PLAYBACK_FFMPEG_THREADS`: FFmpeg threads per video encode; defaults to
+  up to `4` host cores.
+- `HOME_TV_HLS_X264_PRESET`, `HOME_TV_HLS_X264_CRF`: H.264 encoder speed/quality
+  controls used only when video cannot be safely copied; defaults to `veryfast`
+  and `20`.
 - `HOME_TV_PLEX_CONFIG_DIR`: Plex config root for database discovery.
 - `HOME_TV_PLEX_DB_PATH`: explicit Plex SQLite database path.
 - `OPENSUBTITLES_API_KEY`, `OPENSUBTITLES_USERNAME`, `OPENSUBTITLES_PASSWORD`:

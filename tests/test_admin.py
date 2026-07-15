@@ -731,16 +731,13 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(app_module, "settings", test_settings)
     monkeypatch.setattr(app_module, "scanner", FakeScanner())
-    class InstantThread:
-        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
-            self.target = target
-            self.args = args
-            self.kwargs = kwargs or {}
 
-        def start(self):
-            self.target(*self.args, **self.kwargs)
+    class RecordingQueue:
+        def put(self, _item):
+            return None
 
-    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
+    monkeypatch.setattr(app_module, "PLAYBACK_CONVERSION_QUEUE", RecordingQueue())
+    monkeypatch.setattr(app_module, "ensure_playback_conversion_workers", lambda: None)
     with app_module.BACKEND_EVENT_LOCK:
         app_module.BACKEND_EVENTS.clear()
         app_module.BACKEND_EVENT_SEQUENCE = 0
@@ -765,8 +762,8 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
         assert media["title"] == "Background Arrival"
         assert app_module.SCAN_JOBS["job"]["status"] == "complete"
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversion_candidates"] == 1
-        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 0
-        assert "Playback conversion candidates flagged" in [
+        assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 1
+        assert "Queued HLS packages" in [
             event["message"] for event in app_module.backend_event_rows(limit=20)
         ]
     finally:
@@ -775,6 +772,10 @@ def test_scan_job_publishes_staged_catalog(tmp_path, monkeypatch) -> None:
         with app_module.BACKEND_EVENT_LOCK:
             app_module.BACKEND_EVENTS.clear()
             app_module.BACKEND_EVENT_SEQUENCE = 0
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.clear()
+            app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS.clear()
+            app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES.clear()
 
 
 def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, monkeypatch) -> None:
@@ -816,17 +817,11 @@ def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, mo
     monkeypatch.setattr(app_module, "scanner", FakeScanner())
     queued_rows = []
 
-    class InstantThread:
-        def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
-            self.target = target
-            self.args = args
-            self.kwargs = kwargs or {}
-
-        def start(self):
-            self.target(*self.args, **self.kwargs)
-
-    monkeypatch.setattr(app_module.threading, "Thread", InstantThread)
-    monkeypatch.setattr(app_module, "optimize_playback_rows", lambda rows: queued_rows.extend(rows))
+    monkeypatch.setattr(
+        app_module,
+        "queue_playback_conversion_rows",
+        lambda rows, **_kwargs: queued_rows.extend(rows) or len(rows),
+    )
     with app_module.SCAN_JOB_LOCK:
         app_module.SCAN_JOBS.clear()
         app_module.SCAN_JOBS["job"] = {

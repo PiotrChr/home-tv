@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import socket
 import sqlite3
-import subprocess
 import threading
 import time
 from pathlib import Path
@@ -35,10 +34,6 @@ def free_port() -> int:
 def stop_hls_processes(manager: HlsManager) -> None:
     for key in list(manager.processes):
         manager._stop_process(key)  # noqa: SLF001 - browser fixture owns these ffmpeg children.
-
-
-def truthy_env(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @pytest.fixture()
@@ -96,22 +91,17 @@ def playback_app(tmp_path: Path):
     conn.commit()
 
     manager = HlsManager(DummySettings(tmp_path / "transcodes"))  # type: ignore[arg-type]
-    optimized_before_playback = truthy_env("HOME_TV_PLAYBACK_E2E_OPTIMIZE")
-    if optimized_before_playback:
-        result = manager.start(media_id, source, audio_track=0, expected_duration_seconds=duration_seconds, vod=True)
-        if result.get("status") != "ready":
-            timeout = max_playback_wait_seconds(float(os.getenv("HOME_TV_PLAYBACK_E2E_OPTIMIZE_TIMEOUT", "180")))
-            proc = manager.processes.get(manager.process_key(media_id, 0, 0, vod=True))
-            if proc is None:
-                raise AssertionError("converted playback job did not start")
-            try:
-                exit_code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                raise AssertionError(f"converted playback job did not finish within {timeout:.1f}s") from exc
-            if exit_code != 0:
-                raise AssertionError(f"converted playback job failed with exit code {exit_code}")
-        if not manager.manifest_ready(media_id, 0, 0, duration_seconds, require_vod=True):
-            raise AssertionError("converted playback manifest is not reusable")
+    package = manager.package(
+        media_id,
+        source,
+        subtitle_sources=[{"path": str(subtitle), "language": "en", "label": "English"}],
+    )
+    conn.execute(
+        "UPDATE media SET hls_status = 'ready', hls_version = ?, hls_updated_at = ? WHERE id = ?",
+        (package["version"], app_module.utcnow(), media_id),
+    )
+    conn.commit()
+    optimized_before_playback = True
 
     test_settings = Settings(
         data_dir=tmp_path / "data",
@@ -432,9 +422,7 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
     max_wait = max_playback_wait_seconds(90.0 if source_is_external else 35.0)
 
     first = wait_for_playing_frames(browser, timeout=max_wait)
-    assert first["mode"] in {"Live HLS", "Converted"}
-    if playback_app["optimized_before_playback"]:
-        assert first["mode"] == "Converted"
+    assert first["mode"] in {"HLS", "HLS Audio"}
     assert first["waitSeconds"] <= max_wait
     assert any(track["mode"] == "showing" for track in first["subtitleTracks"])
 

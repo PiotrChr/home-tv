@@ -33,7 +33,9 @@ COVER_FILENAMES = {
     "album art",
 }
 MEDIA_LIST_FIELDS = {"genres", "tags", "collections", "countries", "directors", "writers", "actors"}
-MEDIA_JSON_FIELDS = {"external_ratings", "audio_tracks"}
+MEDIA_JSON_LIST_FIELDS = {"external_ratings", "audio_tracks", "subtitle_tracks"}
+MEDIA_JSON_OBJECT_FIELDS = {"media_probe", "processing_plan"}
+MEDIA_JSON_FIELDS = MEDIA_JSON_LIST_FIELDS | MEDIA_JSON_OBJECT_FIELDS
 TV_IDENTITY_FIELDS = {
     "show_title",
     "season_number",
@@ -61,6 +63,14 @@ MEDIA_OPTIONAL_COLUMNS = [
     "audience_rating",
     "external_ratings",
     "audio_tracks",
+    "subtitle_tracks",
+    "media_probe",
+    "processing_plan",
+    "source_fingerprint",
+    "hls_status",
+    "hls_version",
+    "hls_error",
+    "hls_updated_at",
     "playback_optimization_candidate",
     "playback_optimization_reason",
     "playback_optimized_at",
@@ -754,6 +764,41 @@ def audio_tracks_from_probe_streams(streams: list[dict[str, Any]]) -> list[dict[
     return tracks
 
 
+def subtitle_tracks_from_probe_streams(streams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    text_codecs = {"ass", "mov_text", "ssa", "subrip", "text", "webvtt"}
+    image_codecs = {"dvb_subtitle", "dvd_subtitle", "hdmv_pgs_subtitle", "pgssub", "xsub"}
+    tracks: list[dict[str, Any]] = []
+    for stream in streams:
+        if stream.get("codec_type") != "subtitle":
+            continue
+        tags = stream.get("tags") if isinstance(stream.get("tags"), dict) else {}
+        disposition = stream.get("disposition") if isinstance(stream.get("disposition"), dict) else {}
+        codec = str(stream.get("codec_name") or "unknown").lower()
+        kind = "text" if codec in text_codecs else "image" if codec in image_codecs else "unsupported"
+        title = tags.get("title") or tags.get("TITLE")
+        language = tags.get("language") or tags.get("LANGUAGE") or "und"
+        track = {
+            "index": len(tracks),
+            "stream_index": stream.get("index"),
+            "codec": codec,
+            "kind": kind,
+            "language": language,
+            "title": title,
+            "default": bool(disposition.get("default")),
+            "forced": bool(disposition.get("forced")),
+            "hearing_impaired": bool(disposition.get("hearing_impaired")),
+        }
+        label_parts = [
+            str(title or "").strip(),
+            str(language).upper() if language and str(language).lower() != "und" else "",
+            codec.upper() if codec else "",
+            "Forced" if track["forced"] else "",
+        ]
+        track["label"] = " · ".join(part for part in label_parts if part) or f"Subtitle {len(tracks) + 1}"
+        tracks.append({key: value for key, value in track.items() if value not in {None, ""}})
+    return tracks
+
+
 def playback_optimization_reason(item: dict[str, Any]) -> str | None:
     if item.get("kind") == "music":
         return None
@@ -943,6 +988,7 @@ def probe_media(path: Path) -> dict[str, Any]:
         "json",
         "-show_format",
         "-show_streams",
+        "-show_chapters",
         str(path),
     ]
     try:
@@ -955,7 +1001,12 @@ def probe_media(path: Path) -> dict[str, Any]:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return {}
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = {"media_probe": data, "hls_status": "pending", "hls_error": None}
+    try:
+        stat = path.stat()
+        result["source_fingerprint"] = f"{stat.st_size}:{stat.st_mtime_ns}"
+    except OSError:
+        pass
     fmt = data.get("format") or {}
     if fmt.get("duration"):
         try:
@@ -977,7 +1028,9 @@ def probe_media(path: Path) -> dict[str, Any]:
             pass
     streams = data.get("streams", [])
     if isinstance(streams, list):
-        result["audio_tracks"] = audio_tracks_from_probe_streams([stream for stream in streams if isinstance(stream, dict)])
+        normalized_streams = [stream for stream in streams if isinstance(stream, dict)]
+        result["audio_tracks"] = audio_tracks_from_probe_streams(normalized_streams)
+        result["subtitle_tracks"] = subtitle_tracks_from_probe_streams(normalized_streams)
     else:
         streams = []
     for stream in streams:
@@ -1010,7 +1063,19 @@ def encode_media_value(column: str, value: Any) -> Any:
 
 
 def decode_media_value(column: str, value: Any) -> Any:
-    if column in MEDIA_JSON_FIELDS:
+    if column in MEDIA_JSON_OBJECT_FIELDS:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, dict):
+            return value
+        if not isinstance(value, str):
+            return {}
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    if column in MEDIA_JSON_LIST_FIELDS:
         if value is None or value == "":
             return []
         if isinstance(value, (list, dict)):
@@ -1062,6 +1127,19 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     payload = sanitize_media_item(dict(item))
     apply_playback_optimization_fields(payload)
     clear_fields = set(payload.get("_clear_fields") or [])
+    payload.setdefault("hls_status", "pending")
+    if existing and payload.get("source_fingerprint"):
+        unchanged_source = str(existing["source_fingerprint"] or "") == str(payload["source_fingerprint"])
+        if unchanged_source:
+            for field in ["hls_status", "hls_version", "hls_error", "hls_updated_at", "processing_plan"]:
+                payload.pop(field, None)
+        else:
+            payload["hls_status"] = "pending"
+            payload["hls_version"] = None
+            payload["hls_error"] = None
+            payload["hls_updated_at"] = None
+            payload["processing_plan"] = None
+            clear_fields.update({"hls_version", "hls_error", "hls_updated_at", "processing_plan"})
     payload.setdefault("summary", None)
     payload.setdefault("label_dirty", 1)
     payload.setdefault("label_cleaned_at", None)

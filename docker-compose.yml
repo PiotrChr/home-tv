@@ -11,6 +11,8 @@ services:
       HOME_TV_MUSIC_DIR: "/data/music"
       HOME_TV_DOWNLOADS_DIR: "/downloads"
       HOME_TV_SUBTITLES_DIR: "/subtitles"
+      HOME_TV_PROBE_ON_SCAN: "true"
+      HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS: "true"
     volumes:
       - ./data:/data
       - ./sample/movies:/data/movies:ro
@@ -18,4 +20,3 @@ services:
       - ./sample/music:/data/music:ro
       - ./sample/downloads:/downloads
       - ./sample/subtitles:/subtitles
-

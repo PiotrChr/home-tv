@@ -44,7 +44,7 @@ class Settings:
     admin_users: str = os.getenv("HOME_TV_ADMIN_USERS", "")
     enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
     max_direct_download_gb: int = _int_env("HOME_TV_MAX_DIRECT_DOWNLOAD_GB", 80)
-    probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", False)
+    probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", True)
     generate_art: bool = _bool_env("HOME_TV_GENERATE_ART", True)
     opensubtitles_api_key: str = os.getenv("OPENSUBTITLES_API_KEY", "")
     opensubtitles_username: str = os.getenv("OPENSUBTITLES_USERNAME", "")
@@ -75,8 +75,9 @@ class Settings:
     ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
     playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 1)
     playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", _default_ffmpeg_threads())
-    playback_fast_remux_enabled: bool = _bool_env("HOME_TV_PLAYBACK_FAST_REMUX", True)
-    auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", False)
+    auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", True)
+    hls_x264_preset: str = os.getenv("HOME_TV_HLS_X264_PRESET", "veryfast")
+    hls_x264_crf: int = _int_env("HOME_TV_HLS_X264_CRF", 20)
 
     @property
     def db_path(self) -> Path:

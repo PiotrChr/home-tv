@@ -5,8 +5,10 @@ import base64
 import binascii
 import hashlib
 import inspect
+import itertools
 import json
 import mimetypes
+import queue
 import re
 import secrets
 import sqlite3
@@ -60,7 +62,6 @@ from .media import (
     upsert_subtitle,
     utcnow,
 )
-from .streaming import stream_file
 from .subtitles import SubtitleProviderManager, subtitle_body
 from .transcode import HlsManager
 
@@ -123,6 +124,12 @@ METADATA_CLEANUP_JOB_LOCK = threading.Lock()
 METADATA_CLEANUP_ACTIVE_STATUSES = {"queued", "running"}
 PLAYBACK_CONVERSION_JOBS: dict[int, dict[str, Any]] = {}
 PLAYBACK_CONVERSION_JOB_LOCK = threading.Lock()
+PLAYBACK_CONVERSION_QUEUE: queue.PriorityQueue[tuple[int, int, int, sqlite3.Row, str]] = queue.PriorityQueue()
+PLAYBACK_CONVERSION_QUEUE_SEQUENCE = itertools.count()
+PLAYBACK_CONVERSION_QUEUE_TOKENS: dict[int, str] = {}
+PLAYBACK_CONVERSION_QUEUE_PRIORITIES: dict[int, int] = {}
+PLAYBACK_CONVERSION_WORKERS: list[threading.Thread] = []
+PLAYBACK_CONVERSION_WORKER_LOCK = threading.Lock()
 BACKEND_EVENTS: deque[dict[str, Any]] = deque(maxlen=600)
 BACKEND_EVENT_LOCK = threading.Lock()
 BACKEND_EVENT_SEQUENCE = 0
@@ -298,6 +305,12 @@ def startup() -> None:
         repair_catalog_metadata(conn, settings)
         mark_duplicate_media(conn)
         conn.commit()
+    if settings.auto_queue_playback_conversions:
+        threading.Thread(
+            target=queue_playback_conversions_after_scan,
+            name="home-tv-hls-recovery",
+            daemon=True,
+        ).start()
 
 
 def api_token_hash(token: str) -> str:
@@ -5066,13 +5079,62 @@ def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3
         """
         SELECT *
           FROM media
-         WHERE kind != 'music'
-           AND duplicate_of_id IS NULL
-           AND playback_optimization_candidate = 1
+         WHERE duplicate_of_id IS NULL
          ORDER BY added_at DESC, id DESC
         """
     ).fetchall()
-    return [row for row in rows if not row["playback_optimized_at"] or not playback_conversion_ready(row)]
+    return [row for row in rows if not playback_conversion_ready(row)]
+
+
+def playback_conversion_queue_priority(source: str) -> int:
+    if source == "playback":
+        return 0
+    if source in {"manual", "manual_series"}:
+        return 5
+    return 20
+
+
+def playback_conversion_worker() -> None:
+    while True:
+        _priority, _sequence, media_id, row, token = PLAYBACK_CONVERSION_QUEUE.get()
+        try:
+            with PLAYBACK_CONVERSION_JOB_LOCK:
+                job = PLAYBACK_CONVERSION_JOBS.get(media_id)
+                if (
+                    not job
+                    or job.get("status") != "queued"
+                    or PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) != token
+                ):
+                    continue
+                job["status"] = "running"
+                job["detail"] = "Starting HLS packaging."
+                job["updated_at"] = utcnow()
+            try:
+                optimize_playback_row(row)
+            except Exception:
+                pass
+            finally:
+                with PLAYBACK_CONVERSION_JOB_LOCK:
+                    if PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) == token:
+                        PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
+                        PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+        finally:
+            PLAYBACK_CONVERSION_QUEUE.task_done()
+
+
+def ensure_playback_conversion_workers() -> None:
+    desired = max(1, int(settings.playback_conversion_workers or 1))
+    with PLAYBACK_CONVERSION_WORKER_LOCK:
+        PLAYBACK_CONVERSION_WORKERS[:] = [worker for worker in PLAYBACK_CONVERSION_WORKERS if worker.is_alive()]
+        while len(PLAYBACK_CONVERSION_WORKERS) < desired:
+            index = len(PLAYBACK_CONVERSION_WORKERS) + 1
+            worker = threading.Thread(
+                target=playback_conversion_worker,
+                name=f"home-tv-hls-worker-{index}",
+                daemon=True,
+            )
+            worker.start()
+            PLAYBACK_CONVERSION_WORKERS.append(worker)
 
 
 def queue_playback_conversion_rows(
@@ -5083,9 +5145,23 @@ def queue_playback_conversion_rows(
 ) -> int:
     if not rows:
         return 0
+    queued_rows: list[sqlite3.Row] = []
+    priority = playback_conversion_queue_priority(source)
     for row in rows:
         item = media_item_to_dict(row) or {}
         media_id = int(row["id"])
+        token = secrets.token_urlsafe(12)
+        with PLAYBACK_CONVERSION_JOB_LOCK:
+            existing_job = PLAYBACK_CONVERSION_JOBS.get(media_id)
+            if existing_job and existing_job.get("status") == "running":
+                continue
+            if existing_job and existing_job.get("status") == "queued":
+                existing_priority = PLAYBACK_CONVERSION_QUEUE_PRIORITIES.get(media_id, priority)
+                if existing_priority <= priority:
+                    continue
+            PLAYBACK_CONVERSION_QUEUE_TOKENS[media_id] = token
+            PLAYBACK_CONVERSION_QUEUE_PRIORITIES[media_id] = priority
+        queued_rows.append(row)
         audio_tracks = playback_conversion_audio_tracks(item)
         playback_conversion_job_update(
             media_id,
@@ -5106,21 +5182,18 @@ def queue_playback_conversion_rows(
             reason=item.get("playback_optimization_reason") or "",
             error="",
         )
+        PLAYBACK_CONVERSION_QUEUE.put((priority, next(PLAYBACK_CONVERSION_QUEUE_SEQUENCE), media_id, row, token))
+    if not queued_rows:
+        return 0
+    ensure_playback_conversion_workers()
     emit_backend_event(
         "playback_conversion",
-        "Queued playback conversions",
-        detail=f"{len(rows)} title{'s' if len(rows) != 1 else ''} queued from {source}.",
+        "Queued HLS packages",
+        detail=f"{len(queued_rows)} title{'s' if len(queued_rows) != 1 else ''} queued from {source}.",
         show_title=show_title,
-        data={"source": source, "total": len(rows)},
+        data={"source": source, "total": len(queued_rows)},
     )
-    thread = threading.Thread(
-        target=optimize_playback_rows,
-        args=(rows,),
-        name=f"home-tv-convert-{source}-{secrets.token_urlsafe(6)}",
-        daemon=True,
-    )
-    thread.start()
-    return len(rows)
+    return len(queued_rows)
 
 
 def queue_playback_conversions_after_scan() -> int:
@@ -6719,14 +6792,6 @@ def update_media_preference(
     return update_media_preference_value(conn, int(user["id"]), media_id, payload)
 
 
-@app.get("/api/media/{media_id}/stream")
-def stream_media(media_id: int, request: Request, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Media not found")
-    return stream_file(Path(row["path"]), request)
-
-
 @app.get("/api/media/{media_id}/download")
 def download_media(media_id: int, user: User, conn: Db) -> Response:
     row = conn.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
@@ -6911,149 +6976,85 @@ def start_hls(
     conn: Db,
     audio_track: int = Query(0, ge=0, le=64),
     start_seconds: int = Query(0, ge=0),
-) -> dict[str, Any]:
+) -> Any:
     row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     item = media_item_to_dict(row) or {}
     tracks = item.get("audio_tracks") or []
-    if not tracks:
-        updates = probe_media(Path(row["path"]))
-        tracks = updates.get("audio_tracks") or []
-        if "audio_tracks" in updates:
-            conn.execute(
-                "UPDATE media SET audio_tracks = ?, updated_at = ? WHERE id = ?",
-                (encode_media_value("audio_tracks", tracks), utcnow(), media_id),
-            )
-            conn.commit()
     if tracks and audio_track >= len(tracks):
         raise HTTPException(status_code=400, detail="Audio track not found")
-    if "updates" in locals() and updates:
-        candidate_item = {**item, **updates}
-        optimization_reason = playback_optimization_reason(candidate_item)
-        conn.execute(
-            """
-            UPDATE media
-               SET duration_seconds = COALESCE(?, duration_seconds),
-                   width = COALESCE(?, width),
-                   height = COALESCE(?, height),
-                   playback_optimization_candidate = ?,
-                   playback_optimization_reason = ?,
-                   playback_optimized_at = CASE WHEN ? = 1 THEN playback_optimized_at ELSE NULL END,
-                   updated_at = ?
-             WHERE id = ?
-            """,
-            (
-                updates.get("duration_seconds"),
-                updates.get("width"),
-                updates.get("height"),
-                1 if optimization_reason else 0,
-                optimization_reason,
-                1 if optimization_reason else 0,
-                utcnow(),
-                media_id,
-            ),
-        )
-        conn.commit()
-    optimized = False
-    if hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
-        start_seconds = 0
-        optimized = True
-        result = {
+    recoverable_pointer = hls.current_version(media_id) if item.get("hls_status") in {"processing", "validating", "ready"} else None
+    version = str(item.get("hls_version") or recoverable_pointer or "")
+    if version and hls.package_ready(media_id, version):
+        if item.get("hls_status") != "ready" or item.get("hls_version") != version:
+            conn.execute(
+                "UPDATE media SET hls_status = 'ready', hls_version = ?, hls_error = NULL, hls_updated_at = ?, updated_at = ? WHERE id = ?",
+                (version, utcnow(), utcnow(), media_id),
+            )
+            conn.commit()
+        return {
             "media_id": media_id,
             "audio_track": audio_track,
             "start_seconds": 0,
             "optimized": True,
             "status": "ready",
             "ready": True,
+            "version": version,
+            "manifest": f"{version}/master.m3u8",
         }
-    else:
-        result = hls.start(
-            media_id,
-            Path(row["path"]),
-            audio_track,
-            start_seconds,
-            expected_duration_seconds=row["duration_seconds"],
-        )
-        if not result.get("ready"):
-            result["ready"] = hls.wait_for_manifest(media_id, audio_track, start_seconds, seconds=12.0)
-        optimized = bool(result.get("optimized"))
-    result["manifest"] = hls_manifest_filename(audio_track, start_seconds, optimized=optimized)
-    return result
+
+    queue_playback_conversion_rows([row], source="playback")
+    return JSONResponse(
+        status_code=202,
+        content={
+            "media_id": media_id,
+            "audio_track": audio_track,
+            "start_seconds": 0,
+            "optimized": False,
+            "status": "processing",
+            "ready": False,
+            "manifest": None,
+        },
+        headers={"Retry-After": "1"},
+    )
 
 
-def hls_manifest_filename(audio_track: int, start_seconds: int = 0, optimized: bool = False) -> str:
-    audio_track = max(0, int(audio_track or 0))
-    start_seconds = max(0, int(start_seconds or 0))
-    parts: list[str] = []
-    if audio_track > 0:
-        parts.append(f"audio-{audio_track}")
-    if optimized:
-        parts.append("optimized")
-    if start_seconds > 0:
-        parts.append(f"from-{start_seconds}")
-    parts.append("index.m3u8")
-    return "/".join(parts)
-
-
-def parse_hls_filename(filename: str) -> tuple[int, int, bool, str]:
-    audio_track = 0
-    start_seconds = 0
-    optimized = False
-    remainder = filename
-    audio_match = re.match(r"^audio-(\d+)/(.*)$", remainder)
-    if audio_match:
-        audio_track = int(audio_match.group(1))
-        remainder = audio_match.group(2)
-    if remainder.startswith("optimized/"):
-        optimized = True
-        remainder = remainder.removeprefix("optimized/")
-    start_match = re.match(r"^from-(\d+)/(.*)$", remainder)
-    if start_match:
-        start_seconds = int(start_match.group(1))
-        remainder = start_match.group(2)
-    return audio_track, start_seconds, optimized, remainder
-
-
-@app.get("/api/media/{media_id}/hls/{filename:path}")
-def hls_asset(media_id: int, filename: str, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
+def _hls_asset_response(media_id: int, version: str, filename: str, conn: sqlite3.Connection) -> Response:
+    row = conn.execute("SELECT 1 FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
-    audio_track, start_seconds, optimized, asset_filename = parse_hls_filename(filename)
-    if optimized:
-        root = hls.job_dir(media_id, audio_track, start_seconds, vod=True).resolve()
-    else:
-        root = hls.job_dir(media_id, audio_track, start_seconds).resolve()
-    target = (root / asset_filename).resolve()
     try:
-        target.relative_to(root)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid HLS path")
-    if asset_filename == "index.m3u8" and not target.exists() and not optimized:
-        hls.start(
-            media_id,
-            Path(row["path"]),
-            audio_track,
-            start_seconds,
-            expected_duration_seconds=row["duration_seconds"],
-        )
-        hls.wait_for_manifest(media_id, audio_track, start_seconds)
-    if not target.exists():
-        hls.wait_for_asset(target, seconds=12.0 if asset_filename != "index.m3u8" else 5.0)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="HLS asset not ready")
+        target = hls.asset_path(media_id, version, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="HLS asset not found")
     if target.suffix == ".m3u8":
         media_type = "application/vnd.apple.mpegurl"
-    elif target.suffix == ".ts":
-        media_type = "video/mp2t"
     elif target.suffix == ".m4s":
         media_type = "video/iso.segment"
     elif target.suffix == ".mp4":
         media_type = "video/mp4"
+    elif target.suffix == ".vtt":
+        media_type = "text/vtt"
     else:
         media_type = "application/octet-stream"
-    return FileResponse(target, media_type=media_type)
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/api/media/{media_id}/hls/{version}/{filename:path}")
+def hls_asset(media_id: int, version: str, filename: str, user: User, conn: Db) -> Response:
+    return _hls_asset_response(media_id, version, filename, conn)
+
+
+@app.head("/api/media/{media_id}/hls/{version}/{filename:path}")
+def head_hls_asset(media_id: int, version: str, filename: str, user: User, conn: Db) -> Response:
+    return _hls_asset_response(media_id, version, filename, conn)
 
 
 def optimization_audio_track(item: dict[str, Any]) -> int:
@@ -7090,11 +7091,9 @@ def playback_conversion_audio_tracks(item: dict[str, Any]) -> list[int]:
 def playback_conversion_ready(row: sqlite3.Row | dict[str, Any]) -> bool:
     item = media_item_to_dict(row) or {}
     media_id = int(item["id"])
-    duration = item.get("duration_seconds")
-    return all(
-        hls.manifest_ready(media_id, audio_track, 0, duration, require_vod=True)
-        for audio_track in playback_conversion_audio_tracks(item)
-    )
+    recoverable_pointer = hls.current_version(media_id) if item.get("hls_status") in {"processing", "validating", "ready"} else None
+    version = str(item.get("hls_version") or recoverable_pointer or "")
+    return bool(version and hls.package_ready(media_id, version))
 
 
 def mark_media_playback_optimization_complete(
@@ -7103,18 +7102,23 @@ def mark_media_playback_optimization_complete(
     expected_duration_seconds: float | None,
     conn: sqlite3.Connection | None = None,
 ) -> None:
-    audio_tracks = audio_track if isinstance(audio_track, list) else [audio_track]
-    if not all(hls.manifest_ready(media_id, track, 0, expected_duration_seconds, require_vod=True) for track in audio_tracks):
+    version = hls.current_version(media_id)
+    if not version or not hls.package_ready(media_id, version):
         return
+    values = (utcnow(), version, utcnow(), utcnow(), media_id)
     if conn is not None:
         conn.execute(
             """
             UPDATE media
                SET playback_optimized_at = ?,
+                   hls_status = 'ready',
+                   hls_version = ?,
+                   hls_error = NULL,
+                   hls_updated_at = ?,
                    updated_at = ?
              WHERE id = ?
             """,
-            (utcnow(), utcnow(), media_id),
+            values,
         )
         conn.commit()
         return
@@ -7123,277 +7127,230 @@ def mark_media_playback_optimization_complete(
             """
             UPDATE media
                SET playback_optimized_at = ?,
+                   hls_status = 'ready',
+                   hls_version = ?,
+                   hls_error = NULL,
+                   hls_updated_at = ?,
                    updated_at = ?
              WHERE id = ?
             """,
-            (utcnow(), utcnow(), media_id),
+            values,
         )
         live_conn.commit()
 
 
-def wait_for_playback_optimization(
-    media_id: int,
-    audio_track: int,
-    expected_duration_seconds: float | None,
-    progress_callback: Callable[[], None] | None = None,
-) -> bool:
-    proc = hls.processes.get(hls.process_key(media_id, audio_track, 0, vod=True))
-    if proc and proc.poll() is None:
-        while proc.poll() is None:
-            if progress_callback:
-                progress_callback()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                continue
-            except Exception:
-                return False
-    if progress_callback:
-        progress_callback()
-    return hls.manifest_ready(media_id, audio_track, 0, expected_duration_seconds, require_vod=True)
+def _hls_subtitle_sources(media_id: int) -> list[dict[str, Any]]:
+    try:
+        with connect(settings.db_path) as conn:
+            rows = conn.execute(
+                "SELECT path, language, label, format FROM subtitles WHERE media_id = ? ORDER BY language, id",
+                (media_id,),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [row_to_dict(row) for row in rows]
 
 
-def watch_playback_optimization(media_id: int, audio_track: int, expected_duration_seconds: float | None) -> None:
-    if not wait_for_playback_optimization(media_id, audio_track, expected_duration_seconds):
+def _persist_hls_state(media_id: int, **updates: Any) -> None:
+    allowed = {
+        "hls_status",
+        "hls_version",
+        "hls_error",
+        "hls_updated_at",
+        "media_probe",
+        "processing_plan",
+        "audio_tracks",
+        "subtitle_tracks",
+        "duration_seconds",
+        "width",
+        "height",
+        "playback_optimized_at",
+    }
+    values = {key: value for key, value in updates.items() if key in allowed}
+    if not values:
         return
-    mark_media_playback_optimization_complete(media_id, audio_track, expected_duration_seconds)
+    for field in ["media_probe", "processing_plan", "audio_tracks", "subtitle_tracks"]:
+        if field in values:
+            values[field] = encode_media_value(field, values[field])
+    assignments = [f"{field} = ?" for field in values]
+    try:
+        with connect(settings.db_path) as conn:
+            conn.execute(
+                f"UPDATE media SET {', '.join(assignments)}, updated_at = ? WHERE id = ?",
+                [*values.values(), utcnow(), media_id],
+            )
+            conn.commit()
+    except sqlite3.Error:
+        return
 
 
 def optimize_playback_row(row: sqlite3.Row) -> None:
     item = media_item_to_dict(row) or {}
-    audio_tracks = playback_conversion_audio_tracks(item)
     media_id = int(row["id"])
     title = playback_conversion_title(item)
     show_title = item.get("show_title")
+    source = Path(str(row["path"]))
     try:
         playback_conversion_job_update(
             media_id,
             status="running",
             title=title,
             show_title=show_title,
-            detail="Starting playback conversion.",
+            detail="Probing media and planning the HLS package.",
             current=0,
-            total=len(audio_tracks),
+            total=1,
             track_current=None,
-            track_total=len(audio_tracks),
-            percent=None,
+            track_total=None,
+            percent=0.0,
             seconds=None,
             eta_seconds=None,
             estimated_completion_at=None,
-            audio_tracks=audio_tracks,
+            audio_tracks=playback_conversion_audio_tracks(item),
             error="",
         )
-        emit_backend_event(
-            "playback_conversion",
-            "Playback conversion started",
-            detail=title,
-            media_id=media_id,
-            show_title=show_title,
-            data={"audio_tracks": audio_tracks},
+        _persist_hls_state(media_id, hls_status="probing", hls_error=None, hls_updated_at=utcnow())
+        source_probe = item.get("media_probe") if isinstance(item.get("media_probe"), dict) else None
+        if not source_probe:
+            source_probe = hls.probe_source(source)
+        subtitle_sources = _hls_subtitle_sources(media_id)
+        plan = hls.build_plan(source, source_probe, subtitle_sources=subtitle_sources)
+        hls_plan = plan["hls"]
+        audio_tracks = [
+            {
+                "index": track.get("index"),
+                "stream_index": track.get("source_index"),
+                "codec": track.get("codec"),
+                "language": track.get("language"),
+                "title": track.get("title"),
+                "channels": track.get("channels"),
+                "channel_layout": track.get("channel_layout"),
+                "default": track.get("default"),
+                "label": " · ".join(
+                    part
+                    for part in [
+                        str(track.get("title") or "").strip(),
+                        str(track.get("language") or "").upper() if track.get("language") != "und" else "",
+                        str(track.get("codec") or "").upper(),
+                        f"{track.get('channels')}ch" if track.get("channels") else "",
+                    ]
+                    if part
+                ),
+            }
+            for track in hls_plan.get("audio", [])
+        ]
+        subtitle_tracks = [
+            {
+                "index": track.get("index"),
+                "stream_index": track.get("source_index"),
+                "codec": track.get("codec"),
+                "kind": track.get("kind"),
+                "language": track.get("language"),
+                "title": track.get("title"),
+                "default": track.get("default"),
+                "forced": track.get("forced"),
+                "hearing_impaired": track.get("hearing_impaired"),
+            }
+            for track in hls_plan.get("subtitles", [])
+            if not track.get("sidecar")
+        ]
+        video = hls_plan.get("video") or {}
+        _persist_hls_state(
+            media_id,
+            hls_status="processing",
+            hls_error=None,
+            hls_updated_at=utcnow(),
+            media_probe=source_probe,
+            processing_plan=plan,
+            audio_tracks=audio_tracks,
+            subtitle_tracks=subtitle_tracks,
+            duration_seconds=plan["source"].get("duration_seconds"),
+            width=video.get("width"),
+            height=video.get("height"),
         )
-        completed = 0
-        for audio_track in audio_tracks:
-            track_number = completed + 1
-            track_total = len(audio_tracks)
-            last_progress_event: dict[str, Any] = {"at": 0.0, "bucket": None}
-            track_started_at = time.monotonic()
 
-            def report_track_progress(force: bool = False) -> None:
-                progress = hls.conversion_progress(
-                    media_id,
-                    audio_track,
-                    0,
-                    row["duration_seconds"],
-                    vod=True,
-                )
-                percent = progress.get("percent")
-                seconds = progress.get("seconds")
-                percent_number = float(percent) if isinstance(percent, int | float) else None
-                seconds_number = float(seconds) if isinstance(seconds, int | float) else None
-                now = time.monotonic()
-                eta_seconds = playback_conversion_eta_seconds(
-                    track_started_at=track_started_at,
-                    now=now,
-                    expected_duration_seconds=row["duration_seconds"],
-                    converted_seconds=seconds_number,
-                    track_number=track_number,
-                    track_total=track_total,
-                )
-                estimated_completion_at = playback_conversion_estimated_completion_at(eta_seconds)
-                eta_label = playback_conversion_eta_label(eta_seconds)
-                percent_text = f"{percent_number:.0f}%" if percent_number is not None else "working"
-                detail = f"Converting audio track {track_number}/{track_total} · {percent_text}"
-                if eta_label:
-                    detail = f"{detail} · ETA {eta_label}"
-                playback_conversion_job_update(
-                    media_id,
-                    status="running",
-                    detail=detail,
-                    current=completed,
-                    total=track_total,
-                    track_current=track_number,
-                    track_total=track_total,
-                    percent=percent_number,
-                    seconds=seconds_number,
-                    eta_seconds=eta_seconds,
-                    estimated_completion_at=estimated_completion_at,
-                    error="",
-                )
-                bucket = int(percent_number // 5) if percent_number is not None else None
-                should_emit = (
-                    force
-                    or (bucket is not None and bucket != last_progress_event.get("bucket"))
-                    or (bucket is None and now - float(last_progress_event.get("at") or 0) >= 30)
-                )
-                if not should_emit:
-                    return
-                last_progress_event["at"] = now
-                last_progress_event["bucket"] = bucket
-                emit_backend_event(
-                    "playback_conversion",
-                    "Playback conversion progress",
-                    detail=f"{title}: {detail}",
-                    media_id=media_id,
-                    show_title=show_title,
-                    data={
-                        "audio_track": audio_track,
-                        "track": track_number,
-                        "tracks": track_total,
-                        "percent": percent_number,
-                        "seconds": seconds_number,
-                        "eta_seconds": eta_seconds,
-                        "estimated_completion_at": estimated_completion_at,
-                        "duration_seconds": row["duration_seconds"],
-                    },
-                )
-
+        def report(stage: str, current: int, total: int) -> None:
+            percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
+            label = {
+                "processing": "Building HLS package.",
+                "video": "Video rendition packaged.",
+                "audio": "Audio rendition packaged.",
+                "subtitles": "Subtitle rendition packaged.",
+                "ready": "Validating and publishing HLS package.",
+            }.get(stage, "Building HLS package.")
             playback_conversion_job_update(
                 media_id,
                 status="running",
-                detail=f"Converting audio track {track_number}/{track_total}.",
-                current=completed,
-                total=track_total,
-                track_current=track_number,
-                track_total=track_total,
-                percent=None,
-                seconds=None,
-                eta_seconds=None,
-                estimated_completion_at=None,
+                detail=f"{label} {current}/{total}",
+                current=current,
+                total=total,
+                percent=percent,
+                error="",
             )
-            result = hls.start(
-                media_id,
-                Path(row["path"]),
-                audio_track,
-                0,
-                expected_duration_seconds=row["duration_seconds"],
-                vod=True,
-            )
-            if result.get("status") != "ready":
-                report_track_progress(force=True)
-                wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"], report_track_progress)
-                if result.get("mode") == "fast_remux" and not hls.manifest_ready(
-                    media_id,
-                    audio_track,
-                    0,
-                    row["duration_seconds"],
-                    require_vod=True,
-                ):
-                    detail = f"Fast remux failed for audio track {track_number}/{track_total}; retrying full transcode."
-                    playback_conversion_job_update(
-                        media_id,
-                        status="running",
-                        detail=detail,
-                        current=completed,
-                        total=track_total,
-                        track_current=track_number,
-                        track_total=track_total,
-                        percent=None,
-                        seconds=None,
-                        eta_seconds=None,
-                        estimated_completion_at=None,
-                        error="",
-                    )
-                    emit_backend_event(
-                        "playback_conversion",
-                        "Playback conversion retrying full transcode",
-                        level="warning",
-                        detail=f"{title}: {detail}",
-                        media_id=media_id,
-                        show_title=show_title,
-                        data={"audio_track": audio_track, "track": track_number, "tracks": track_total},
-                    )
-                    track_started_at = time.monotonic()
-                    result = hls.start(
-                        media_id,
-                        Path(row["path"]),
-                        audio_track,
-                        0,
-                        expected_duration_seconds=row["duration_seconds"],
-                        vod=True,
-                        force_transcode=True,
-                    )
-                    if result.get("status") != "ready":
-                        report_track_progress(force=True)
-                        wait_for_playback_optimization(media_id, audio_track, row["duration_seconds"], report_track_progress)
-            if not hls.manifest_ready(media_id, audio_track, 0, row["duration_seconds"], require_vod=True):
-                raise RuntimeError(f"Optimized HLS manifest was not created for audio track {audio_track}")
-            completed += 1
-            playback_conversion_job_update(
-                media_id,
-                status="running",
-                detail=f"Converted audio track {completed}/{len(audio_tracks)}.",
-                current=completed,
-                total=len(audio_tracks),
-                track_current=completed,
-                track_total=len(audio_tracks),
-                percent=100.0,
-                seconds=row["duration_seconds"],
-                eta_seconds=None,
-                estimated_completion_at=None,
-            )
-        mark_media_playback_optimization_complete(media_id, audio_tracks, row["duration_seconds"])
+
+        result = hls.package(
+            media_id,
+            source,
+            probe=source_probe,
+            plan=plan,
+            subtitle_sources=subtitle_sources,
+            progress=report,
+        )
+        version = str(result["version"])
+        now = utcnow()
+        _persist_hls_state(
+            media_id,
+            hls_status="ready",
+            hls_version=version,
+            hls_error=None,
+            hls_updated_at=now,
+            playback_optimized_at=now,
+            processing_plan=plan,
+        )
         playback_conversion_job_update(
             media_id,
             status="ready",
-            detail="Browser-safe playback is ready.",
-            current=len(audio_tracks),
-            total=len(audio_tracks),
-            track_current=len(audio_tracks),
-            track_total=len(audio_tracks),
+            detail="HLS playback is ready.",
+            current=1,
+            total=1,
+            track_current=None,
+            track_total=None,
             percent=100.0,
-            seconds=row["duration_seconds"],
+            seconds=plan["source"].get("duration_seconds"),
             eta_seconds=0.0,
-            estimated_completion_at=utcnow(),
+            estimated_completion_at=now,
             error="",
+            version=version,
+            manifest=f"{version}/master.m3u8",
+            warnings=plan.get("warnings") or [],
         )
         emit_backend_event(
             "playback_conversion",
-            "Playback conversion complete",
-            detail=title,
+            "HLS package published",
+            detail=f"{title}: {version}",
             media_id=media_id,
             show_title=show_title,
-            data={"audio_tracks": audio_tracks},
+            data={"version": version, "warnings": plan.get("warnings") or []},
         )
     except Exception as exc:  # noqa: BLE001
+        _persist_hls_state(media_id, hls_status="failed", hls_error=str(exc), hls_updated_at=utcnow())
         playback_conversion_job_update(
             media_id,
             status="error",
-            detail="Playback conversion failed.",
+            detail="HLS packaging failed.",
             error=str(exc),
             current=None,
-            total=len(audio_tracks),
+            total=1,
             percent=None,
             eta_seconds=None,
             estimated_completion_at=None,
         )
         emit_backend_event(
             "playback_conversion",
-            "Playback conversion failed",
+            "HLS packaging failed",
             level="error",
             detail=f"{title}: {exc}",
             media_id=media_id,
             show_title=show_title,
-            data={"audio_tracks": audio_tracks},
         )
         raise
 
@@ -7425,9 +7382,7 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     item = media_item_to_dict(row) or {}
-    if item.get("kind") == "music":
-        raise HTTPException(status_code=400, detail="Music tracks do not need playback optimization")
-    if not item.get("audio_tracks") or item.get("duration_seconds") is None:
+    if not item.get("media_probe") or item.get("duration_seconds") is None:
         updates = probe_media(Path(item["path"]))
         if updates:
             item.update(updates)
@@ -7439,6 +7394,11 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
                        width = COALESCE(?, width),
                        height = COALESCE(?, height),
                        audio_tracks = COALESCE(?, audio_tracks),
+                       subtitle_tracks = COALESCE(?, subtitle_tracks),
+                       media_probe = COALESCE(?, media_probe),
+                       source_fingerprint = COALESCE(?, source_fingerprint),
+                       hls_status = 'pending',
+                       hls_error = NULL,
                        playback_optimization_candidate = ?,
                        playback_optimization_reason = ?,
                        updated_at = ?
@@ -7449,6 +7409,9 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
                     updates.get("width"),
                     updates.get("height"),
                     encode_media_value("audio_tracks", updates.get("audio_tracks")) if "audio_tracks" in updates else None,
+                    encode_media_value("subtitle_tracks", updates.get("subtitle_tracks")) if "subtitle_tracks" in updates else None,
+                    encode_media_value("media_probe", updates.get("media_probe")) if "media_probe" in updates else None,
+                    updates.get("source_fingerprint"),
                     1 if reason else 0,
                     reason,
                     utcnow(),
@@ -7459,8 +7422,7 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
             row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
             item = media_item_to_dict(row) or {}
     reason = playback_optimization_reason(item)
-    if not reason:
-        raise HTTPException(status_code=400, detail="This title is not flagged for playback optimization")
+    reason = reason or "HLS packaging is required for playback"
     audio_tracks = playback_conversion_audio_tracks(item)
     if playback_conversion_ready(row):
         mark_media_playback_optimization_complete(media_id, audio_tracks, item.get("duration_seconds"), conn)
@@ -7490,7 +7452,9 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
         "media_id": media_id,
         "reason": reason,
         "audio_tracks": len(audio_tracks),
-        "manifest": hls_manifest_filename(optimization_audio_track(item), 0, optimized=True),
+        "manifest": (
+            f"{hls.current_version(media_id)}/master.m3u8" if hls.current_version(media_id) else None
+        ),
     }
 
 
@@ -7548,7 +7512,7 @@ def post_download(
     background: BackgroundTasks,
     user: User,
     conn: Db,
-) -> dict[str, Any]:
+    ) -> Any:
     require_admin(user)
     if not settings.enable_direct_downloads:
         raise HTTPException(status_code=403, detail="Direct imports are disabled")
