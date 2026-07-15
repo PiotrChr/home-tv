@@ -64,7 +64,7 @@ from .media import (
     utcnow,
 )
 from .subtitles import SubtitleProviderManager, subtitle_body
-from .transcode import HlsManager
+from .transcode import HLS_IMAGE_SUBTITLE_CODECS, HLS_TEXT_SUBTITLE_CODECS, HlsManager
 
 
 SESSION_COOKIE = "home_tv_session"
@@ -6999,12 +6999,54 @@ def _generate_art(source: Path, destination: Path, duration_seconds: Any = None)
         destination.unlink(missing_ok=True)
 
 
+def embedded_subtitle_items(row: sqlite3.Row | dict[str, Any] | None) -> list[dict[str, Any]]:
+    media = media_item_to_dict(row) or {}
+    tracks = media.get("subtitle_tracks") if isinstance(media.get("subtitle_tracks"), list) else []
+    items: list[dict[str, Any]] = []
+    hls_track_index = 0
+    for fallback_index, value in enumerate(tracks):
+        if not isinstance(value, dict):
+            continue
+        track = dict(value)
+        try:
+            track_index = max(0, int(track.get("index", fallback_index)))
+        except (TypeError, ValueError):
+            track_index = fallback_index
+        codec = str(track.get("codec") or "unknown").strip().lower()
+        inferred_kind = (
+            "text"
+            if codec in HLS_TEXT_SUBTITLE_CODECS
+            else "image"
+            if codec in HLS_IMAGE_SUBTITLE_CODECS
+            else "unsupported"
+        )
+        kind = inferred_kind
+        playable = kind == "text"
+        item = {
+            **track,
+            "id": f"embedded:{track_index}",
+            "index": track_index,
+            "codec": codec,
+            "format": codec,
+            "kind": kind,
+            "source": "embedded",
+            "embedded": True,
+            "playable": playable,
+            "hls_track_index": hls_track_index if playable else None,
+        }
+        if playable:
+            hls_track_index += 1
+        items.append(item)
+    return items
+
+
 @app.get("/api/media/{media_id}/subtitles")
 def list_subtitles(media_id: int, user: User, conn: Db) -> dict[str, Any]:
+    media = conn.execute("SELECT subtitle_tracks FROM media WHERE id = ?", (media_id,)).fetchone()
     rows = conn.execute(
         "SELECT * FROM subtitles WHERE media_id = ? ORDER BY language, label", (media_id,)
     ).fetchall()
-    return {"items": rows_to_dicts(rows)}
+    return {"items": rows_to_dicts(rows), "embedded_items": embedded_subtitle_items(media)}
 
 
 @app.get("/api/media/{media_id}/subtitles/{subtitle_id}/content")

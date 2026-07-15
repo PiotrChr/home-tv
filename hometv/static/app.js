@@ -104,6 +104,7 @@ const state = {
   playerStageHover: false,
   playerStageClickTimer: null,
   selectedSubtitleId: null,
+  subtitlesEnabled: false,
   musicQueueSearchQuery: "",
   musicQueueSearchResults: [],
   musicQueueSearchStatus: "",
@@ -319,6 +320,12 @@ const UI_TRANSLATIONS = {
   "Audio track": { pl: "Ścieżka audio", de: "Audiospur", fr: "Piste audio", it: "Traccia audio", es: "Pista de audio", zh: "音轨", ja: "音声トラック" },
   "Subtitles": { pl: "Napisy", de: "Untertitel", fr: "Sous-titres", it: "Sottotitoli", es: "Subtítulos", zh: "字幕", ja: "字幕" },
   "No subtitle selected": { pl: "Nie wybrano napisów", de: "Keine Untertitel ausgewählt", fr: "Aucun sous-titre sélectionné", it: "Nessun sottotitolo selezionato", es: "Sin subtítulos seleccionados", zh: "未选择字幕", ja: "字幕未選択" },
+  "Embedded": { pl: "Wbudowane", de: "Eingebettet", fr: "Intégrés", it: "Incorporati", es: "Integrados", zh: "内嵌", ja: "埋め込み" },
+  "No embedded subtitles": { pl: "Brak wbudowanych napisów", de: "Keine eingebetteten Untertitel", fr: "Aucun sous-titre intégré", it: "Nessun sottotitolo incorporato", es: "No hay subtítulos integrados", zh: "没有内嵌字幕", ja: "埋め込み字幕はありません" },
+  "No downloaded subtitles": { pl: "Brak pobranych napisów", de: "Keine heruntergeladenen Untertitel", fr: "Aucun sous-titre téléchargé", it: "Nessun sottotitolo scaricato", es: "No hay subtítulos descargados", zh: "没有已下载字幕", ja: "ダウンロード済み字幕はありません" },
+  "Subtitles off": { pl: "Napisy wyłączone", de: "Untertitel aus", fr: "Sous-titres désactivés", it: "Sottotitoli disattivati", es: "Subtítulos desactivados", zh: "字幕已关闭", ja: "字幕オフ" },
+  "Turn subtitles on": { pl: "Włącz napisy", de: "Untertitel einschalten", fr: "Activer les sous-titres", it: "Attiva sottotitoli", es: "Activar subtítulos", zh: "开启字幕", ja: "字幕をオン" },
+  "Turn subtitles off": { pl: "Wyłącz napisy", de: "Untertitel ausschalten", fr: "Désactiver les sous-titres", it: "Disattiva sottotitoli", es: "Desactivar subtítulos", zh: "关闭字幕", ja: "字幕をオフ" },
   "Downloaded": { pl: "Pobrane", de: "Heruntergeladen", fr: "Téléchargés", it: "Scaricati", es: "Descargados", zh: "已下载", ja: "ダウンロード済み" },
   "Find subtitles": { pl: "Znajdź napisy", de: "Untertitel suchen", fr: "Trouver des sous-titres", it: "Trova sottotitoli", es: "Buscar subtítulos", zh: "查找字幕", ja: "字幕を検索" },
   "Languages": { pl: "Języki", de: "Sprachen", fr: "Langues", it: "Lingue", es: "Idiomas", zh: "语言", ja: "言語" },
@@ -1484,6 +1491,7 @@ function bindEvents() {
   el("bar-forward").addEventListener("click", () => seekRelative(30));
   el("bar-next-item").addEventListener("click", () => playNextPlaybackItem());
   el("bar-stop").addEventListener("click", closePlayer);
+  el("bar-subtitles").addEventListener("click", toggleSubtitles);
   el("bar-fullscreen").addEventListener("click", togglePlayerFullscreen);
   el("bar-volume").addEventListener("input", (event) => setPlayerVolume(Number(event.target.value)));
   el("bar-seek").addEventListener("input", handleSeekInput);
@@ -6888,6 +6896,7 @@ async function openPlayer(id, options = {}) {
   state.startFreshPlayback = Boolean(options.startFresh);
   state.playerStageHover = false;
   state.selectedSubtitleId = null;
+  state.subtitlesEnabled = false;
   state.selectedAudioTrackIndex = defaultAudioTrackIndex(item);
   state.playbackMode = "hls";
   clearPlayerStageClickTimer();
@@ -7126,8 +7135,10 @@ async function startHlsPlayback(options = {}) {
       }
     };
     state.hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, selectAudioTrack);
+    state.hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => syncSubtitleTrackModes(player));
     state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
       selectAudioTrack();
+      syncSubtitleTrackModes(player);
       if (position > 0) {
         try {
           player.currentTime = position;
@@ -7144,6 +7155,7 @@ async function startHlsPlayback(options = {}) {
     player.src = manifest;
     player.addEventListener("loadedmetadata", () => {
       applyNativeAudioTrack(player);
+      syncSubtitleTrackModes(player);
       if (position > 0) {
         try {
           player.currentTime = position;
@@ -7694,7 +7706,10 @@ function updateFullscreenButton() {
 function toggleSubtitleTools(visible) {
   const sidebar = el("subtitle-sidebar");
   if (sidebar) sidebar.classList.toggle("hidden", !visible);
+  const toggle = el("bar-subtitles");
+  if (toggle) toggle.classList.toggle("hidden", !visible);
   if (!visible) closeSubtitleDialog();
+  updateSubtitleToggleButton();
 }
 
 function isSubtitleDialogOpen() {
@@ -7938,56 +7953,77 @@ function destroyHls() {
 
 async function renderSubtitles() {
   if (state.selected?.kind === "music") {
+    el("embedded-subtitle-list").innerHTML = "";
     el("subtitle-list").innerHTML = "";
     el("subtitle-results").innerHTML = "";
     el("subtitle-search-state").textContent = "";
     state.selectedSubtitleId = null;
+    state.subtitlesEnabled = false;
     updateSubtitleSidebar();
+    updateSubtitleToggleButton();
     return;
   }
   const data = await api(`/api/media/${state.selected.id}/subtitles`);
-  state.selected.subtitles = data.items;
-  const list = el("subtitle-list");
+  state.selected.subtitles = Array.isArray(data.items) ? data.items : [];
+  state.selected.embeddedSubtitles = Array.isArray(data.embedded_items) ? data.embedded_items : [];
+  const subtitles = allSubtitles();
+  if (!subtitleExists(state.selectedSubtitleId, subtitles) || !subtitleIsPlayable(currentSubtitle())) {
+    state.selectedSubtitleId = defaultSubtitleId(subtitles);
+    state.subtitlesEnabled = Boolean(state.selectedSubtitleId);
+  }
+  renderSubtitleList(el("embedded-subtitle-list"), embeddedSubtitles(), "No embedded subtitles");
+  renderSubtitleList(el("subtitle-list"), downloadedSubtitles(), "No downloaded subtitles");
+  updateSubtitleSelectionUi();
+}
+
+function renderSubtitleList(list, subtitles, emptyLabel) {
   list.innerHTML = "";
-  if (!data.items.length) {
-    state.selectedSubtitleId = null;
-    list.innerHTML = '<div class="subtitle-row muted-row"><span>No local subtitles</span></div>';
-    updateSubtitleSidebar();
+  if (!subtitles.length) {
+    list.innerHTML = `<div class="subtitle-row muted-row"><span>${escapeHtml(emptyLabel)}</span></div>`;
     return;
   }
-  if (!subtitleExists(state.selectedSubtitleId, data.items)) {
-    state.selectedSubtitleId = defaultSubtitleId(data.items);
-  }
-  for (const subtitle of data.items) {
-    const active = String(subtitle.id) === String(state.selectedSubtitleId);
+  for (const subtitle of subtitles) {
+    const selected = String(subtitle.id) === String(state.selectedSubtitleId || "");
+    const active = selected && state.subtitlesEnabled;
+    const playable = subtitleIsPlayable(subtitle);
     const row = document.createElement("div");
-    row.className = `subtitle-row ${active ? "active" : ""}`;
+    row.className = `subtitle-row ${active ? "active" : ""} ${playable ? "" : "unavailable"}`;
     row.dataset.subtitleId = String(subtitle.id);
     const title = subtitleDisplayTitle(subtitle);
     const meta = subtitleMetaParts(subtitle);
+    const status = active ? "Selected" : selected ? "Off" : playable ? "" : "Unavailable";
+    const buttonTitle = active ? "Selected subtitle" : playable ? "Use subtitle" : "Subtitle unavailable";
     row.innerHTML = `
       <div>
         <strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
         <small>
           ${meta.map((part) => `<span>${escapeHtml(part)}</span>`).join("")}
-          <span class="subtitle-status">${active ? "Selected" : ""}</span>
+          <span class="subtitle-status">${status}</span>
         </small>
       </div>
-      <button type="button" class="icon-button" title="${active ? "Selected subtitle" : "Use subtitle"}" aria-label="${active ? "Selected subtitle" : "Use subtitle"}">
-        <i data-lucide="${active ? "check" : "captions"}"></i>
+      <button type="button" class="icon-button" title="${buttonTitle}" aria-label="${buttonTitle}" ${playable ? "" : "disabled"}>
+        <i data-lucide="${active ? "check" : playable ? "captions" : "captions-off"}"></i>
       </button>
     `;
-    row.querySelector("button").addEventListener("click", () => {
-      selectSubtitle(subtitle.id);
-    });
+    if (playable) row.querySelector("button").addEventListener("click", () => selectSubtitle(subtitle.id));
     list.appendChild(row);
   }
-  updateSubtitleSidebar();
-  icons();
+}
+
+function embeddedSubtitles() {
+  return Array.isArray(state.selected?.embeddedSubtitles) ? state.selected.embeddedSubtitles : [];
+}
+
+function downloadedSubtitles() {
+  return Array.isArray(state.selected?.subtitles) ? state.selected.subtitles : [];
+}
+
+function allSubtitles() {
+  return [...embeddedSubtitles(), ...downloadedSubtitles()];
 }
 
 function currentSubtitle() {
-  const subtitles = state.selected?.subtitles || [];
+  const subtitles = allSubtitles();
   return subtitles.find((subtitle) => String(subtitle.id) === String(state.selectedSubtitleId || "")) || null;
 }
 
@@ -8002,6 +8038,8 @@ function escapeRegExp(value) {
 
 function subtitleDisplayTitle(subtitle) {
   const label = String(subtitle?.label || "").trim();
+  const title = String(subtitle?.title || "").trim();
+  if (subtitle?.embedded && (title || label)) return title || label;
   const source = String(subtitle?.source || "").trim();
   const language = String(subtitle?.language || "").trim();
   const languagePattern = language ? escapeRegExp(language) : "[a-z]{2,3}";
@@ -8026,12 +8064,23 @@ function subtitleDisplayTitle(subtitle) {
 function subtitleSourceLabel(source) {
   const value = String(source || "").trim();
   if (!value) return "Local";
+  if (value.toLowerCase() === "embedded") return "Embedded";
   if (value.toLowerCase() === "opensubtitles") return "OpenSubtitles";
   if (value.toLowerCase() === "subdl") return "SubDL";
   return value;
 }
 
 function subtitleMetaParts(subtitle) {
+  if (subtitle?.embedded) {
+    return [
+      String(subtitle?.language || "und").toUpperCase(),
+      "Embedded",
+      subtitle?.codec ? String(subtitle.codec).toUpperCase() : "",
+      subtitle?.forced ? "Forced" : "",
+      subtitle?.hearing_impaired ? "SDH" : "",
+      subtitleIsPlayable(subtitle) ? "" : subtitle?.kind === "image" ? "Image-based · unavailable" : "Unavailable",
+    ].filter(Boolean);
+  }
   return [
     String(subtitle?.language || "und").toUpperCase(),
     subtitleSourceLabel(subtitle?.source),
@@ -8042,12 +8091,15 @@ function subtitleMetaParts(subtitle) {
 
 function subtitleSummaryText() {
   if (!state.selected || state.selected.kind === "music") return "No subtitle selected";
+  const subtitles = allSubtitles();
+  if (!subtitles.some(subtitleIsPlayable)) return "No subtitle selected";
+  if (!state.subtitlesEnabled) return "Subtitles off";
   const subtitle = currentSubtitle();
   if (subtitle) {
     const detail = subtitleMetaParts(subtitle).slice(1).join(" · ");
     return detail ? `${subtitleDisplayTitle(subtitle)} · ${detail}` : subtitleDisplayTitle(subtitle);
   }
-  return (state.selected.subtitles || []).length ? "No subtitle selected" : "No downloaded subtitles";
+  return "No subtitle selected";
 }
 
 function updateSubtitleSidebar() {
@@ -8058,76 +8110,143 @@ function updateSubtitleSidebar() {
   if (dialogCurrent) dialogCurrent.textContent = text;
 }
 
-function subtitleExists(subtitleId, subtitles) {
+function subtitleExists(subtitleId, subtitles = allSubtitles()) {
   if (!subtitleId) return false;
   return subtitles.some((subtitle) => String(subtitle.id) === String(subtitleId));
 }
 
 function subtitleCanAttach(subtitle) {
-  return ["srt", "vtt"].includes(String(subtitle?.format || "").toLowerCase());
+  return !subtitle?.embedded && ["srt", "vtt"].includes(String(subtitle?.format || "").toLowerCase());
+}
+
+function subtitleIsPlayable(subtitle) {
+  if (!subtitle) return false;
+  return subtitle.embedded ? Boolean(subtitle.playable) : subtitleCanAttach(subtitle);
 }
 
 function defaultSubtitleId(subtitles) {
-  return subtitles.find(subtitleCanAttach)?.id || null;
+  const downloaded = subtitles.find(subtitleCanAttach);
+  const embeddedDefault = subtitles.find((subtitle) => subtitle.embedded && subtitle.playable && subtitle.default);
+  const embedded = subtitles.find((subtitle) => subtitle.embedded && subtitle.playable);
+  return downloaded?.id || embeddedDefault?.id || embedded?.id || null;
 }
 
 function updateSubtitleSelectionUi() {
-  const rows = [...el("subtitle-list").querySelectorAll(".subtitle-row[data-subtitle-id]")];
+  const rows = [
+    ...el("embedded-subtitle-list").querySelectorAll(".subtitle-row[data-subtitle-id]"),
+    ...el("subtitle-list").querySelectorAll(".subtitle-row[data-subtitle-id]"),
+  ];
   for (const row of rows) {
-    const active = row.dataset.subtitleId === String(state.selectedSubtitleId || "");
+    const selected = row.dataset.subtitleId === String(state.selectedSubtitleId || "");
+    const subtitle = allSubtitles().find((item) => String(item.id) === row.dataset.subtitleId);
+    const playable = subtitleIsPlayable(subtitle);
+    const active = selected && state.subtitlesEnabled;
     row.classList.toggle("active", active);
     const status = row.querySelector(".subtitle-status");
-    if (status) status.textContent = active ? "Selected" : "";
+    if (status) status.textContent = active ? "Selected" : selected ? "Off" : playable ? "" : "Unavailable";
     const button = row.querySelector("button");
     if (button) {
-      button.title = active ? "Selected subtitle" : "Use subtitle";
+      button.title = active ? "Selected subtitle" : playable ? "Use subtitle" : "Subtitle unavailable";
       button.setAttribute("aria-label", button.title);
-      button.innerHTML = `<i data-lucide="${active ? "check" : "captions"}"></i>`;
+      button.disabled = !playable;
+      button.innerHTML = `<i data-lucide="${active ? "check" : playable ? "captions" : "captions-off"}"></i>`;
     }
   }
   updateSubtitleSidebar();
+  updateSubtitleToggleButton();
   icons();
 }
 
 function syncSubtitleTrackModes(video = el("video-player")) {
-  const selectedId = String(state.selectedSubtitleId || "");
+  const selected = currentSubtitle();
+  const enabled = Boolean(state.subtitlesEnabled && subtitleIsPlayable(selected));
+  const selectedId = enabled ? String(state.selectedSubtitleId || "") : "";
   [...video.querySelectorAll("track")].forEach((trackEl) => {
-    const active = selectedId && trackEl.dataset.subtitleId === selectedId;
+    const active = Boolean(selectedId && !selected?.embedded && trackEl.dataset.subtitleId === selectedId);
     trackEl.default = active;
     if (trackEl.track) trackEl.track.mode = active ? "showing" : "disabled";
   });
+  if (state.hls) {
+    const embeddedTrack = enabled && selected?.embedded ? Number(selected.hls_track_index) : -1;
+    const targetTrack = Number.isInteger(embeddedTrack) && embeddedTrack >= 0 ? embeddedTrack : -1;
+    state.hls.subtitleDisplay = targetTrack >= 0;
+    if (state.hls.subtitleTrack !== targetTrack) state.hls.subtitleTrack = targetTrack;
+  } else if (video.textTracks) {
+    const elementTracks = new Set([...video.querySelectorAll("track")].map((trackEl) => trackEl.track).filter(Boolean));
+    const nativeTracks = Array.from(video.textTracks).filter((track) => !elementTracks.has(track));
+    const nativeTarget = enabled && selected?.embedded ? Number(selected.hls_track_index) : -1;
+    nativeTracks.forEach((track, index) => {
+      track.mode = index === nativeTarget ? "showing" : "disabled";
+    });
+  }
+  updateSubtitleToggleButton();
 }
 
 function attachTracks(video) {
   [...video.querySelectorAll("track")].forEach((track) => track.remove());
-  const subtitles = state.selected.subtitles || [];
+  const subtitles = downloadedSubtitles();
   const subtitleOffset = Math.max(0, Number(hlsStartOffsetSeconds() || 0));
   const subtitleOffsetQuery = subtitleOffset > 0 ? `?offset_seconds=${encodeURIComponent(String(subtitleOffset))}` : "";
-  if (!subtitleExists(state.selectedSubtitleId, subtitles)) {
-    state.selectedSubtitleId = defaultSubtitleId(subtitles);
+  if (!subtitleExists(state.selectedSubtitleId) || !subtitleIsPlayable(currentSubtitle())) {
+    state.selectedSubtitleId = defaultSubtitleId(allSubtitles());
+    state.subtitlesEnabled = Boolean(state.selectedSubtitleId);
   }
   subtitles.forEach((subtitle) => {
     if (!subtitleCanAttach(subtitle)) return;
     const track = document.createElement("track");
     track.kind = "subtitles";
-    track.label = subtitleDisplayTitle(subtitle);
+    // HLS.js manages every labelled subtitle TextTrack and disables unmatched
+    // tracks. Keep downloaded sidecars unlabelled so our custom selector can
+    // control them independently when they are not part of the HLS package.
+    track.label = "";
+    track.dataset.subtitleLabel = subtitleDisplayTitle(subtitle);
     track.srclang = subtitle.language;
     track.src = `/api/media/${state.selected.id}/subtitles/${subtitle.id}/content${subtitleOffsetQuery}`;
     track.dataset.subtitleId = String(subtitle.id);
-    track.default = String(subtitle.id) === String(state.selectedSubtitleId);
+    track.default = state.subtitlesEnabled && String(subtitle.id) === String(state.selectedSubtitleId);
     track.addEventListener("load", () => syncSubtitleTrackModes(video));
     video.appendChild(track);
   });
+  if (video.textTracks) video.textTracks.onaddtrack = () => window.requestAnimationFrame(() => syncSubtitleTrackModes(video));
   window.requestAnimationFrame(() => syncSubtitleTrackModes(video));
   updateSubtitleSelectionUi();
 }
 
 function selectSubtitle(subtitleId) {
+  const subtitle = allSubtitles().find((item) => String(item.id) === String(subtitleId));
+  if (!subtitleIsPlayable(subtitle)) return;
   const video = el("video-player");
   state.selectedSubtitleId = subtitleId;
+  state.subtitlesEnabled = true;
   syncSubtitleTrackModes(video);
   updateSubtitleSelectionUi();
-  updateSubtitleSidebar();
+}
+
+function toggleSubtitles() {
+  const subtitles = allSubtitles();
+  if (!subtitles.some(subtitleIsPlayable)) return;
+  if (!subtitleIsPlayable(currentSubtitle())) {
+    state.selectedSubtitleId = defaultSubtitleId(subtitles);
+    state.subtitlesEnabled = true;
+  } else {
+    state.subtitlesEnabled = !state.subtitlesEnabled;
+  }
+  syncSubtitleTrackModes(el("video-player"));
+  updateSubtitleSelectionUi();
+}
+
+function updateSubtitleToggleButton() {
+  const button = el("bar-subtitles");
+  if (!button) return;
+  const playable = state.selected?.kind !== "music" && allSubtitles().some(subtitleIsPlayable);
+  const active = playable && state.subtitlesEnabled && subtitleIsPlayable(currentSubtitle());
+  button.disabled = !playable;
+  button.classList.toggle("active", active);
+  button.setAttribute("aria-pressed", active ? "true" : "false");
+  button.title = active ? "Turn subtitles off" : "Turn subtitles on";
+  button.setAttribute("aria-label", button.title);
+  button.innerHTML = `<i data-lucide="${active ? "captions" : "captions-off"}"></i>`;
+  icons();
 }
 
 async function searchSubtitles(event) {
@@ -8449,6 +8568,7 @@ async function closePlayer() {
   state.playerMinimized = false;
   state.playerStageHover = false;
   state.selectedSubtitleId = null;
+  state.subtitlesEnabled = false;
   clearPlayerStageClickTimer();
   state.selected = null;
   state.selectedAudioTrackIndex = 0;

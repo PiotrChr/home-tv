@@ -593,6 +593,7 @@
               <span id="bar-duration">0:00</span>
             </div>
             <div class="custom-player-tools">
+              <button id="bar-subtitles" type="button" class="icon-button hidden" title="Turn subtitles on" aria-label="Turn subtitles on" aria-pressed="false"><i data-lucide="captions-off"></i></button>
               <i data-lucide="volume-2"></i>
               <input id="bar-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
               <button id="bar-fullscreen" type="button" class="icon-button" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
@@ -637,14 +638,22 @@
               <div>
                 <h3 id="subtitle-dialog-heading">Subtitles</h3>
                 <p id="subtitle-dialog-subtitle"></p>
+                <small id="subtitle-current-dialog">No subtitle selected</small>
               </div>
               <button id="close-subtitle-dialog" class="icon-button" type="button" aria-label="Close"><i data-lucide="x"></i></button>
             </div>
+            <section class="subtitle-dialog-section subtitle-embedded-section">
+              <div class="subtitle-section-heading">
+                <div>
+                  <h4>Embedded</h4>
+                </div>
+              </div>
+              <div id="embedded-subtitle-list"></div>
+            </section>
             <section class="subtitle-dialog-section subtitle-downloaded-section">
               <div class="subtitle-section-heading">
                 <div>
                   <h4>Downloaded</h4>
-                  <span id="subtitle-current-dialog">No subtitle selected</span>
                 </div>
                 <span id="subtitle-provider-status"></span>
               </div>

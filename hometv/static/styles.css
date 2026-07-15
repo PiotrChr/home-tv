@@ -3921,6 +3921,12 @@ video {
   justify-content: flex-end;
 }
 
+#bar-subtitles[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+  background: rgba(82, 211, 153, 0.14);
+}
+
 .player-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4359,7 +4365,7 @@ video {
 
 .subtitle-dialog-layout {
   display: grid;
-  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 0.9fr) minmax(0, 1.15fr);
   grid-template-rows: auto minmax(0, 1fr);
   gap: 14px;
   height: 100%;
@@ -4388,6 +4394,7 @@ video {
   overflow: hidden;
 }
 
+.subtitle-embedded-section,
 .subtitle-downloaded-section {
   grid-template-rows: auto minmax(0, 1fr);
 }
@@ -4530,6 +4537,7 @@ video {
   padding: 0 10px;
 }
 
+#embedded-subtitle-list,
 #subtitle-list,
 #subtitle-results {
   display: grid;
@@ -4543,8 +4551,10 @@ video {
   scrollbar-gutter: stable;
 }
 
+#embedded-subtitle-list,
 #subtitle-list {
   min-height: 0;
+  overflow: auto;
 }
 
 #subtitle-results {
@@ -4567,6 +4577,10 @@ video {
 .subtitle-row.active {
   border-color: rgba(82, 183, 136, 0.78);
   background: rgba(82, 183, 136, 0.08);
+}
+
+.subtitle-row.unavailable {
+  opacity: 0.68;
 }
 
 .subtitle-row .icon-button {
@@ -5295,7 +5309,7 @@ video {
 
   .subtitle-dialog-layout {
     grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(260px, auto) minmax(320px, auto);
+    grid-template-rows: auto repeat(3, minmax(260px, auto));
     height: 100%;
     overflow: auto;
   }

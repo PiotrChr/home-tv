@@ -28,6 +28,7 @@ def make_problem_video(
     tmp_path: Path,
     duration: int = 18,
     audio_languages: tuple[str, ...] = ("eng",),
+    embedded_subtitle: bool = False,
 ) -> Path:
     require_ffmpeg()
     source = tmp_path / "problem-ac3-high10.mkv"
@@ -46,9 +47,19 @@ def make_problem_video(
         command.extend(
             ["-f", "lavfi", "-i", f"sine=frequency={440 + index * 440}:sample_rate=48000:duration={duration}"]
         )
+    if embedded_subtitle:
+        subtitle_source = tmp_path / "embedded.eng.srt"
+        subtitle_source.write_text(
+            "1\n00:00:00,000 --> 00:00:03,000\nEmbedded opening subtitle\n\n"
+            "2\n00:00:10,000 --> 00:00:14,000\nEmbedded seeked subtitle\n",
+            encoding="utf-8",
+        )
+        command.extend(["-i", str(subtitle_source)])
     command.extend(["-map", "0:v:0"])
     for index in range(len(audio_languages)):
         command.extend(["-map", f"{index + 1}:a:0"])
+    if embedded_subtitle:
+        command.extend(["-map", f"{len(audio_languages) + 1}:s:0"])
     command.extend(
         [
             "-c:v",
@@ -69,6 +80,19 @@ def make_problem_video(
     )
     for index, language in enumerate(audio_languages):
         command.extend([f"-metadata:s:a:{index}", f"language={language}"])
+    if embedded_subtitle:
+        command.extend(
+            [
+                "-c:s",
+                "srt",
+                "-metadata:s:s:0",
+                "language=eng",
+                "-metadata:s:s:0",
+                "title=Embedded English",
+                "-disposition:s:0",
+                "default",
+            ]
+        )
     command.append(str(source))
     run(command)
     return source
@@ -101,6 +125,7 @@ def probe_media_summary(path: Path) -> dict[str, Any]:
     probe = run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)])
     payload = json.loads(probe.stdout)
     audio_tracks = []
+    subtitle_tracks = []
     audio_index = 0
     for stream in payload.get("streams", []):
         if stream.get("codec_type") != "audio":
@@ -126,6 +151,40 @@ def probe_media_summary(path: Path) -> dict[str, Any]:
             }
         )
         audio_index += 1
+    for stream in payload.get("streams", []):
+        if stream.get("codec_type") != "subtitle":
+            continue
+        tags = stream.get("tags") or {}
+        disposition = stream.get("disposition") or {}
+        codec = str(stream.get("codec_name") or "unknown").lower()
+        kind = (
+            "text"
+            if codec in {"ass", "mov_text", "ssa", "subrip", "text", "webvtt"}
+            else "image"
+            if codec in {"dvb_subtitle", "dvd_subtitle", "hdmv_pgs_subtitle", "pgssub", "xsub"}
+            else "unsupported"
+        )
+        title = tags.get("title") or tags.get("TITLE")
+        language = tags.get("language") or tags.get("LANGUAGE") or "und"
+        track = {
+            "index": len(subtitle_tracks),
+            "stream_index": stream.get("index"),
+            "codec": codec,
+            "kind": kind,
+            "language": language,
+            "title": title,
+            "default": bool(disposition.get("default")),
+            "forced": bool(disposition.get("forced")),
+            "hearing_impaired": bool(disposition.get("hearing_impaired")),
+        }
+        label_parts = [
+            str(title or "").strip(),
+            str(language).upper() if language and str(language).lower() != "und" else "",
+            codec.upper() if codec else "",
+            "Forced" if track["forced"] else "",
+        ]
+        track["label"] = " · ".join(part for part in label_parts if part) or f"Subtitle {len(subtitle_tracks) + 1}"
+        subtitle_tracks.append({key: value for key, value in track.items() if value not in {None, ""}})
     duration = 0.0
     try:
         duration = float((payload.get("format") or {}).get("duration") or 0)
@@ -135,6 +194,7 @@ def probe_media_summary(path: Path) -> dict[str, Any]:
         "duration_seconds": duration,
         "size_bytes": int((payload.get("format") or {}).get("size") or path.stat().st_size),
         "audio_tracks": audio_tracks,
+        "subtitle_tracks": subtitle_tracks,
     }
 
 

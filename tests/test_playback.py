@@ -11,6 +11,89 @@ from hometv.media import upsert_media
 from hometv.transcode import HlsManager
 
 
+def test_subtitle_listing_exposes_playable_and_image_based_embedded_tracks() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/embedded-subtitles.mkv",
+            "title": "Embedded Subtitles",
+            "sort_title": "embedded subtitles",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "subtitle_tracks": [
+                {
+                    "index": 0,
+                    "stream_index": 3,
+                    "codec": "ass",
+                    "kind": "text",
+                    "language": "eng",
+                    "title": "Dialogue",
+                    "default": True,
+                },
+                {
+                    "index": 1,
+                    "stream_index": 4,
+                    "codec": "hdmv_pgs_subtitle",
+                    "kind": "image",
+                    "language": "pol",
+                },
+            ],
+            "source": "scan",
+        },
+    )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "embedded-subs", "password": "correct horse battery staple"})
+        response = client.get(f"/api/media/{media_id}/subtitles")
+        assert response.status_code == 200
+        assert response.json()["items"] == []
+        assert response.json()["embedded_items"] == [
+            {
+                "id": "embedded:0",
+                "index": 0,
+                "stream_index": 3,
+                "codec": "ass",
+                "format": "ass",
+                "kind": "text",
+                "language": "eng",
+                "title": "Dialogue",
+                "default": True,
+                "source": "embedded",
+                "embedded": True,
+                "playable": True,
+                "hls_track_index": 0,
+            },
+            {
+                "id": "embedded:1",
+                "index": 1,
+                "stream_index": 4,
+                "codec": "hdmv_pgs_subtitle",
+                "format": "hdmv_pgs_subtitle",
+                "kind": "image",
+                "language": "pol",
+                "source": "embedded",
+                "embedded": True,
+                "playable": False,
+                "hls_track_index": None,
+            },
+        ]
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_hls_start_queues_background_package_without_running_ffmpeg_in_request(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

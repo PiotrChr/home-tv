@@ -46,7 +46,12 @@ def playback_app(tmp_path: Path):
         title = source.stem
         show_title = "Playback Fixture"
     else:
-        source = make_problem_video(tmp_path, duration=24, audio_languages=("eng", "jpn"))
+        source = make_problem_video(
+            tmp_path,
+            duration=24,
+            audio_languages=("eng", "jpn"),
+            embedded_subtitle=True,
+        )
         title = "Playback Regression S01E01"
         show_title = "Playback Regression"
     source_summary = probe_media_summary(source)
@@ -54,6 +59,7 @@ def playback_app(tmp_path: Path):
     audio_tracks = source_summary.get("audio_tracks") or [
         {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3"}
     ]
+    subtitle_tracks = source_summary.get("subtitle_tracks") or []
     subtitle = tmp_path / "problem.en.vtt"
     subtitle.write_text(
         "WEBVTT\n\n"
@@ -80,6 +86,7 @@ def playback_app(tmp_path: Path):
             "season_number": 1,
             "episode_number": 1,
             "audio_tracks": audio_tracks,
+            "subtitle_tracks": subtitle_tracks,
             "playback_optimization_candidate": 1,
             "playback_optimization_reason": "Browser compatibility requires HLS",
             "source": "scan",
@@ -145,6 +152,7 @@ def playback_app(tmp_path: Path):
             "source": str(source),
             "duration_seconds": duration_seconds,
             "audio_tracks": audio_tracks,
+            "subtitle_tracks": subtitle_tracks,
             "optimized_before_playback": optimized_before_playback,
         }
     finally:
@@ -235,6 +243,12 @@ def playback_status(driver) -> dict[str, Any]:
             default: track.default,
             mode: track.track ? track.track.mode : '',
             label: track.label,
+          })) : [],
+          textTracks: v ? Array.from(v.textTracks).map((track) => ({
+            kind: track.kind,
+            label: track.label,
+            language: track.language,
+            mode: track.mode,
           })) : [],
         };
         """
@@ -430,7 +444,31 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
     first = wait_for_playing_frames(browser, timeout=max_wait)
     assert first["mode"] in {"HLS", "HLS Audio"}
     assert first["waitSeconds"] <= max_wait
-    assert any(track["mode"] == "showing" for track in first["subtitleTracks"])
+    wait_until(
+        browser,
+        lambda: any(track["mode"] == "showing" for track in playback_status(browser)["subtitleTracks"]),
+        timeout=20,
+        message="downloaded subtitle track did not become visible",
+    )
+    subtitle_toggle = browser.find_element(By.ID, "bar-subtitles")
+    subtitle_toggle.click()
+    wait_until(
+        browser,
+        lambda: browser.execute_script("return !state.subtitlesEnabled")
+        and subtitle_toggle.get_attribute("aria-pressed") == "false"
+        and all(track["mode"] == "disabled" for track in playback_status(browser)["textTracks"]),
+        timeout=20,
+        message="global subtitle button did not turn the downloaded track off",
+    )
+    subtitle_toggle.click()
+    wait_until(
+        browser,
+        lambda: browser.execute_script("return state.subtitlesEnabled")
+        and subtitle_toggle.get_attribute("aria-pressed") == "true"
+        and any(track["mode"] == "showing" for track in playback_status(browser)["subtitleTracks"]),
+        timeout=20,
+        message="global subtitle button did not restore the downloaded track",
+    )
 
     hls_js_supported = browser.execute_script("return Boolean(window.Hls && window.Hls.isSupported())")
     if hls_js_supported:
@@ -457,15 +495,74 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
         switched = wait_for_playing_frames(browser, previous_frames=first["frames"], timeout=max_wait)
         assert not switched["error"]
 
+    browser.find_element(By.ID, "open-subtitle-dialog").click()
+    wait_until(
+        browser,
+        lambda: "hidden" not in browser.find_element(By.ID, "subtitle-dialog").get_attribute("class").split(),
+        timeout=20,
+        message="subtitle dialog did not open",
+    )
+    embedded_button = wait_until(
+        browser,
+        lambda: next(
+            iter(browser.find_elements(By.CSS_SELECTOR, "#embedded-subtitle-list .subtitle-row:not(.unavailable) button")),
+            None,
+        ),
+        timeout=20,
+        message="embedded subtitle choice was not rendered",
+    )
+    embedded_button.click()
+    wait_until(
+        browser,
+        lambda: browser.execute_script(
+            "return state.subtitlesEnabled && String(state.selectedSubtitleId).startsWith('embedded:')"
+            " && (!state.hls || state.hls.subtitleTrack === 0)"
+        ),
+        timeout=20,
+        message="embedded HLS subtitle track was not selected",
+    )
+    wait_until(
+        browser,
+        lambda: any(track["mode"] == "showing" for track in playback_status(browser)["textTracks"]),
+        timeout=20,
+        message="embedded subtitle TextTrack did not become visible",
+    )
+    browser.find_element(By.ID, "close-subtitle-dialog").click()
+    assert subtitle_toggle.get_attribute("aria-pressed") == "true"
+
+    subtitle_toggle.click()
+    wait_until(
+        browser,
+        lambda: browser.execute_script(
+            "return !state.subtitlesEnabled && (!state.hls || state.hls.subtitleTrack === -1)"
+        )
+        and browser.find_element(By.ID, "bar-subtitles").get_attribute("aria-pressed") == "false"
+        and all(track["mode"] == "disabled" for track in playback_status(browser)["textTracks"]),
+        timeout=20,
+        message="global subtitle button did not turn every track off",
+    )
+
+    subtitle_toggle.click()
+    wait_until(
+        browser,
+        lambda: browser.execute_script(
+            "return state.subtitlesEnabled && (!state.hls || state.hls.subtitleTrack === 0)"
+        )
+        and browser.find_element(By.ID, "bar-subtitles").get_attribute("aria-pressed") == "true"
+        and any(track["mode"] == "showing" for track in playback_status(browser)["textTracks"]),
+        timeout=20,
+        message="global subtitle button did not restore the selected embedded track",
+    )
+
     seek_to(browser, 0.55)
     second = wait_for_seeked_playback(browser, 0.55, duration_seconds, previous_frames=first["frames"], timeout=max_wait)
     assert second["waitSeconds"] <= max_wait
     assert_clock_near_fraction(second, 0.55, duration_seconds)
-    assert any(track["mode"] == "showing" for track in second["subtitleTracks"])
+    assert any(track["mode"] == "showing" for track in second["textTracks"])
 
     seek_to(browser, 0.20)
     third = wait_for_seeked_playback(browser, 0.20, duration_seconds, previous_frames=second["frames"], timeout=max_wait)
     assert third["waitSeconds"] <= max_wait
     assert_clock_near_fraction(third, 0.20, duration_seconds)
-    assert any(track["mode"] == "showing" for track in third["subtitleTracks"])
+    assert any(track["mode"] == "showing" for track in third["textTracks"])
     assert not third["error"]
