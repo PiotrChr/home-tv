@@ -11,6 +11,7 @@ import mimetypes
 import queue
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -297,6 +298,33 @@ Db = Annotated[sqlite3.Connection, Depends(db)]
 BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(api_bearer)]
 
 
+def recover_interrupted_playback_conversions(
+    conn: sqlite3.Connection,
+    transcode_dir: Path | None = None,
+) -> dict[str, int]:
+    processing_root = (transcode_dir or settings.transcode_dir) / ".processing"
+    removed = 0
+    if processing_root.exists():
+        try:
+            removed = sum(1 for _ in processing_root.iterdir())
+            shutil.rmtree(processing_root)
+        except OSError:
+            removed = 0
+    now = utcnow()
+    cursor = conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'pending',
+               hls_error = NULL,
+               hls_updated_at = ?,
+               updated_at = ?
+         WHERE hls_status IN ('probing', 'processing', 'validating')
+        """,
+        (now, now),
+    )
+    return {"reset": max(0, int(cursor.rowcount or 0)), "removed": removed}
+
+
 @app.on_event("startup")
 def startup() -> None:
     init_db(settings)
@@ -305,7 +333,19 @@ def startup() -> None:
         apply_configured_admins(conn)
         repair_catalog_metadata(conn, settings)
         mark_duplicate_media(conn)
+        recovery = recover_interrupted_playback_conversions(conn)
         conn.commit()
+    if recovery["reset"] or recovery["removed"]:
+        emit_backend_event(
+            "playback_conversion",
+            "Recovered interrupted HLS work",
+            detail=(
+                f"Reset {recovery['reset']} interrupted package"
+                f"{'s' if recovery['reset'] != 1 else ''}; removed {recovery['removed']} temporary workspace"
+                f"{'s' if recovery['removed'] != 1 else ''}."
+            ),
+            data=recovery,
+        )
     if settings.auto_queue_playback_conversions:
         threading.Thread(
             target=queue_playback_conversions_after_scan,

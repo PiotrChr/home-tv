@@ -41,6 +41,130 @@ def test_parse_media_file_catalogs_episode_names() -> None:
     assert item["episode_title"] == "Recruit"
 
 
+def test_scanner_catalogs_grouped_bare_numbered_anime_episodes_and_specials(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for directory in [movies, tv, music, downloads, subtitles]:
+        directory.mkdir()
+    release = downloads / "[Coalgirls]_Serial_Experiments_Lain_(1520x1080_Blu-Ray_FLAC)"
+    paths = [
+        release / f"[Coalgirls]_Serial_Experiments_Lain_{episode:02d}_(1520x1080_Blu-Ray_FLAC)_[573CDDD6].mkv"
+        for episode in range(1, 14)
+    ]
+    paths.extend(
+        [
+            release / "[Coalgirls]_Serial_Experiments_Lain_OP_(1520x1080_Blu-Ray_FLAC)_[DF129863].mkv",
+            release / "[Coalgirls]_Serial_Experiments_Lain_ED_(1520x1080_Blu-Ray_FLAC)_[BF8449F7].mkv",
+        ]
+    )
+    for path in paths:
+        make_sparse_file(path, 30 * 1024 * 1024)
+
+    def fake_probe(path: Path) -> dict:
+        stat = path.stat()
+        return {
+            "source_fingerprint": f"{stat.st_size}:{stat.st_mtime_ns}",
+            "hls_status": "pending",
+            "hls_error": None,
+        }
+
+    monkeypatch.setattr("hometv.media.probe_media", fake_probe)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=True,
+        tvmaze_enabled=False,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    existing_ids: dict[str, int] = {}
+    for path in paths:
+        item = parse_media_file(path, "Downloads", "download")
+        item.update(fake_probe(path))
+        existing_ids[str(path)] = upsert_media(conn, item)
+    first_path = str(paths[0])
+    conn.execute(
+        "UPDATE media SET hls_status = 'ready', hls_version = 'v1234567890abcdef' WHERE path = ?",
+        (first_path,),
+    )
+    conn.commit()
+
+    result = MediaScanner(settings).scan(conn)
+
+    assert result["media"] == 15
+    rows = conn.execute("SELECT * FROM media ORDER BY season_number, episode_number").fetchall()
+    assert len(rows) == 15
+    assert {row["kind"] for row in rows} == {"tv"}
+    assert {row["show_title"] for row in rows} == {"Serial Experiments Lain"}
+    regular = [row for row in rows if row["season_number"] == 1]
+    assert [row["episode_number"] for row in regular] == list(range(1, 14))
+    assert [row["title"] for row in regular] == [f"S01E{episode:02d}" for episode in range(1, 14)]
+    specials = [row for row in rows if row["season_number"] == 0]
+    assert [(row["episode_number"], row["episode_title"]) for row in specials] == [
+        (1, "Opening"),
+        (2, "Ending"),
+    ]
+    assert {row["path"]: row["id"] for row in rows} == existing_ids
+    converted = conn.execute("SELECT hls_status, hls_version FROM media WHERE path = ?", (first_path,)).fetchone()
+    assert converted["hls_status"] == "ready"
+    assert converted["hls_version"] == "v1234567890abcdef"
+
+
+def test_scanner_requires_strong_group_evidence_for_bare_episode_numbers(tmp_path: Path) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for directory in [movies, tv, music, downloads, subtitles]:
+        directory.mkdir()
+    paths = [
+        downloads / "Two Part Story" / f"Two Part Story {episode:02d}.mkv"
+        for episode in range(1, 3)
+    ]
+    paths.extend(
+        downloads / "Example Collection" / f"Example {episode:02d}.mkv"
+        for episode in range(1, 5)
+    )
+    paths.append(downloads / "Isolated Film" / "Isolated Film 01.mkv")
+    for path in paths:
+        make_sparse_file(path, 30 * 1024 * 1024)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=False,
+        tvmaze_enabled=False,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    result = MediaScanner(settings).scan(conn)
+
+    assert result["media"] == len(paths)
+    rows = conn.execute("SELECT kind, show_title, season_number, episode_number FROM media").fetchall()
+    assert {row["kind"] for row in rows} == {"video"}
+    assert all(row["show_title"] is None for row in rows)
+    assert all(row["season_number"] is None for row in rows)
+    assert all(row["episode_number"] is None for row in rows)
+
+
 def test_parse_media_file_sanitizes_music_release_folders() -> None:
     item = parse_media_file(
         Path(

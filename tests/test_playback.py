@@ -223,6 +223,51 @@ def test_hls_candidates_include_music_and_skip_ready_or_duplicate(monkeypatch) -
     conn.close()
 
 
+def test_restart_recovery_resets_interrupted_packages_and_removes_stale_work(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_ids: dict[str, int] = {}
+    for status in ["pending", "probing", "processing", "validating", "ready", "failed"]:
+        media_ids[status] = upsert_media(
+            conn,
+            {
+                "path": f"/movies/{status}.mkv",
+                "title": status.title(),
+                "sort_title": status,
+                "kind": "movie",
+                "library": "Movies",
+                "container": "mkv",
+                "mime_type": "video/x-matroska",
+                "size_bytes": 10,
+                "hls_status": status,
+                "hls_error": f"{status} error",
+                "hls_version": "v0123456789abcdef" if status == "ready" else None,
+                "source": "scan",
+            },
+        )
+    conn.commit()
+    transcode_dir = tmp_path / "transcodes"
+    first_workspace = transcode_dir / ".processing" / "11-version-first"
+    second_workspace = transcode_dir / ".processing" / "12-version-second"
+    first_workspace.mkdir(parents=True)
+    second_workspace.mkdir(parents=True)
+    (first_workspace / "segment.ts").write_bytes(b"partial")
+
+    result = app_module.recover_interrupted_playback_conversions(conn, transcode_dir)
+    conn.commit()
+
+    assert result == {"reset": 3, "removed": 2}
+    assert not (transcode_dir / ".processing").exists()
+    rows = conn.execute("SELECT id, hls_status, hls_error FROM media").fetchall()
+    recovered = {row["id"]: (row["hls_status"], row["hls_error"]) for row in rows}
+    for status in ["probing", "processing", "validating"]:
+        assert recovered[media_ids[status]] == ("pending", None)
+    for status in ["pending", "ready", "failed"]:
+        assert recovered[media_ids[status]] == (status, f"{status} error")
+    conn.close()
+
+
 def test_background_packager_builds_all_languages_in_one_package(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

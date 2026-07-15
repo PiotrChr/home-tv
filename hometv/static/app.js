@@ -6548,7 +6548,9 @@ async function openSeries(showTitle, options = {}) {
     for (const season of data.seasons) {
       const section = document.createElement("section");
       section.className = "season-section";
-      section.innerHTML = `<h4>Season ${season.season_number || "Unknown"}</h4>`;
+      const seasonNumber = season.season_number == null ? null : Number(season.season_number);
+      const seasonTitle = seasonNumber === 0 ? "Specials" : seasonNumber == null ? "Unknown season" : `Season ${seasonNumber}`;
+      section.innerHTML = `<h4>${seasonTitle}</h4>`;
       const list = document.createElement("div");
       list.className = "member-list episode-list";
       for (const episode of season.episodes) {
