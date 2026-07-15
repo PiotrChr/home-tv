@@ -76,6 +76,9 @@ class Settings:
     playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 1)
     playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", _default_ffmpeg_threads())
     auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", True)
+    worker_lease_seconds: int = _int_env("HOME_TV_WORKER_LEASE_SECONDS", 120)
+    worker_heartbeat_seconds: int = _int_env("HOME_TV_WORKER_HEARTBEAT_SECONDS", 20)
+    worker_max_attempts: int = _int_env("HOME_TV_WORKER_MAX_ATTEMPTS", 3)
     hls_x264_preset: str = os.getenv("HOME_TV_HLS_X264_PRESET", "veryfast")
     hls_x264_crf: int = _int_env("HOME_TV_HLS_X264_CRF", 20)
 
@@ -94,6 +97,10 @@ class Settings:
     @property
     def transcode_dir(self) -> Path:
         return self.data_dir / "transcodes"
+
+    @property
+    def remote_processing_dir(self) -> Path:
+        return self.transcode_dir / ".remote-processing"
 
     @property
     def backend_event_dir(self) -> Path:

@@ -371,6 +371,10 @@
               </div>
               <form id="api-token-form" class="inline-create api-token-form">
                 <input id="api-token-name" placeholder="Token name" maxlength="80" aria-label="Token name" />
+                <select id="api-token-scope" aria-label="Token type">
+                  <option value="api">API client</option>
+                  <option value="worker">Conversion worker</option>
+                </select>
                 <button type="submit"><i data-lucide="key-round"></i><span>Create token</span></button>
               </form>
               <div id="api-token-created" class="api-token-created hidden"></div>

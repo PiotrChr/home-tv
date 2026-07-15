@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from hometv import app as app_module
+from hometv.config import Settings
+from hometv.conversion_jobs import (
+    claim_next_job,
+    fail_job,
+    get_job,
+    heartbeat_job,
+    queue_job,
+    requeue_expired_jobs,
+)
+from hometv.database import SCHEMA
+from hometv.media import upsert_media
+from hometv.transcode import HlsManager
+from hometv.worker import canonicalize_plan, map_server_path, parse_path_mapping
+from tests.playback_harness import make_problem_video
+
+
+def memory_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def add_media(conn: sqlite3.Connection, path: Path) -> int:
+    media_id = upsert_media(
+        conn,
+        {
+            "path": str(path),
+            "title": "Remote Worker Test",
+            "sort_title": "remote worker test",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": path.stat().st_size,
+            "hls_status": "pending",
+            "source": "scan",
+        },
+    )
+    conn.commit()
+    return media_id
+
+
+def write_minimal_package(root: Path, version: str) -> None:
+    root.mkdir(parents=True)
+    (root / "master.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nvariant.m3u8\n",
+        encoding="utf-8",
+    )
+    (root / "variant.m3u8").write_text(
+        """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+segment.m4s
+#EXT-X-ENDLIST
+""",
+        encoding="utf-8",
+    )
+    (root / "init.mp4").write_bytes(b"init")
+    (root / "segment.m4s").write_bytes(b"segment")
+    (root / "package.json").write_text(f'{{"version":"{version}"}}\n', encoding="utf-8")
+
+
+def test_conversion_jobs_are_exclusive_and_expired_leases_requeue(tmp_path: Path) -> None:
+    conn = memory_db()
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"media")
+    media_id = add_media(conn, source)
+    assert queue_job(conn, media_id, priority=5, source="manual") is True
+    conn.commit()
+
+    claimed = claim_next_job(
+        conn,
+        worker_kind="remote",
+        worker_id="mac-a",
+        lease_seconds=120,
+    )
+    assert claimed and claimed["media_id"] == media_id
+    assert claim_next_job(conn, worker_kind="local", worker_id="server", lease_seconds=120) is None
+    assert heartbeat_job(
+        conn,
+        media_id,
+        worker_id="wrong-worker",
+        lease_token=claimed["lease_token"],
+        lease_seconds=120,
+    ) is None
+
+    conn.execute(
+        "UPDATE playback_conversion_jobs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE media_id = ?",
+        (media_id,),
+    )
+    expired = requeue_expired_jobs(conn)
+    conn.commit()
+    assert [job["media_id"] for job in expired] == [media_id]
+    assert get_job(conn, media_id)["status"] == "queued"
+    conn.close()
+
+
+def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None:
+    conn = memory_db()
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"media")
+    media_id = add_media(conn, source)
+    queue_job(conn, media_id, priority=20, source="scan")
+    conn.commit()
+    first = claim_next_job(conn, worker_kind="remote", worker_id="mac", lease_seconds=120)
+    assert first
+    assert fail_job(
+        conn,
+        media_id,
+        worker_id="mac",
+        lease_token=first["lease_token"],
+        error="temporary",
+        retryable=True,
+        max_attempts=2,
+    ) == "queued"
+    second = claim_next_job(conn, worker_kind="remote", worker_id="mac", lease_seconds=120)
+    assert second
+    assert fail_job(
+        conn,
+        media_id,
+        worker_id="mac",
+        lease_token=second["lease_token"],
+        error="still broken",
+        retryable=True,
+        max_attempts=2,
+    ) == "error"
+    conn.close()
+
+
+def test_worker_path_mapping_and_canonical_plan_are_mount_independent(tmp_path: Path) -> None:
+    mapping = parse_path_mapping(f"/downloads={tmp_path}")
+    local_source = map_server_path("/downloads/show/episode.mkv", [mapping])
+    assert local_source == tmp_path / "show" / "episode.mkv"
+
+    local_subtitle = tmp_path / "show" / "episode.en.srt"
+    local_plan = {
+        "source": {"path": str(local_source)},
+        "hls": {"subtitles": [{"sidecar": True, "path": str(local_subtitle)}]},
+    }
+    canonical = canonicalize_plan(
+        local_plan,
+        server_source="/downloads/show/episode.mkv",
+        sidecar_paths={str(local_subtitle.resolve()): "/downloads/show/episode.en.srt"},
+    )
+    assert canonical["source"]["path"] == "/downloads/show/episode.mkv"
+    assert canonical["hls"]["subtitles"][0]["path"] == "/downloads/show/episode.en.srt"
+
+
+def test_version_context_produces_the_same_version_across_mount_paths(tmp_path: Path) -> None:
+    manager = HlsManager(Settings(data_dir=tmp_path / "data"))
+    first = tmp_path / "mount-a" / "movie.mkv"
+    second = tmp_path / "mount-b" / "movie.mkv"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"same media")
+    second.write_bytes(b"same media")
+    plan = {"source": {"path": "/downloads/movie.mkv"}, "hls": {"subtitles": []}}
+    context = {
+        "source_path": "/downloads/movie.mkv",
+        "source_identity": {"size": 10, "mtime_ns": 123},
+        "sidecar_identity": [],
+        "plan": plan,
+    }
+    assert manager.package_version(first, plan, version_context=context) == manager.package_version(
+        second, plan, version_context=context
+    )
+
+
+def test_worker_token_is_scoped_and_completed_package_is_published(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    conn = memory_db()
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"remote media")
+    media_id = add_media(conn, source)
+    queue_job(conn, media_id, priority=5, source="manual")
+    conn.commit()
+    test_settings = Settings(data_dir=tmp_path / "data", admin_users="owner")
+    test_hls = HlsManager(test_settings)
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "hls", test_hls)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        browser = TestClient(app_module.app)
+        assert browser.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+        created = browser.post("/api/tokens", json={"name": "Mac worker", "scope": "worker"})
+        assert created.status_code == 200
+        token = created.json()["token"]
+        assert token.startswith("htw_")
+        worker = TestClient(app_module.app)
+        headers = {"Authorization": f"Bearer {token}"}
+        assert worker.get("/api/me", headers=headers).status_code == 403
+
+        claim = worker.post(
+            "/api/workers/conversions/claim",
+            headers=headers,
+            json={"worker_id": "test-mac"},
+        )
+        assert claim.status_code == 200
+        job = claim.json()["job"]
+        assert job["media_id"] == media_id
+        plan = {
+            "schema_version": 1,
+            "source": {"path": str(source), "duration_seconds": 4.0},
+            "hls": {"video": {}, "audio": [], "subtitles": []},
+            "warnings": [],
+        }
+        context = app_module._worker_version_context(source, [], plan)
+        version = test_hls.package_version(source, plan, version_context=context)
+        write_minimal_package(test_settings.remote_processing_dir / job["staging_id"], version)
+        completed = worker.post(
+            f"/api/workers/conversions/{media_id}/complete",
+            headers=headers,
+            json={
+                "worker_id": "test-mac",
+                "lease_token": job["lease_token"],
+                "staging_id": job["staging_id"],
+                "version": version,
+                "probe": {},
+                "plan": plan,
+            },
+        )
+        assert completed.status_code == 200, completed.text
+        assert test_hls.current_version(media_id) == version
+        row = conn.execute("SELECT hls_status, hls_version FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert tuple(row) == ("ready", version)
+        assert get_job(conn, media_id)["status"] == "ready"
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_remote_worker_packages_multilingual_media_end_to_end(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = make_problem_video(tmp_path, duration=6, audio_languages=("eng", "pol"))
+    conn = memory_db()
+    media_id = add_media(conn, source)
+    queue_job(conn, media_id, priority=5, source="manual")
+    conn.commit()
+    test_settings = Settings(
+        data_dir=tmp_path / "server-data",
+        admin_users="owner",
+        playback_ffmpeg_threads=2,
+        hls_x264_preset="ultrafast",
+    )
+    test_hls = HlsManager(test_settings)
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "hls", test_hls)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    browser = TestClient(app_module.app)
+    remote = None
+    try:
+        assert browser.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+        token = browser.post(
+            "/api/tokens",
+            json={"name": "FFmpeg worker", "scope": "worker"},
+        ).json()["token"]
+        from hometv.worker import RemoteConversionWorker
+
+        remote = RemoteConversionWorker(
+            server_url="https://testserver",
+            token=token,
+            worker_id="ffmpeg-mac",
+            mappings=[("/", Path("/"))],
+            publish_root=test_settings.transcode_dir,
+            scratch_root=tmp_path / "scratch",
+        )
+        remote.client.close()
+        remote.client = TestClient(app_module.app, headers={"Authorization": f"Bearer {token}"})
+        job = remote.claim()
+        assert job and job["media_id"] == media_id
+        remote.process(job)
+
+        version = test_hls.current_version(media_id)
+        assert version
+        assert test_hls.package_ready(media_id, version)
+        master = test_hls.version_dir(media_id, version) / "master.m3u8"
+        master_text = master.read_text(encoding="utf-8")
+        assert 'LANGUAGE="eng"' in master_text
+        assert 'LANGUAGE="pol"' in master_text
+        row = conn.execute("SELECT hls_status, hls_version FROM media WHERE id = ?", (media_id,)).fetchone()
+        assert tuple(row) == ("ready", version)
+    finally:
+        if remote is not None:
+            remote.close()
+        app_module.app.dependency_overrides.clear()
+        conn.close()

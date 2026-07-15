@@ -9,11 +9,13 @@ import inspect
 import itertools
 import json
 import mimetypes
+import os
 import queue
 import re
 import secrets
 import shutil
 import sqlite3
+import socket
 import subprocess
 import tempfile
 import threading
@@ -34,6 +36,17 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
+from .conversion_jobs import (
+    claim_media_job,
+    claim_next_job,
+    complete_job as complete_conversion_job,
+    fail_job as fail_conversion_job,
+    get_job as get_conversion_job,
+    heartbeat_job,
+    queue_job as queue_conversion_job,
+    recover_running_jobs,
+    requeue_expired_jobs,
+)
 from .database import (
     album_sort_title,
     backfill_media_album_ids,
@@ -324,6 +337,37 @@ class UserSettingsRequest(BaseModel):
 
 class ApiTokenCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    scope: str = Field(default="api", max_length=16)
+
+
+class WorkerClaimRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+
+
+class WorkerHeartbeatRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: str = Field(min_length=20, max_length=256)
+    stage: str | None = Field(default=None, max_length=80)
+    detail: str | None = Field(default=None, max_length=500)
+    current: int | None = Field(default=None, ge=0)
+    total: int | None = Field(default=None, ge=0)
+    percent: float | None = Field(default=None, ge=0, le=100)
+
+
+class WorkerCompleteRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: str = Field(min_length=20, max_length=256)
+    staging_id: str = Field(min_length=40, max_length=40)
+    version: str = Field(pattern=r"^v[0-9a-f]{16}$")
+    probe: dict[str, Any]
+    plan: dict[str, Any]
+
+
+class WorkerFailureRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: str = Field(min_length=20, max_length=256)
+    error: str = Field(min_length=1, max_length=4000)
+    retryable: bool = True
 
 
 class AvatarUploadRequest(BaseModel):
@@ -408,6 +452,11 @@ def recover_interrupted_playback_conversions(
             shutil.rmtree(processing_root)
         except OSError:
             removed = 0
+    interrupted_jobs = [*recover_running_jobs(conn), *requeue_expired_jobs(conn)]
+    for job in interrupted_jobs:
+        staging_id = str(job.get("staging_id") or "")
+        if re.fullmatch(r"[0-9a-f]{40}", staging_id):
+            shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
     now = utcnow()
     cursor = conn.execute(
         """
@@ -417,10 +466,70 @@ def recover_interrupted_playback_conversions(
                hls_updated_at = ?,
                updated_at = ?
          WHERE hls_status IN ('probing', 'processing', 'validating')
+           AND NOT EXISTS (
+             SELECT 1
+               FROM playback_conversion_jobs job
+              WHERE job.media_id = media.id
+                AND job.status = 'running'
+                AND job.worker_kind = 'remote'
+                AND job.lease_expires_at > ?
+           )
         """,
-        (now, now),
+        (now, now, now),
     )
+    media_ids = sorted({int(job["media_id"]) for job in interrupted_jobs if job.get("media_id")})
+    if media_ids:
+        placeholders = ",".join("?" for _ in media_ids)
+        conn.execute(
+            f"""
+            UPDATE media
+               SET hls_status = 'pending', hls_error = NULL, hls_updated_at = ?, updated_at = ?
+             WHERE id IN ({placeholders}) AND hls_status != 'ready'
+            """,
+            (now, now, *media_ids),
+        )
     return {"reset": max(0, int(cursor.rowcount or 0)), "removed": removed}
+
+
+def playback_conversion_lease_reaper() -> None:
+    interval = max(10, min(60, int(settings.worker_heartbeat_seconds or 20)))
+    while True:
+        try:
+            with connect(settings.db_path) as conn:
+                expired = requeue_expired_jobs(conn)
+                if expired:
+                    ids = [int(job["media_id"]) for job in expired]
+                    placeholders = ",".join("?" for _ in ids)
+                    now = utcnow()
+                    conn.execute(
+                        f"""
+                        UPDATE media
+                           SET hls_status = 'pending', hls_error = NULL, hls_updated_at = ?, updated_at = ?
+                         WHERE id IN ({placeholders}) AND hls_status != 'ready'
+                        """,
+                        (now, now, *ids),
+                    )
+                    rows = conn.execute(
+                        f"SELECT * FROM media WHERE id IN ({placeholders}) ORDER BY id", ids
+                    ).fetchall()
+                    conn.commit()
+                else:
+                    rows = []
+            for job in expired:
+                staging_id = str(job.get("staging_id") or "")
+                if re.fullmatch(r"[0-9a-f]{40}", staging_id):
+                    shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+            if rows:
+                with PLAYBACK_CONVERSION_JOB_LOCK:
+                    for row in rows:
+                        media_id = int(row["id"])
+                        PLAYBACK_CONVERSION_JOBS.pop(media_id, None)
+                        PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
+                        PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+                queue_playback_conversion_rows(rows, source="scan")
+        except Exception:
+            pass
+        time.sleep(interval)
 
 
 @app.on_event("startup")
@@ -450,14 +559,20 @@ def startup() -> None:
             name="home-tv-hls-recovery",
             daemon=True,
         ).start()
+    threading.Thread(
+        target=playback_conversion_lease_reaper,
+        name="home-tv-hls-lease-reaper",
+        daemon=True,
+    ).start()
 
 
 def api_token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def new_api_token() -> str:
-    return f"htv_{secrets.token_urlsafe(32)}"
+def new_api_token(scope: str = "api") -> str:
+    prefix = "htw" if scope == "worker" else "htv"
+    return f"{prefix}_{secrets.token_urlsafe(32)}"
 
 
 def api_token_from_request(
@@ -493,6 +608,7 @@ def api_token_user(conn: sqlite3.Connection, token: str) -> dict[str, Any] | Non
     row = conn.execute(
         """
         SELECT t.id AS api_token_id,
+               t.scope AS token_scope,
                u.id,
                u.username,
                u.role,
@@ -544,6 +660,8 @@ def current_user(request: Request, conn: Db, credentials: BearerCredentials) -> 
         user = api_token_user(conn, api_token)
         if not user:
             raise HTTPException(status_code=401, detail="Invalid API token")
+        if user.get("token_scope") == "worker" and not request.url.path.startswith("/api/workers/"):
+            raise HTTPException(status_code=403, detail="Worker tokens can only access worker endpoints")
         return user
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
@@ -1252,6 +1370,15 @@ def serialize_api_token(row: sqlite3.Row) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     data["revoked"] = bool(data.get("revoked_at"))
     return data
+
+
+def require_worker_token(user: dict[str, Any]) -> None:
+    if (
+        user.get("auth_method") != "api_token"
+        or user.get("token_scope") != "worker"
+        or user.get("role") != "admin"
+    ):
+        raise HTTPException(status_code=403, detail="A worker-scoped admin token is required")
 
 
 def payload_field_names(payload: BaseModel) -> set[str]:
@@ -4451,7 +4578,7 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
 def list_api_tokens(user: User, conn: Db) -> dict[str, Any]:
     rows = conn.execute(
         """
-        SELECT id, name, token_prefix, created_at, last_used_at, revoked_at
+        SELECT id, name, token_prefix, scope, created_at, last_used_at, revoked_at
           FROM user_api_tokens
          WHERE user_id = ?
          ORDER BY revoked_at IS NOT NULL, created_at DESC, id DESC
@@ -4463,19 +4590,24 @@ def list_api_tokens(user: User, conn: Db) -> dict[str, Any]:
 
 @app.post("/api/tokens")
 def create_api_token(payload: ApiTokenCreateRequest, user: User, conn: Db) -> dict[str, Any]:
-    token = new_api_token()
+    scope = payload.scope.strip().lower()
+    if scope not in {"api", "worker"}:
+        raise HTTPException(status_code=400, detail="Token scope must be api or worker")
+    if scope == "worker":
+        require_admin(user)
+    token = new_api_token(scope)
     now = utcnow()
     name = clean_token_name(payload.name)
     cur = conn.execute(
         """
-        INSERT INTO user_api_tokens (user_id, name, token_hash, token_prefix, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO user_api_tokens (user_id, name, token_hash, token_prefix, scope, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (int(user["id"]), name, api_token_hash(token), token[:12], now),
+        (int(user["id"]), name, api_token_hash(token), token[:12], scope, now),
     )
     conn.commit()
     row = conn.execute(
-        "SELECT id, name, token_prefix, created_at, last_used_at, revoked_at FROM user_api_tokens WHERE id = ?",
+        "SELECT id, name, token_prefix, scope, created_at, last_used_at, revoked_at FROM user_api_tokens WHERE id = ?",
         (cur.lastrowid,),
     ).fetchone()
     return {"token": token, "item": serialize_api_token(row)}
@@ -5305,13 +5437,36 @@ def playback_conversion_worker() -> None:
                     or PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) != token
                 ):
                     continue
+            worker_id = f"{socket.gethostname()}:{os.getpid()}:{threading.current_thread().name}"
+            claimed: dict[str, Any] | None = None
+            persistent = False
+            try:
+                with connect(settings.db_path) as job_conn:
+                    persistent = get_conversion_job(job_conn, media_id) is not None
+                    if persistent:
+                        claimed = claim_media_job(
+                            job_conn,
+                            media_id,
+                            worker_kind="local",
+                            worker_id=worker_id,
+                            lease_seconds=7 * 24 * 60 * 60,
+                        )
+            except sqlite3.Error:
+                persistent = False
+            if persistent and not claimed:
+                continue
+            with PLAYBACK_CONVERSION_JOB_LOCK:
+                job = PLAYBACK_CONVERSION_JOBS.get(media_id)
+                if not job or PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) != token:
+                    continue
                 job["status"] = "running"
                 job["detail"] = "Starting HLS packaging."
                 job["updated_at"] = utcnow()
+            conversion_error: Exception | None = None
             try:
                 optimize_playback_row(row)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                conversion_error = exc
             finally:
                 preempted = False
                 with PLAYBACK_CONVERSION_JOB_LOCK:
@@ -5320,6 +5475,33 @@ def playback_conversion_worker() -> None:
                     if PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) == token:
                         PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
                         PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+                state: str | None = None
+                if claimed:
+                    try:
+                        with connect(settings.db_path) as job_conn:
+                            if conversion_error is None:
+                                complete_conversion_job(
+                                    job_conn,
+                                    media_id,
+                                    worker_id=worker_id,
+                                    lease_token=str(claimed["lease_token"]),
+                                    progress={"stage": "ready", "percent": 100.0},
+                                )
+                            else:
+                                state = fail_conversion_job(
+                                    job_conn,
+                                    media_id,
+                                    worker_id=worker_id,
+                                    lease_token=str(claimed["lease_token"]),
+                                    error=str(conversion_error),
+                                    retryable=True,
+                                    max_attempts=settings.worker_max_attempts,
+                                )
+                    except sqlite3.Error:
+                        state = None
+                if conversion_error is not None and state == "queued" and not preempted:
+                    _persist_hls_state(media_id, hls_status="pending", hls_error=None, hls_updated_at=utcnow())
+                    queue_playback_conversion_rows([row], source="scan")
                 if preempted:
                     hls.clear_cancel(media_id)
                     _persist_hls_state(media_id, hls_status="pending", hls_error=None, hls_updated_at=utcnow())
@@ -5379,14 +5561,25 @@ def queue_playback_conversion_rows(
     *,
     source: str,
     show_title: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     if not rows:
         return 0
     queued_rows: list[sqlite3.Row] = []
     priority = playback_conversion_queue_priority(source)
+    persistent_jobs: dict[int, dict[str, Any] | None] = {}
+    if conn is not None:
+        for row in rows:
+            media_id = int(row["id"])
+            queue_conversion_job(conn, media_id, priority=priority, source=source)
+            persistent_jobs[media_id] = get_conversion_job(conn, media_id)
+        conn.commit()
     for row in rows:
         item = media_item_to_dict(row) or {}
         media_id = int(row["id"])
+        persistent_job = persistent_jobs.get(media_id)
+        if persistent_job and persistent_job.get("status") == "running":
+            continue
         token = secrets.token_urlsafe(12)
         with PLAYBACK_CONVERSION_JOB_LOCK:
             existing_job = PLAYBACK_CONVERSION_JOBS.get(media_id)
@@ -5439,7 +5632,7 @@ def queue_playback_conversion_rows(
 def queue_playback_conversions_after_scan() -> int:
     with connect(settings.db_path) as conn:
         rows = playback_conversion_candidate_rows(conn)
-    return queue_playback_conversion_rows(rows, source="scan")
+        return queue_playback_conversion_rows(rows, source="scan", conn=conn)
 
 
 def playback_conversion_candidate_count() -> int:
@@ -7310,6 +7503,319 @@ async def download_subtitle(
     return {"status": "ok", "path": str(subtitle_path), "subtitle": row_to_dict(saved)}
 
 
+def _worker_source_identity(path: Path) -> dict[str, Any]:
+    try:
+        stat = path.stat()
+        return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    except OSError:
+        return {"size": None, "mtime_ns": None}
+
+
+def _worker_sidecar_identity(path: Path) -> dict[str, Any]:
+    try:
+        stat = path.stat()
+        return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    except OSError:
+        return {"path": str(path), "missing": True}
+
+
+def _worker_subtitle_sources(conn: sqlite3.Connection, media_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT path, language, label, format, source
+          FROM subtitles
+         WHERE media_id = ?
+         ORDER BY language, id
+        """,
+        (int(media_id),),
+    ).fetchall()
+    return [row_to_dict(row) or {} for row in rows]
+
+
+def _worker_version_context(
+    source: Path,
+    subtitle_sources: list[dict[str, Any]],
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "source_path": str(source),
+        "source_identity": _worker_source_identity(source),
+        "sidecar_identity": [
+            _worker_sidecar_identity(Path(str(item.get("path") or ""))) for item in subtitle_sources
+        ],
+        "plan": plan,
+    }
+
+
+@app.post("/api/workers/conversions/claim")
+def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_worker_token(user)
+    expired = requeue_expired_jobs(conn)
+    conn.commit()
+    for stale in expired:
+        staging_id = str(stale.get("staging_id") or "")
+        if re.fullmatch(r"[0-9a-f]{40}", staging_id):
+            shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+    claimed = claim_next_job(
+        conn,
+        worker_kind="remote",
+        worker_id=payload.worker_id,
+        lease_seconds=settings.worker_lease_seconds,
+    )
+    if not claimed:
+        return {"job": None, "retry_after_seconds": 5}
+    media_id = int(claimed["media_id"])
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        fail_conversion_job(
+            conn,
+            media_id,
+            worker_id=payload.worker_id,
+            lease_token=str(claimed["lease_token"]),
+            error="Media row disappeared while the job was being claimed",
+            retryable=False,
+            max_attempts=settings.worker_max_attempts,
+        )
+        return {"job": None, "retry_after_seconds": 5}
+    item = media_item_to_dict(row) or {}
+    source = Path(str(row["path"]))
+    subtitle_sources = _worker_subtitle_sources(conn, media_id)
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
+        PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+    playback_conversion_job_update(
+        media_id,
+        status="running",
+        source="remote",
+        detail=f"Claimed by {payload.worker_id}.",
+        percent=0.0,
+        error="",
+    )
+    return {
+        "job": {
+            "media_id": media_id,
+            "title": playback_conversion_title(item),
+            "show_title": item.get("show_title"),
+            "source_path": str(source),
+            "source_identity": _worker_source_identity(source),
+            "probe": item.get("media_probe") if isinstance(item.get("media_probe"), dict) else None,
+            "subtitle_sources": [
+                {**subtitle, "identity": _worker_sidecar_identity(Path(str(subtitle.get("path") or "")))}
+                for subtitle in subtitle_sources
+            ],
+            "lease_token": claimed["lease_token"],
+            "lease_expires_at": claimed["lease_expires_at"],
+            "staging_id": claimed["staging_id"],
+            "heartbeat_seconds": max(5, int(settings.worker_heartbeat_seconds)),
+            "hls": {
+                "ffmpeg_threads": max(1, int(settings.playback_ffmpeg_threads)),
+                "x264_preset": settings.hls_x264_preset,
+                "x264_crf": settings.hls_x264_crf,
+            },
+        }
+    }
+
+
+@app.post("/api/workers/conversions/{media_id}/heartbeat")
+def heartbeat_worker_conversion(
+    media_id: int,
+    payload: WorkerHeartbeatRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_worker_token(user)
+    progress = {
+        key: value
+        for key, value in {
+            "stage": payload.stage,
+            "detail": payload.detail,
+            "current": payload.current,
+            "total": payload.total,
+            "percent": payload.percent,
+        }.items()
+        if value is not None
+    }
+    job = heartbeat_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        lease_seconds=settings.worker_lease_seconds,
+        progress=progress,
+    )
+    if not job:
+        raise HTTPException(status_code=409, detail="Conversion lease is no longer valid")
+    playback_conversion_job_update(
+        media_id,
+        status="running",
+        source="remote",
+        detail=payload.detail or "Remote HLS packaging is running.",
+        current=payload.current,
+        total=payload.total,
+        percent=payload.percent,
+        error="",
+    )
+    return {"status": "ok", "cancel_requested": bool(job.get("cancel_requested"))}
+
+
+@app.post("/api/workers/conversions/{media_id}/complete")
+def complete_worker_conversion(
+    media_id: int,
+    payload: WorkerCompleteRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_worker_token(user)
+    if not re.fullmatch(r"[0-9a-f]{40}", payload.staging_id):
+        raise HTTPException(status_code=400, detail="Invalid staging identifier")
+    job = heartbeat_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        lease_seconds=settings.worker_lease_seconds,
+        progress={"stage": "validating", "percent": 99.0},
+    )
+    if not job or job.get("staging_id") != payload.staging_id:
+        raise HTTPException(status_code=409, detail="Conversion lease or staging identifier is no longer valid")
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    source = Path(str(row["path"]))
+    subtitle_sources = _worker_subtitle_sources(conn, media_id)
+    plan = payload.plan
+    if not isinstance(plan.get("hls"), dict) or not isinstance(plan.get("source"), dict):
+        raise HTTPException(status_code=400, detail="Worker returned an invalid HLS plan")
+    if str(plan["source"].get("path") or "") != str(source):
+        raise HTTPException(status_code=409, detail="Worker plan does not reference the canonical source path")
+    allowed_sidecars = {str(item.get("path") or "") for item in subtitle_sources}
+    plan_sidecars = {
+        str(item.get("path") or "")
+        for item in plan["hls"].get("subtitles", [])
+        if isinstance(item, dict) and item.get("sidecar")
+    }
+    if not plan_sidecars.issubset(allowed_sidecars):
+        raise HTTPException(status_code=409, detail="Worker plan references an unknown subtitle file")
+    version_context = _worker_version_context(source, subtitle_sources, plan)
+    expected_version = hls.package_version(source, plan, version_context=version_context)
+    if payload.version != expected_version:
+        raise HTTPException(status_code=409, detail="Source or HLS plan changed while the job was running")
+    settings.remote_processing_dir.mkdir(parents=True, exist_ok=True)
+    staging_root = (settings.remote_processing_dir / payload.staging_id).resolve()
+    if staging_root.parent != settings.remote_processing_dir.resolve():
+        raise HTTPException(status_code=400, detail="Invalid staging path")
+    now = utcnow()
+    conn.execute(
+        "UPDATE media SET hls_status = 'validating', hls_error = NULL, hls_updated_at = ?, updated_at = ? WHERE id = ?",
+        (now, now, media_id),
+    )
+    conn.commit()
+    try:
+        validation = hls.publish_staged_package(media_id, payload.version, staging_root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Staged HLS package failed validation: {exc}") from exc
+    audio_tracks, subtitle_tracks, video = hls_track_metadata(plan)
+    conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'ready', hls_version = ?, hls_error = NULL, hls_updated_at = ?,
+               playback_optimized_at = ?, media_probe = ?, processing_plan = ?, audio_tracks = ?,
+               subtitle_tracks = ?, duration_seconds = ?, width = ?, height = ?, updated_at = ?
+         WHERE id = ?
+        """,
+        (
+            payload.version,
+            now,
+            now,
+            encode_media_value("media_probe", payload.probe),
+            encode_media_value("processing_plan", plan),
+            encode_media_value("audio_tracks", audio_tracks),
+            encode_media_value("subtitle_tracks", subtitle_tracks),
+            plan["source"].get("duration_seconds"),
+            video.get("width"),
+            video.get("height"),
+            now,
+            media_id,
+        ),
+    )
+    conn.commit()
+    if not complete_conversion_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        progress={"stage": "ready", "percent": 100.0},
+    ):
+        raise HTTPException(status_code=409, detail="Conversion lease expired during publication")
+    playback_conversion_job_update(
+        media_id,
+        status="ready",
+        source="remote",
+        detail="HLS playback is ready.",
+        percent=100.0,
+        version=payload.version,
+        manifest=f"{payload.version}/master.m3u8",
+        error="",
+    )
+    emit_backend_event(
+        "playback_conversion",
+        "Remote HLS package published",
+        detail=f"{playback_conversion_title(media_item_to_dict(row) or {})}: {payload.version}",
+        media_id=media_id,
+        show_title=row["show_title"],
+        data={"version": payload.version, "worker_id": payload.worker_id, "validation": validation},
+    )
+    return {"status": "ready", "version": payload.version, "validation": validation}
+
+
+@app.post("/api/workers/conversions/{media_id}/fail")
+def fail_worker_conversion(
+    media_id: int,
+    payload: WorkerFailureRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_worker_token(user)
+    job = get_conversion_job(conn, media_id)
+    staging_id = str(job.get("staging_id") or "") if job else ""
+    state = fail_conversion_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        error=payload.error,
+        retryable=payload.retryable,
+        max_attempts=settings.worker_max_attempts,
+    )
+    if not state:
+        raise HTTPException(status_code=409, detail="Conversion lease is no longer valid")
+    if re.fullmatch(r"[0-9a-f]{40}", staging_id):
+        shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+    now = utcnow()
+    hls_status = "pending" if state == "queued" else "failed"
+    conn.execute(
+        "UPDATE media SET hls_status = ?, hls_error = ?, hls_updated_at = ?, updated_at = ? WHERE id = ?",
+        (hls_status, None if state == "queued" else payload.error, now, now, media_id),
+    )
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    conn.commit()
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        PLAYBACK_CONVERSION_JOBS.pop(media_id, None)
+        PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
+        PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
+    if state == "queued" and row:
+        queue_playback_conversion_rows([row], source="scan")
+    else:
+        playback_conversion_job_update(
+            media_id,
+            status="error",
+            source="remote",
+            detail="Remote HLS packaging failed.",
+            error=payload.error,
+        )
+    return {"status": state}
+
+
 @app.post("/api/media/{media_id}/hls/start")
 def start_hls(
     media_id: int,
@@ -7345,7 +7851,7 @@ def start_hls(
             "manifest": f"{version}/master.m3u8",
         }
 
-    queue_playback_conversion_rows([row], source="playback")
+    queue_playback_conversion_rows([row], source="playback", conn=conn)
     return JSONResponse(
         status_code=202,
         content={
@@ -7427,6 +7933,53 @@ def playback_conversion_audio_tracks(item: dict[str, Any]) -> list[int]:
     for index, track in enumerate(tracks):
         add_track(track.get("index") if isinstance(track, dict) and track.get("index") is not None else index)
     return ordered or [0]
+
+
+def hls_track_metadata(
+    plan: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    hls_plan = plan.get("hls") if isinstance(plan.get("hls"), dict) else {}
+    audio_tracks = [
+        {
+            "index": track.get("index"),
+            "stream_index": track.get("source_index"),
+            "codec": track.get("codec"),
+            "language": track.get("language"),
+            "title": track.get("title"),
+            "channels": track.get("channels"),
+            "channel_layout": track.get("channel_layout"),
+            "default": track.get("default"),
+            "label": " · ".join(
+                part
+                for part in [
+                    str(track.get("title") or "").strip(),
+                    str(track.get("language") or "").upper() if track.get("language") != "und" else "",
+                    str(track.get("codec") or "").upper(),
+                    f"{track.get('channels')}ch" if track.get("channels") else "",
+                ]
+                if part
+            ),
+        }
+        for track in hls_plan.get("audio", [])
+        if isinstance(track, dict)
+    ]
+    subtitle_tracks = [
+        {
+            "index": track.get("index"),
+            "stream_index": track.get("source_index"),
+            "codec": track.get("codec"),
+            "kind": track.get("kind"),
+            "language": track.get("language"),
+            "title": track.get("title"),
+            "default": track.get("default"),
+            "forced": track.get("forced"),
+            "hearing_impaired": track.get("hearing_impaired"),
+        }
+        for track in hls_plan.get("subtitles", [])
+        if isinstance(track, dict) and not track.get("sidecar")
+    ]
+    video = hls_plan.get("video") if isinstance(hls_plan.get("video"), dict) else {}
+    return audio_tracks, subtitle_tracks, video
 
 
 def playback_conversion_ready(row: sqlite3.Row | dict[str, Any]) -> bool:
@@ -7797,7 +8350,7 @@ def optimize_media_playback(media_id: int, user: User, conn: Db) -> dict[str, An
         )
         status = "ready"
     else:
-        queue_playback_conversion_rows([row], source="manual")
+        queue_playback_conversion_rows([row], source="manual", conn=conn)
         status = "queued"
     return {
         "status": status,
@@ -7854,7 +8407,7 @@ def optimize_series_playback(show_title: str, user: User, conn: Db) -> dict[str,
         (show_title,),
     ).fetchall()
     if rows:
-        queue_playback_conversion_rows(rows, source="manual_series", show_title=show_title)
+        queue_playback_conversion_rows(rows, source="manual_series", show_title=show_title, conn=conn)
     return {"status": "queued", "show_title": show_title, "total": len(rows)}
 
 

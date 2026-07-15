@@ -3925,6 +3925,9 @@ function renderSettings() {
   el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
   el("settings-music-taste").value = state.settings?.music_taste_description || "";
   el("settings-status").textContent = "";
+  const workerScopeOption = el("api-token-scope")?.querySelector('option[value="worker"]');
+  if (workerScopeOption) workerScopeOption.hidden = !isAdmin();
+  if (!isAdmin() && el("api-token-scope")) el("api-token-scope").value = "api";
   renderBrandMark();
   renderMetadataCleanup();
   renderApiTokens();
@@ -4300,7 +4303,7 @@ function renderApiTokens() {
 }
 
 function apiTokenLine(token) {
-  const parts = [`Prefix ${token.token_prefix || "hidden"}`];
+  const parts = [token.scope === "worker" ? "Conversion worker" : "API client", `Prefix ${token.token_prefix || "hidden"}`];
   if (token.last_used_at) parts.push(`last used ${formatDateTime(token.last_used_at)}`);
   else parts.push("never used");
   if (token.revoked_at) parts.push(`revoked ${formatDateTime(token.revoked_at)}`);
@@ -4321,6 +4324,7 @@ async function createApiToken(event) {
   event.preventDefault();
   const input = el("api-token-name");
   const name = input.value.trim();
+  const scope = el("api-token-scope")?.value || "api";
   if (!name) {
     showToast("Token name required", "Add a short name for this token.", 8000);
     input.focus();
@@ -4331,11 +4335,12 @@ async function createApiToken(event) {
   try {
     const created = await api("/api/tokens", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, scope }),
     });
     state.apiTokenCreated = { name: created.item?.name || name, token: created.token };
     state.apiTokens = [created.item, ...state.apiTokens.filter((item) => item.id !== created.item.id)];
     input.value = "";
+    if (el("api-token-scope")) el("api-token-scope").value = "api";
     renderApiTokens();
     showToast("API token created", "Copy it before leaving settings.");
   } catch (error) {

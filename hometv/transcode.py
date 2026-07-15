@@ -516,32 +516,53 @@ class HlsManager:
             "warnings": warnings,
         }
 
-    def _package_version(self, source: Path, plan: dict[str, Any]) -> str:
-        try:
-            stat = source.stat()
-            source_identity = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-        except OSError:
-            source_identity = {"size": None, "mtime_ns": None}
-        sidecar_identity: list[dict[str, Any]] = []
-        for subtitle in plan["hls"].get("subtitles", []):
-            path_value = subtitle.get("path")
-            if not path_value:
-                continue
-            path = Path(path_value)
+    def _package_version(
+        self,
+        source: Path,
+        plan: dict[str, Any],
+        version_context: dict[str, Any] | None = None,
+    ) -> str:
+        context = version_context or {}
+        source_name = str(context.get("source_path") or source.resolve())
+        source_identity = context.get("source_identity")
+        if not isinstance(source_identity, dict):
             try:
-                stat = path.stat()
-                sidecar_identity.append({"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+                stat = source.stat()
+                source_identity = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
             except OSError:
-                sidecar_identity.append({"path": str(path), "missing": True})
+                source_identity = {"size": None, "mtime_ns": None}
+        sidecar_identity = context.get("sidecar_identity")
+        if not isinstance(sidecar_identity, list):
+            sidecar_identity = []
+            for subtitle in plan["hls"].get("subtitles", []):
+                path_value = subtitle.get("path")
+                if not path_value:
+                    continue
+                path = Path(path_value)
+                try:
+                    stat = path.stat()
+                    sidecar_identity.append({"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+                except OSError:
+                    sidecar_identity.append({"path": str(path), "missing": True})
+        version_plan = context.get("plan") if isinstance(context.get("plan"), dict) else plan
         digest = hashlib.sha256(
             json.dumps(
-                {"source": str(source.resolve()), "identity": source_identity, "sidecars": sidecar_identity, "plan": plan},
+                {"source": source_name, "identity": source_identity, "sidecars": sidecar_identity, "plan": version_plan},
                 sort_keys=True,
                 separators=(",", ":"),
                 default=str,
             ).encode("utf-8")
         ).hexdigest()
         return f"v{digest[:16]}"
+
+    def package_version(
+        self,
+        source: Path,
+        plan: dict[str, Any],
+        *,
+        version_context: dict[str, Any] | None = None,
+    ) -> str:
+        return self._package_version(source, plan, version_context)
 
     def _run_ffmpeg(self, media_id: int, command: list[str], log_path: Path) -> None:
         self._raise_if_cancelled(media_id)
@@ -942,6 +963,30 @@ class HlsManager:
         temporary.write_text(json.dumps({"version": version}, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, self.current_pointer_path(media_id))
 
+    def publish_staged_package(self, media_id: int, version: str, staged_root: Path) -> dict[str, Any]:
+        if not re.fullmatch(r"v[0-9a-f]{16}", version):
+            raise ValueError("Invalid HLS version")
+        media_id = int(media_id)
+        staged_root = staged_root.resolve()
+        with self._media_lock(media_id):
+            metadata_path = staged_root / "package.json"
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError("Staged HLS package has invalid package metadata") from exc
+            if str(metadata.get("version") or "") != version:
+                raise RuntimeError("Staged HLS package version does not match the lease")
+            validation = self.validate_package(staged_root)
+            final_root = self.version_dir(media_id, version)
+            final_root.parent.mkdir(parents=True, exist_ok=True)
+            if final_root.exists():
+                self.validate_package(final_root)
+                shutil.rmtree(staged_root, ignore_errors=True)
+            else:
+                os.replace(staged_root, final_root)
+            self._publish_current(media_id, version)
+            return validation
+
     def package(
         self,
         media_id: int,
@@ -951,6 +996,7 @@ class HlsManager:
         plan: dict[str, Any] | None = None,
         subtitle_sources: list[dict[str, Any]] | None = None,
         progress: ProgressCallback | None = None,
+        version_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         media_id = int(media_id)
         source = source.resolve()
@@ -960,7 +1006,7 @@ class HlsManager:
             self._raise_if_cancelled(media_id)
             processing_plan = plan or self.build_plan(source, source_probe, subtitle_sources=subtitle_sources)
             self._raise_if_cancelled(media_id)
-            version = self._package_version(source, processing_plan)
+            version = self._package_version(source, processing_plan, version_context)
             final_root = self.version_dir(media_id, version)
             if final_root.exists():
                 self.validate_package(final_root)

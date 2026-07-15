@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS user_api_tokens (
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   token_prefix TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'api',
   created_at TEXT NOT NULL,
   last_used_at TEXT,
   revoked_at TEXT
@@ -159,6 +160,33 @@ CREATE TABLE IF NOT EXISTS downloads (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS playback_conversion_jobs (
+  media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'queued',
+  priority INTEGER NOT NULL DEFAULT 20,
+  source TEXT NOT NULL DEFAULT 'scan',
+  worker_kind TEXT,
+  worker_id TEXT,
+  lease_token_hash TEXT,
+  lease_expires_at TEXT,
+  staging_id TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  progress TEXT,
+  error TEXT,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  CHECK (status IN ('queued', 'running', 'ready', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_claim
+  ON playback_conversion_jobs(status, priority, created_at, media_id);
+
+CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_lease
+  ON playback_conversion_jobs(status, lease_expires_at);
 
 CREATE TABLE IF NOT EXISTS user_media_progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -470,6 +498,10 @@ USER_LIST_COLUMN_DEFINITIONS = {
     "is_temporary": "INTEGER NOT NULL DEFAULT 0",
 }
 
+USER_API_TOKEN_COLUMN_DEFINITIONS = {
+    "scope": "TEXT NOT NULL DEFAULT 'api'",
+}
+
 
 DISC_FOLDER_RE = re.compile(r"^(?:cd|disc|disk)\s*[-_ ]?\s*\d+$", re.I)
 
@@ -741,6 +773,7 @@ def init_db(settings: Settings) -> None:
         ensure_media_columns(conn)
         ensure_album_schema(conn)
         ensure_catalog_indexes(conn)
+        ensure_user_api_token_columns(conn)
         backfill_media_album_ids(conn)
         reconcile_music_albums(conn)
         conn.execute("ANALYZE")
@@ -813,6 +846,13 @@ def ensure_catalog_indexes(conn: sqlite3.Connection) -> None:
           ON user_notifications(user_id, created_at DESC, id DESC);
         """
     )
+
+
+def ensure_user_api_token_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(user_api_tokens)").fetchall()}
+    for column, definition in USER_API_TOKEN_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE user_api_tokens ADD COLUMN {column} {definition}")
 
 
 def catalog_revision(conn: sqlite3.Connection) -> int:

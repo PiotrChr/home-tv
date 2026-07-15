@@ -2072,7 +2072,7 @@ nav {
 }
 
 .api-token-form {
-  grid-template-columns: minmax(180px, 1fr) auto;
+  grid-template-columns: minmax(180px, 1fr) minmax(150px, auto) auto;
 }
 
 .api-token-created {

@@ -103,6 +103,35 @@ with `HOME_TV_PLAYBACK_CONVERSION_WORKERS` and
 `veryfast`) and `HOME_TV_HLS_X264_CRF` (default `20`) control the video encoder
 only when the source actually requires video transcoding.
 
+### Using another computer as a conversion worker
+
+Home TV can lease queued HLS jobs to another computer without sharing its
+SQLite database. The remote worker reads source media through local mounts,
+converts in local scratch space, and uploads only a complete immutable package
+to `transcodes/.remote-processing`. The server validates that package, checks
+that the source and plan did not change, and atomically publishes it. Expired
+leases are automatically requeued, so sleep, network loss, and a server
+redeploy do not strand unfinished work.
+
+On the server, sign in as an admin and create a **Conversion worker** token in
+Settings → API access. On the Mac, mount the Home TV data share at
+`/Volumes/fast/home-tv` and the downloads share at
+`/Volumes/bulk1/downloads`, then run from this checkout:
+
+```bash
+export HOME_TV_WORKER_TOKEN='htw_copy-the-token-here'
+python -m hometv.worker \
+  --server https://hometv.home \
+  --concurrency 2
+```
+
+The Mac defaults match those mount points. Use repeated
+`--map /server/prefix=/local/path` options for different mounts and
+`--publish-root` for a different shared transcode directory. Add `--insecure`
+only when the Home TV TLS certificate is not trusted by the Mac. `--once` is
+useful for a one-job smoke test. The worker never opens or modifies
+`home-tv.sqlite` and never writes `current.json`.
+
 ## Playback regression tests
 
 The normal pytest suite includes FFmpeg-backed playback contract tests. They
@@ -222,6 +251,10 @@ metadata/artwork.
   `1` to avoid saturating a small server.
 - `HOME_TV_PLAYBACK_FFMPEG_THREADS`: FFmpeg threads per video encode; defaults to
   up to `4` host cores.
+- `HOME_TV_WORKER_LEASE_SECONDS`, `HOME_TV_WORKER_HEARTBEAT_SECONDS`: remote
+  worker lease and renewal timing; defaults to `120` and `20` seconds.
+- `HOME_TV_WORKER_MAX_ATTEMPTS`: maximum automatic attempts before a conversion
+  remains failed for admin review; defaults to `3`.
 - `HOME_TV_HLS_X264_PRESET`, `HOME_TV_HLS_X264_CRF`: H.264 encoder speed/quality
   controls used only when video cannot be safely copied; defaults to `veryfast`
   and `20`.

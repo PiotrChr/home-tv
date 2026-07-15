@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import httpx
+
+from .config import Settings
+from .transcode import HlsManager
+
+
+class LeaseLost(RuntimeError):
+    pass
+
+
+def parse_path_mapping(value: str) -> tuple[str, Path]:
+    server, separator, local = value.partition("=")
+    server = server.strip().rstrip("/") or "/"
+    if not separator or not server.startswith("/") or not local.strip():
+        raise argparse.ArgumentTypeError("path mappings must use /server/prefix=/local/path")
+    return server, Path(local.strip()).expanduser().resolve()
+
+
+def map_server_path(path: str, mappings: list[tuple[str, Path]]) -> Path:
+    selected = str(PurePosixPath(path))
+    for server, local in sorted(mappings, key=lambda item: len(item[0]), reverse=True):
+        if selected == server:
+            return local
+        prefix = server.rstrip("/") + "/"
+        if selected.startswith(prefix):
+            relative = selected[len(prefix) :]
+            return local.joinpath(*PurePosixPath(relative).parts)
+    raise ValueError(f"No local path mapping covers {path}")
+
+
+def canonicalize_plan(
+    local_plan: dict[str, Any],
+    *,
+    server_source: str,
+    sidecar_paths: dict[str, str],
+) -> dict[str, Any]:
+    plan = copy.deepcopy(local_plan)
+    plan["source"]["path"] = server_source
+    for subtitle in plan["hls"].get("subtitles", []):
+        if not isinstance(subtitle, dict) or not subtitle.get("sidecar"):
+            continue
+        local_path = str(Path(str(subtitle.get("path") or "")).resolve())
+        if local_path not in sidecar_paths:
+            raise ValueError(f"No canonical path is known for subtitle {local_path}")
+        subtitle["path"] = sidecar_paths[local_path]
+    return plan
+
+
+def canonicalize_probe(probe: dict[str, Any], server_source: str) -> dict[str, Any]:
+    canonical = copy.deepcopy(probe)
+    format_data = canonical.get("format")
+    if isinstance(format_data, dict):
+        format_data["filename"] = server_source
+    return canonical
+
+
+class RemoteConversionWorker:
+    def __init__(
+        self,
+        *,
+        server_url: str,
+        token: str,
+        worker_id: str,
+        mappings: list[tuple[str, Path]],
+        publish_root: Path,
+        scratch_root: Path,
+        insecure: bool = False,
+    ) -> None:
+        self.server_url = server_url.rstrip("/")
+        self.worker_id = worker_id
+        self.mappings = mappings
+        self.publish_root = publish_root.expanduser().resolve()
+        self.scratch_root = scratch_root.expanduser().resolve()
+        self.client = httpx.Client(
+            base_url=self.server_url,
+            headers={"Authorization": f"Bearer {token}"},
+            verify=not insecure,
+            timeout=httpx.Timeout(900.0, connect=15.0),
+        )
+        self.stop = threading.Event()
+
+    def close(self) -> None:
+        self.client.close()
+
+    def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        response = self.client.request(method, path, **kwargs)
+        if response.status_code == 409:
+            raise LeaseLost(response.text)
+        response.raise_for_status()
+        if not response.content:
+            return {}
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Home TV returned an invalid response for {path}")
+        return payload
+
+    def claim(self) -> dict[str, Any] | None:
+        payload = self.request(
+            "POST",
+            "/api/workers/conversions/claim",
+            json={"worker_id": self.worker_id},
+        )
+        job = payload.get("job")
+        return job if isinstance(job, dict) else None
+
+    def heartbeat(self, job: dict[str, Any], progress: dict[str, Any]) -> dict[str, Any]:
+        return self.request(
+            "POST",
+            f"/api/workers/conversions/{int(job['media_id'])}/heartbeat",
+            json={
+                "worker_id": self.worker_id,
+                "lease_token": job["lease_token"],
+                **progress,
+            },
+        )
+
+    def fail(self, job: dict[str, Any], error: str, *, retryable: bool = True) -> None:
+        self.request(
+            "POST",
+            f"/api/workers/conversions/{int(job['media_id'])}/fail",
+            json={
+                "worker_id": self.worker_id,
+                "lease_token": job["lease_token"],
+                "error": error[-4000:] or "Remote conversion failed",
+                "retryable": retryable,
+            },
+        )
+
+    def _upload(self, package_root: Path, staging_id: str) -> Path:
+        remote_root = self.publish_root / ".remote-processing"
+        remote_root.mkdir(parents=True, exist_ok=True)
+        destination = remote_root / staging_id
+        temporary = remote_root / f".copying-{staging_id}-{uuid.uuid4().hex}"
+        if destination.exists():
+            shutil.rmtree(destination)
+        try:
+            shutil.copytree(package_root, temporary, copy_function=shutil.copy2)
+            os.replace(temporary, destination)
+        except Exception:
+            shutil.rmtree(temporary, ignore_errors=True)
+            raise
+        return destination
+
+    def process(self, job: dict[str, Any]) -> None:
+        media_id = int(job["media_id"])
+        server_source = str(job["source_path"])
+        source = map_server_path(server_source, self.mappings)
+        if not source.is_file():
+            raise FileNotFoundError(f"Mapped media source does not exist: {source}")
+        expected_size = (job.get("source_identity") or {}).get("size")
+        if expected_size is not None and source.stat().st_size != int(expected_size):
+            raise RuntimeError("Mapped media source size differs from the server's source")
+
+        local_subtitles: list[dict[str, Any]] = []
+        sidecar_paths: dict[str, str] = {}
+        sidecar_identity: list[dict[str, Any]] = []
+        for item in job.get("subtitle_sources") or []:
+            if not isinstance(item, dict):
+                continue
+            server_path = str(item.get("path") or "")
+            local_path = map_server_path(server_path, self.mappings)
+            local_item = {key: value for key, value in item.items() if key != "identity"}
+            local_item["path"] = str(local_path)
+            local_subtitles.append(local_item)
+            sidecar_paths[str(local_path.resolve())] = server_path
+            identity = item.get("identity") if isinstance(item.get("identity"), dict) else {"path": server_path}
+            sidecar_identity.append(identity)
+
+        self.scratch_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"home-tv-{media_id}-", dir=self.scratch_root) as scratch_name:
+            scratch = Path(scratch_name)
+            hls_config = job.get("hls") if isinstance(job.get("hls"), dict) else {}
+            worker_settings = Settings(
+                data_dir=scratch,
+                playback_ffmpeg_threads=max(1, int(hls_config.get("ffmpeg_threads") or 4)),
+                hls_x264_preset=str(hls_config.get("x264_preset") or "veryfast"),
+                hls_x264_crf=int(hls_config.get("x264_crf") or 20),
+            )
+            manager = HlsManager(worker_settings)
+            progress_lock = threading.Lock()
+            progress: dict[str, Any] = {
+                "stage": "probing",
+                "detail": "Remote worker is probing media.",
+                "percent": 0.0,
+            }
+            lease_lost = threading.Event()
+            heartbeat_stop = threading.Event()
+
+            def heartbeat_loop() -> None:
+                interval = max(5, int(job.get("heartbeat_seconds") or 20))
+                while not heartbeat_stop.wait(interval):
+                    with progress_lock:
+                        current = dict(progress)
+                    try:
+                        response = self.heartbeat(job, current)
+                        if response.get("cancel_requested"):
+                            lease_lost.set()
+                            manager.request_cancel(media_id)
+                            return
+                    except LeaseLost:
+                        lease_lost.set()
+                        manager.request_cancel(media_id)
+                        return
+                    except httpx.HTTPError:
+                        # A temporary server/network outage is tolerated until the lease expires.
+                        continue
+
+            heartbeat_thread = threading.Thread(
+                target=heartbeat_loop,
+                name=f"home-tv-heartbeat-{media_id}",
+                daemon=True,
+            )
+            heartbeat_thread.start()
+            try:
+                probe = job.get("probe") if isinstance(job.get("probe"), dict) else manager.probe_source(source)
+                local_plan = manager.build_plan(source, probe, subtitle_sources=local_subtitles)
+                canonical_plan = canonicalize_plan(
+                    local_plan,
+                    server_source=server_source,
+                    sidecar_paths=sidecar_paths,
+                )
+                canonical_probe = canonicalize_probe(probe, server_source)
+                version_context = {
+                    "source_path": server_source,
+                    "source_identity": job.get("source_identity") or {},
+                    "sidecar_identity": sidecar_identity,
+                    "plan": canonical_plan,
+                }
+
+                def report(stage: str, current: int, total: int) -> None:
+                    with progress_lock:
+                        progress.update(
+                            {
+                                "stage": stage,
+                                "detail": f"Remote worker: {stage} {current}/{total}",
+                                "current": current,
+                                "total": total,
+                                "percent": 100.0 if total <= 0 else current / total * 100.0,
+                            }
+                        )
+
+                result = manager.package(
+                    media_id,
+                    source,
+                    probe=probe,
+                    plan=local_plan,
+                    subtitle_sources=local_subtitles,
+                    progress=report,
+                    version_context=version_context,
+                )
+                if lease_lost.is_set():
+                    raise LeaseLost("Conversion lease was lost while packaging")
+                version = str(result["version"])
+                package_root = manager.version_dir(media_id, version)
+                with progress_lock:
+                    progress.update(
+                        {"stage": "uploading", "detail": "Uploading the complete HLS package.", "percent": 98.0}
+                    )
+                self.heartbeat(job, dict(progress))
+                self._upload(package_root, str(job["staging_id"]))
+                if lease_lost.is_set():
+                    raise LeaseLost("Conversion lease was lost while uploading")
+                self.request(
+                    "POST",
+                    f"/api/workers/conversions/{media_id}/complete",
+                    json={
+                        "worker_id": self.worker_id,
+                        "lease_token": job["lease_token"],
+                        "staging_id": job["staging_id"],
+                        "version": version,
+                        "probe": canonical_probe,
+                        "plan": canonical_plan,
+                    },
+                )
+                print(f"published {media_id} {version} {job.get('title') or ''}", flush=True)
+            finally:
+                heartbeat_stop.set()
+                heartbeat_thread.join(timeout=5)
+
+    def run_slot(self, *, once: bool, poll_seconds: float) -> int:
+        completed = 0
+        while not self.stop.is_set():
+            try:
+                job = self.claim()
+            except httpx.HTTPError as exc:
+                print(f"claim failed: {exc}", file=sys.stderr, flush=True)
+                if once:
+                    return completed
+                self.stop.wait(poll_seconds)
+                continue
+            if not job:
+                if once:
+                    return completed
+                self.stop.wait(poll_seconds)
+                continue
+            try:
+                self.process(job)
+                completed += 1
+            except LeaseLost as exc:
+                print(f"lease lost for {job.get('media_id')}: {exc}", file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"conversion failed for {job.get('media_id')}: {exc}", file=sys.stderr, flush=True)
+                try:
+                    self.fail(job, str(exc), retryable=True)
+                except (LeaseLost, httpx.HTTPError) as report_error:
+                    print(f"failure report was not accepted: {report_error}", file=sys.stderr, flush=True)
+            if once:
+                return completed
+        return completed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run this computer as a leased Home TV HLS conversion worker")
+    parser.add_argument("--server", default=os.getenv("HOME_TV_SERVER_URL", "https://hometv.home"))
+    parser.add_argument("--token", default=os.getenv("HOME_TV_WORKER_TOKEN", ""))
+    parser.add_argument(
+        "--worker-id",
+        default=os.getenv("HOME_TV_WORKER_ID", f"{socket.gethostname()}-{os.getpid()}"),
+    )
+    parser.add_argument("--map", dest="mappings", action="append", type=parse_path_mapping, default=[])
+    parser.add_argument(
+        "--publish-root",
+        type=Path,
+        default=Path(os.getenv("HOME_TV_WORKER_PUBLISH_ROOT", "/Volumes/fast/home-tv/transcodes")),
+    )
+    parser.add_argument(
+        "--scratch-root",
+        type=Path,
+        default=Path(os.getenv("HOME_TV_WORKER_SCRATCH_ROOT", tempfile.gettempdir())) / "home-tv-worker",
+    )
+    parser.add_argument("--concurrency", type=int, default=2)
+    parser.add_argument("--poll-seconds", type=float, default=5.0)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if not args.token:
+        print("A worker token is required via --token or HOME_TV_WORKER_TOKEN", file=sys.stderr)
+        return 2
+    mappings = args.mappings or [
+        ("/data", Path("/Volumes/fast/home-tv")),
+        ("/data/movies", Path("/Volumes/fast/home-tv/movies")),
+        ("/data/tv", Path("/Volumes/fast/home-tv/tv")),
+        ("/data/music", Path("/Volumes/fast/home-tv/music")),
+        ("/downloads", Path("/Volumes/bulk1/downloads")),
+        ("/subtitles", Path("/Volumes/fast/home-tv/subtitles")),
+    ]
+    worker = RemoteConversionWorker(
+        server_url=args.server,
+        token=args.token,
+        worker_id=args.worker_id,
+        mappings=mappings,
+        publish_root=args.publish_root,
+        scratch_root=args.scratch_root,
+        insecure=args.insecure,
+    )
+    concurrency = 1 if args.once else max(1, min(8, int(args.concurrency)))
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="home-tv-remote") as executor:
+            futures = [
+                executor.submit(worker.run_slot, once=args.once, poll_seconds=max(1.0, args.poll_seconds))
+                for _ in range(concurrency)
+            ]
+            total = sum(future.result() for future in futures)
+        return 0 if total or not args.once else 3
+    except KeyboardInterrupt:
+        worker.stop.set()
+        return 130
+    finally:
+        worker.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
