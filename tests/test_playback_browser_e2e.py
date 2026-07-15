@@ -43,19 +43,17 @@ def playback_app(tmp_path: Path):
         source = Path(source_env).expanduser().resolve()
         if not source.exists():
             raise AssertionError(f"HOME_TV_PLAYBACK_E2E_SOURCE does not exist: {source}")
-        source_summary = probe_media_summary(source)
         title = source.stem
-        duration_seconds = float(source_summary.get("duration_seconds") or 0) or 24.0
-        audio_tracks = source_summary.get("audio_tracks") or [
-            {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}
-        ]
         show_title = "Playback Fixture"
     else:
-        source = make_problem_video(tmp_path, duration=24)
+        source = make_problem_video(tmp_path, duration=24, audio_languages=("eng", "jpn"))
         title = "Playback Regression S01E01"
-        duration_seconds = 24.0
-        audio_tracks = [{"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3 · 6ch"}]
         show_title = "Playback Regression"
+    source_summary = probe_media_summary(source)
+    duration_seconds = float(source_summary.get("duration_seconds") or 0) or 24.0
+    audio_tracks = source_summary.get("audio_tracks") or [
+        {"index": 0, "codec": "ac3", "language": "eng", "label": "ENG · AC3"}
+    ]
     subtitle = tmp_path / "problem.en.vtt"
     subtitle.write_text(
         "WEBVTT\n\n"
@@ -146,6 +144,7 @@ def playback_app(tmp_path: Path):
             "media_id": media_id,
             "source": str(source),
             "duration_seconds": duration_seconds,
+            "audio_tracks": audio_tracks,
             "optimized_before_playback": optimized_before_playback,
         }
     finally:
@@ -362,6 +361,7 @@ def seek_to(driver, fraction: float) -> None:
 
 def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> None:
     from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import Select
 
     browser.get(playback_app["base_url"])
     wait_until(browser, lambda: browser.find_element(By.ID, "auth-register-tab"), timeout=20)
@@ -399,6 +399,7 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
     browser.execute_script(
         """
         window.__playbackHlsEvents = [];
+        window.__playbackAudioEvents = [];
         if (state.hls && window.Hls) {
           state.hls.on(window.Hls.Events.ERROR, (_event, data) => {
             window.__playbackHlsEvents.push({
@@ -410,6 +411,11 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
               url: data?.context?.url || '',
             });
           });
+          for (const name of [window.Hls.Events.AUDIO_TRACK_SWITCHING, window.Hls.Events.AUDIO_TRACK_SWITCHED]) {
+            state.hls.on(name, (_event, data) => {
+              window.__playbackAudioEvents.push({ name, id: data?.id, url: data?.url || '' });
+            });
+          }
         }
         """
     )
@@ -425,6 +431,31 @@ def test_browser_hls_playback_seek_and_subtitle_track(playback_app, browser) -> 
     assert first["mode"] in {"HLS", "HLS Audio"}
     assert first["waitSeconds"] <= max_wait
     assert any(track["mode"] == "showing" for track in first["subtitleTracks"])
+
+    hls_js_supported = browser.execute_script("return Boolean(window.Hls && window.Hls.isSupported())")
+    if hls_js_supported:
+        assert browser.execute_script("return Boolean(state.hls)")
+    if hls_js_supported and len(playback_app["audio_tracks"]) > 1:
+        target_audio_track = int(playback_app["audio_tracks"][1].get("index", 1))
+        audio_select = Select(browser.find_element(By.ID, "audio-track-select"))
+        audio_select.select_by_value(str(target_audio_track))
+        wait_until(
+            browser,
+            lambda: browser.execute_script("return state.hls && state.hls.audioTrack === arguments[0]", target_audio_track),
+            timeout=20,
+            message="HLS.js did not select the requested audio track",
+        )
+        wait_until(
+            browser,
+            lambda: browser.execute_script(
+                "return window.__playbackAudioEvents.some((entry) => entry.name === Hls.Events.AUDIO_TRACK_SWITCHED && entry.id === arguments[0])",
+                target_audio_track,
+            ),
+            timeout=20,
+            message="HLS.js did not complete the requested audio-track switch",
+        )
+        switched = wait_for_playing_frames(browser, previous_frames=first["frames"], timeout=max_wait)
+        assert not switched["error"]
 
     seek_to(browser, 0.55)
     second = wait_for_seeked_playback(browser, 0.55, duration_seconds, previous_frames=first["frames"], timeout=max_wait)

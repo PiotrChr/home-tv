@@ -7112,18 +7112,7 @@ async function startHlsPlayback(options = {}) {
   state.pendingSeekPositionSeconds = null;
   state.selectedAudioTrackIndex = audioTrackIndex;
   state.selectedProgress = { ...(state.selectedProgress || {}), position_seconds: position, completed: false };
-  if (player.canPlayType("application/vnd.apple.mpegurl")) {
-    player.src = manifest;
-    player.addEventListener("loadedmetadata", () => {
-      applyNativeAudioTrack(player);
-      if (position > 0) {
-        try {
-          player.currentTime = position;
-        } catch (_error) {}
-      }
-      if (shouldAutoplay) player.play().catch(() => {});
-    }, { once: true });
-  } else if (window.Hls && window.Hls.isSupported()) {
+  if (window.Hls && window.Hls.isSupported()) {
     state.hls = new window.Hls({
       enableWorker: true,
       backBufferLength: 90,
@@ -7151,6 +7140,17 @@ async function startHlsPlayback(options = {}) {
     });
     state.hls.loadSource(manifest);
     state.hls.attachMedia(player);
+  } else if (player.canPlayType("application/vnd.apple.mpegurl")) {
+    player.src = manifest;
+    player.addEventListener("loadedmetadata", () => {
+      applyNativeAudioTrack(player);
+      if (position > 0) {
+        try {
+          player.currentTime = position;
+        } catch (_error) {}
+      }
+      if (shouldAutoplay) player.play().catch(() => {});
+    }, { once: true });
   } else {
     throw new Error("This browser does not support native HLS or Media Source Extensions.");
   }

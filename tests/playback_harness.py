@@ -24,28 +24,33 @@ def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, text=True, capture_output=True, **kwargs)
 
 
-def make_problem_video(tmp_path: Path, duration: int = 18) -> Path:
+def make_problem_video(
+    tmp_path: Path,
+    duration: int = 18,
+    audio_languages: tuple[str, ...] = ("eng",),
+) -> Path:
     require_ffmpeg()
     source = tmp_path / "problem-ac3-high10.mkv"
-    run(
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=640x360:rate=24:duration={duration}",
+    ]
+    for index in range(len(audio_languages)):
+        command.extend(
+            ["-f", "lavfi", "-i", f"sine=frequency={440 + index * 440}:sample_rate=48000:duration={duration}"]
+        )
+    command.extend(["-map", "0:v:0"])
+    for index in range(len(audio_languages)):
+        command.extend(["-map", f"{index + 1}:a:0"])
+    command.extend(
         [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"testsrc2=size=640x360:rate=24:duration={duration}",
-            "-f",
-            "lavfi",
-            "-i",
-            f"sine=frequency=880:sample_rate=48000:duration={duration}",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -60,11 +65,12 @@ def make_problem_video(tmp_path: Path, duration: int = 18) -> Path:
             "ac3",
             "-b:a",
             "192k",
-            "-metadata:s:a:0",
-            "language=eng",
-            str(source),
         ]
     )
+    for index, language in enumerate(audio_languages):
+        command.extend([f"-metadata:s:a:{index}", f"language={language}"])
+    command.append(str(source))
+    run(command)
     return source
 
 
