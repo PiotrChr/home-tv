@@ -4,6 +4,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -24,6 +25,13 @@ from .transcode import HlsManager
 
 class LeaseLost(RuntimeError):
     pass
+
+
+SMB_MTIME_TOLERANCE_NS = 1_000
+SMB_SHORT_NAME = re.compile(
+    r"^[A-Z0-9_]{1,6}~[A-Z0-9](?:\.[A-Z0-9]{1,3})?$",
+    re.IGNORECASE,
+)
 
 
 class DrainSignalHandler:
@@ -70,6 +78,92 @@ def map_server_path(path: str, mappings: list[tuple[str, Path]]) -> Path:
             relative = selected[len(prefix) :]
             return local.joinpath(*PurePosixPath(relative).parts)
     raise ValueError(f"No local path mapping covers {path}")
+
+
+def default_path_mappings() -> list[tuple[str, Path]]:
+    return [
+        ("/data", Path("/Volumes/fast/home-tv")),
+        ("/data/movies", Path("/Volumes/fast/Movies")),
+        ("/data/tv", Path("/Volumes/fast/TV")),
+        ("/data/music", Path("/Volumes/fast/Music")),
+        ("/downloads", Path("/Volumes/bulk1/downloads")),
+        ("/subtitles", Path("/Volumes/fast/home-tv/subtitles")),
+    ]
+
+
+def _identity_values(identity: dict[str, Any] | None) -> tuple[int, int] | None:
+    if not isinstance(identity, dict):
+        return None
+    try:
+        size = int(identity["size"])
+        mtime_ns = int(identity["mtime_ns"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if size < 0 or mtime_ns < 0:
+        return None
+    return size, mtime_ns
+
+
+def _identity_matches(path: Path, identity: tuple[int, int]) -> bool:
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    expected_size, expected_mtime_ns = identity
+    return (
+        stat.st_size == expected_size
+        and abs(stat.st_mtime_ns - expected_mtime_ns) <= SMB_MTIME_TOLERANCE_NS
+    )
+
+
+def resolve_mapped_file(
+    server_path: str,
+    mappings: list[tuple[str, Path]],
+    identity: dict[str, Any] | None,
+) -> Path:
+    """Resolve a canonical server file on a worker without guessing by title.
+
+    Some SMB clients expose overlong directory entries only through Samba's
+    opaque 8.3 aliases.  When the canonical mapped name is absent, a unique
+    alias in the same (canonically resolved) directory may be selected using
+    the server's size and mtime identity.  We deliberately do not recurse,
+    search the share, or consider ordinary sibling names: absent or ambiguous
+    identity evidence is safer to reject than to transcode the wrong file.
+    """
+
+    mapped = map_server_path(server_path, mappings)
+    expected = _identity_values(identity)
+    if mapped.is_file():
+        if expected is not None and not _identity_matches(mapped, expected):
+            raise RuntimeError(f"Mapped file identity differs from the server's source: {mapped}")
+        return mapped
+
+    parent = mapped.parent
+    if expected is None or not parent.is_dir():
+        raise FileNotFoundError(f"Mapped media source does not exist: {mapped}")
+
+    try:
+        matches = [
+            candidate
+            for candidate in parent.iterdir()
+            if SMB_SHORT_NAME.fullmatch(candidate.name)
+            and not candidate.is_symlink()
+            and candidate.is_file()
+            and _identity_matches(candidate, expected)
+        ]
+    except OSError as exc:
+        raise FileNotFoundError(
+            f"Could not inspect mapped media directory for {mapped}: {exc}"
+        ) from exc
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(sorted(candidate.name for candidate in matches))
+        raise RuntimeError(f"Mapped media source has ambiguous SMB aliases in {parent}: {names}")
+    raise FileNotFoundError(
+        f"Mapped media source does not exist and no identity-matching SMB alias was found: {mapped}"
+    )
 
 
 def canonicalize_plan(
@@ -188,12 +282,10 @@ class RemoteConversionWorker:
     def process(self, job: dict[str, Any]) -> None:
         media_id = int(job["media_id"])
         server_source = str(job["source_path"])
-        source = map_server_path(server_source, self.mappings)
-        if not source.is_file():
-            raise FileNotFoundError(f"Mapped media source does not exist: {source}")
-        expected_size = (job.get("source_identity") or {}).get("size")
-        if expected_size is not None and source.stat().st_size != int(expected_size):
-            raise RuntimeError("Mapped media source size differs from the server's source")
+        source_identity = (
+            job.get("source_identity") if isinstance(job.get("source_identity"), dict) else None
+        )
+        source = resolve_mapped_file(server_source, self.mappings, source_identity)
 
         local_subtitles: list[dict[str, Any]] = []
         sidecar_paths: dict[str, str] = {}
@@ -202,13 +294,15 @@ class RemoteConversionWorker:
             if not isinstance(item, dict):
                 continue
             server_path = str(item.get("path") or "")
-            local_path = map_server_path(server_path, self.mappings)
+            identity = item.get("identity") if isinstance(item.get("identity"), dict) else None
+            local_path = resolve_mapped_file(server_path, self.mappings, identity)
             local_item = {key: value for key, value in item.items() if key != "identity"}
             local_item["path"] = str(local_path)
+            if not local_item.get("format") and not local_path.suffix:
+                local_item["format"] = Path(server_path).suffix.lower().lstrip(".")
             local_subtitles.append(local_item)
             sidecar_paths[str(local_path.resolve())] = server_path
-            identity = item.get("identity") if isinstance(item.get("identity"), dict) else {"path": server_path}
-            sidecar_identity.append(identity)
+            sidecar_identity.append(identity or {"path": server_path})
 
         self.scratch_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f"home-tv-{media_id}-", dir=self.scratch_root) as scratch_name:
@@ -393,14 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    mappings = args.mappings or [
-        ("/data", Path("/Volumes/fast/home-tv")),
-        ("/data/movies", Path("/Volumes/fast/home-tv/movies")),
-        ("/data/tv", Path("/Volumes/fast/home-tv/tv")),
-        ("/data/music", Path("/Volumes/fast/home-tv/music")),
-        ("/downloads", Path("/Volumes/bulk1/downloads")),
-        ("/subtitles", Path("/Volumes/fast/home-tv/subtitles")),
-    ]
+    mappings = args.mappings or default_path_mappings()
     worker = RemoteConversionWorker(
         server_url=args.server,
         token=args.token,

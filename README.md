@@ -114,8 +114,8 @@ leases are automatically requeued, so sleep, network loss, and a server
 redeploy do not strand unfinished work.
 
 On the server, sign in as an admin and create a **Conversion worker** token in
-Settings → API access. On the Mac, mount the Home TV data share at
-`/Volumes/fast/home-tv` and the downloads share at
+Settings → API access. On the Mac, mount the fast share at `/Volumes/fast`
+(`Movies`, `TV`, `Music`, and `home-tv` beneath it) and the downloads share at
 `/Volumes/bulk1/downloads`, then run from this checkout:
 
 ```bash

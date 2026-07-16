@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
@@ -25,9 +26,11 @@ from hometv.worker import (
     DrainSignalHandler,
     RemoteConversionWorker,
     canonicalize_plan,
+    default_path_mappings,
     main as worker_main,
     map_server_path,
     parse_path_mapping,
+    resolve_mapped_file,
 )
 from tests.playback_harness import make_problem_video
 
@@ -396,6 +399,141 @@ def test_worker_path_mapping_and_canonical_plan_are_mount_independent(tmp_path: 
     )
     assert canonical["source"]["path"] == "/downloads/show/episode.mkv"
     assert canonical["hls"]["subtitles"][0]["path"] == "/downloads/show/episode.en.srt"
+
+
+def test_default_worker_mappings_use_the_media_share_roots() -> None:
+    mappings = dict(default_path_mappings())
+
+    assert mappings["/data"] == Path("/Volumes/fast/home-tv")
+    assert mappings["/data/movies"] == Path("/Volumes/fast/Movies")
+    assert mappings["/data/tv"] == Path("/Volumes/fast/TV")
+    assert mappings["/data/music"] == Path("/Volumes/fast/Music")
+    assert mappings["/downloads"] == Path("/Volumes/bulk1/downloads")
+    assert mappings["/subtitles"] == Path("/Volumes/fast/home-tv/subtitles")
+
+
+def test_worker_resolves_unique_smb_alias_by_server_identity(tmp_path: Path) -> None:
+    album = tmp_path / "album"
+    album.mkdir()
+    alias = album / "1O7YW9~B"
+    alias.write_bytes(b"unique flac payload")
+    stat = alias.stat()
+
+    resolved = resolve_mapped_file(
+        "/downloads/album/an overlong canonical track name.flac",
+        [("/downloads", tmp_path)],
+        {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns + 99},
+    )
+
+    assert resolved == alias
+
+
+def test_worker_does_not_treat_ordinary_identity_matching_sibling_as_smb_alias(tmp_path: Path) -> None:
+    album = tmp_path / "album"
+    album.mkdir()
+    sibling = album / "another-track.flac"
+    sibling.write_bytes(b"same size")
+    stat = sibling.stat()
+
+    with pytest.raises(FileNotFoundError, match="no identity-matching SMB alias"):
+        resolve_mapped_file(
+            "/downloads/album/missing-track.flac",
+            [("/downloads", tmp_path)],
+            {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns},
+        )
+
+
+def test_worker_rejects_ambiguous_identity_matching_smb_aliases(tmp_path: Path) -> None:
+    album = tmp_path / "album"
+    album.mkdir()
+    first = album / "ABCDEF~1"
+    second = album / "ABCDEF~2"
+    first.write_bytes(b"duplicate identity")
+    second.write_bytes(b"duplicate identity")
+    timestamp = first.stat().st_mtime_ns
+    os.utime(first, ns=(timestamp, timestamp))
+    os.utime(second, ns=(timestamp, timestamp))
+
+    with pytest.raises(RuntimeError, match="ambiguous SMB aliases") as raised:
+        resolve_mapped_file(
+            "/downloads/album/missing-track.flac",
+            [("/downloads", tmp_path)],
+            {"size": first.stat().st_size, "mtime_ns": timestamp},
+        )
+    assert "ABCDEF~1" in str(raised.value)
+    assert "ABCDEF~2" in str(raised.value)
+
+
+def test_worker_does_not_resolve_smb_alias_without_complete_identity(tmp_path: Path) -> None:
+    album = tmp_path / "album"
+    album.mkdir()
+    (album / "ABCDEF~1").write_bytes(b"payload")
+
+    with pytest.raises(FileNotFoundError, match="Mapped media source does not exist"):
+        resolve_mapped_file(
+            "/downloads/album/missing-track.flac",
+            [("/downloads", tmp_path)],
+            {"size": 7, "mtime_ns": None},
+        )
+
+
+def test_worker_rejects_exact_path_with_different_server_identity(tmp_path: Path) -> None:
+    source = tmp_path / "movie.flac"
+    source.write_bytes(b"local payload")
+    stat = source.stat()
+
+    with pytest.raises(RuntimeError, match="identity differs"):
+        resolve_mapped_file(
+            "/downloads/movie.flac",
+            [("/downloads", tmp_path)],
+            {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns + 10_000},
+        )
+
+
+def test_worker_alias_resolved_sidecar_keeps_canonical_path_and_format(tmp_path: Path) -> None:
+    media = tmp_path / "movie.mkv"
+    media.write_bytes(b"media")
+    alias = tmp_path / "ABCDEF~1"
+    alias.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+    stat = alias.stat()
+    server_sidecar = "/downloads/an overlong English subtitle filename.srt"
+    local_sidecar = resolve_mapped_file(
+        server_sidecar,
+        [("/downloads", tmp_path)],
+        {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns},
+    )
+    manager = HlsManager(Settings(data_dir=tmp_path / "data"))
+    plan = manager.build_plan(
+        media,
+        {
+            "format": {"duration": "1.0"},
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "48000",
+                    "channels": 2,
+                }
+            ],
+        },
+        subtitle_sources=[
+            {
+                "path": str(local_sidecar),
+                "format": Path(server_sidecar).suffix.lstrip("."),
+                "language": "eng",
+                "label": "English",
+            }
+        ],
+    )
+
+    assert plan["hls"]["subtitles"][0]["codec"] == "srt"
+    canonical = canonicalize_plan(
+        plan,
+        server_source="/downloads/movie.mkv",
+        sidecar_paths={str(local_sidecar.resolve()): server_sidecar},
+    )
+    assert canonical["hls"]["subtitles"][0]["path"] == server_sidecar
 
 
 def test_version_context_produces_the_same_version_across_mount_paths(tmp_path: Path) -> None:

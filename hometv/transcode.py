@@ -475,6 +475,8 @@ class HlsManager:
         for index, source_item in enumerate(subtitle_sources or []):
             path = Path(str(source_item.get("path") or ""))
             extension = path.suffix.lower().lstrip(".")
+            if not extension:
+                extension = str(source_item.get("format") or "").lower().lstrip(".")
             if extension not in {"ass", "srt", "ssa", "vtt"}:
                 warnings.append(f"Sidecar subtitle {path.name} has unsupported format {extension or 'unknown'}")
                 continue
