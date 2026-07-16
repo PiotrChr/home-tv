@@ -417,7 +417,11 @@ class RemoteConversionWorker:
             )
             heartbeat_thread.start()
             try:
-                probe = job.get("probe") if isinstance(job.get("probe"), dict) else manager.probe_source(source)
+                probe = (
+                    job.get("probe")
+                    if isinstance(job.get("probe"), dict)
+                    else manager.probe_source(source, media_id=media_id)
+                )
                 local_plan = manager.build_plan(source, probe, subtitle_sources=local_subtitles)
                 canonical_plan = canonicalize_plan(
                     local_plan,

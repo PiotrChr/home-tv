@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +24,8 @@ HLS_AUDIO_CODEC = "aac"
 HLS_SAFE_VIDEO_PIXEL_FORMATS = {"yuv420p", "yuvj420p"}
 HLS_TEXT_SUBTITLE_CODECS = {"ass", "mov_text", "ssa", "subrip", "text", "webvtt"}
 HLS_IMAGE_SUBTITLE_CODECS = {"dvb_subtitle", "dvd_subtitle", "hdmv_pgs_subtitle", "pgssub", "xsub"}
+FFPROBE_TIMEOUT_SECONDS = 60
+FFPROBE_TIMEOUT_ATTEMPTS = 2
 ProgressCallback = Callable[[str, int, int], None]
 
 
@@ -260,7 +263,7 @@ class HlsManager:
             raise ValueError("Invalid HLS asset path") from exc
         return target
 
-    def probe_source(self, source: Path) -> dict[str, Any]:
+    def probe_source(self, source: Path, *, media_id: int | None = None) -> dict[str, Any]:
         command = [
             "ffprobe",
             "-v",
@@ -272,10 +275,38 @@ class HlsManager:
             "json",
             str(source),
         ]
-        try:
-            result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"ffprobe failed for {source}: {exc}") from exc
+        result: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(FFPROBE_TIMEOUT_ATTEMPTS):
+            if media_id is not None:
+                self._raise_if_cancelled(media_id)
+            try:
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                    timeout=FFPROBE_TIMEOUT_SECONDS,
+                )
+                if media_id is not None:
+                    self._raise_if_cancelled(media_id)
+                break
+            except subprocess.TimeoutExpired as exc:
+                if media_id is not None:
+                    self._raise_if_cancelled(media_id)
+                if attempt + 1 >= FFPROBE_TIMEOUT_ATTEMPTS:
+                    raise RuntimeError(
+                        f"ffprobe timed out for {source} after {FFPROBE_TIMEOUT_ATTEMPTS} attempts"
+                    ) from exc
+                # A busy SMB mount can temporarily stall file opens even when
+                # the source is healthy. Let the mount recover before retrying
+                # inside the same leased job instead of consuming a job retry.
+                time.sleep(2)
+                if media_id is not None:
+                    self._raise_if_cancelled(media_id)
+            except OSError as exc:
+                raise RuntimeError(f"ffprobe failed for {source}: {exc}") from exc
+        if result is None:
+            raise RuntimeError(f"ffprobe failed for {source}")
         if result.returncode != 0:
             detail = (result.stderr or "ffprobe returned a non-zero exit code").strip()
             raise RuntimeError(f"ffprobe failed for {source}: {detail[-1000:]}")
@@ -1015,7 +1046,7 @@ class HlsManager:
         source = source.resolve()
         with self._media_lock(media_id):
             self._raise_if_cancelled(media_id)
-            source_probe = probe or self.probe_source(source)
+            source_probe = probe or self.probe_source(source, media_id=media_id)
             self._raise_if_cancelled(media_id)
             processing_plan = plan or self.build_plan(source, source_probe, subtitle_sources=subtitle_sources)
             self._raise_if_cancelled(media_id)

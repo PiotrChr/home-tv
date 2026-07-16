@@ -524,7 +524,7 @@ def test_background_packager_builds_all_languages_in_one_package(monkeypatch) ->
     }
     package_calls: list[dict] = []
     persisted: list[dict] = []
-    monkeypatch.setattr(app_module.hls, "probe_source", lambda _source: probe)
+    monkeypatch.setattr(app_module.hls, "probe_source", lambda _source, **_kwargs: probe)
     monkeypatch.setattr(app_module.hls, "build_plan", lambda *_args, **_kwargs: plan)
 
     def fake_package(*args, **kwargs):

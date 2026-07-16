@@ -8213,7 +8213,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
         _persist_hls_state(media_id, hls_status="probing", hls_error=None, hls_updated_at=utcnow())
         source_probe = item.get("media_probe") if isinstance(item.get("media_probe"), dict) else None
         if not source_probe:
-            source_probe = hls.probe_source(source)
+            source_probe = hls.probe_source(source, media_id=media_id)
         subtitle_sources = _hls_subtitle_sources(media_id)
         plan = hls.build_plan(source, source_probe, subtitle_sources=subtitle_sources)
         hls_plan = plan["hls"]

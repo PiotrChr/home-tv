@@ -28,6 +28,78 @@ def run(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, check=True, text=True, capture_output=True)
 
 
+def test_probe_source_retries_a_transient_timeout(tmp_path: Path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    calls = 0
+    sleeps: list[int] = []
+
+    def fake_run(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        assert command[0] == "ffprobe"
+        assert kwargs["timeout"] == 60
+        if calls == 1:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout='{"format":{"duration":"1"}}', stderr="")
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", fake_run)
+    monkeypatch.setattr("hometv.transcode.time.sleep", sleeps.append)
+
+    assert manager.probe_source(tmp_path / "source.mkv")["format"]["duration"] == "1"
+    assert calls == 2
+    assert sleeps == [2]
+
+
+def test_probe_source_reports_exhausted_timeout_retries(tmp_path: Path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    calls = 0
+
+    def always_timeout(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", always_timeout)
+    monkeypatch.setattr("hometv.transcode.time.sleep", lambda _seconds: None)
+
+    with pytest.raises(RuntimeError, match="timed out.*after 2 attempts"):
+        manager.probe_source(tmp_path / "source.mkv")
+    assert calls == 2
+
+
+def test_probe_source_does_not_retry_after_cancellation(tmp_path: Path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    calls = 0
+    sleeps: list[int] = []
+
+    def cancel_during_probe(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        manager.request_cancel(42)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", cancel_during_probe)
+    monkeypatch.setattr("hometv.transcode.time.sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="yielded to an on-demand playback request"):
+        manager.probe_source(tmp_path / "source.mkv", media_id=42)
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_probe_source_stops_after_success_when_cancelled_during_probe(tmp_path: Path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+
+    def cancel_before_success(command, **_kwargs):
+        manager.request_cancel(42)
+        return subprocess.CompletedProcess(command, 0, stdout='{"format":{}}', stderr="")
+
+    monkeypatch.setattr("hometv.transcode.subprocess.run", cancel_before_success)
+
+    with pytest.raises(RuntimeError, match="yielded to an on-demand playback request"):
+        manager.probe_source(tmp_path / "source.mkv", media_id=42)
+
+
 def make_source(
     path: Path,
     *,
