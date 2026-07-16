@@ -7577,6 +7577,17 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
             max_attempts=settings.worker_max_attempts,
         )
         return {"job": None, "retry_after_seconds": 5}
+    now = utcnow()
+    conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'processing', hls_error = NULL, hls_updated_at = ?, updated_at = ?
+         WHERE id = ? AND hls_status != 'ready'
+        """,
+        (now, now, media_id),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     item = media_item_to_dict(row) or {}
     source = Path(str(row["path"]))
     subtitle_sources = _worker_subtitle_sources(conn, media_id)

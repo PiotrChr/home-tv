@@ -279,6 +279,10 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
     source = tmp_path / "movie.mkv"
     source.write_bytes(b"remote media")
     media_id = add_media(conn, source)
+    conn.execute(
+        "UPDATE media SET hls_status = 'failed', hls_error = 'old worker failure' WHERE id = ?",
+        (media_id,),
+    )
     queue_job(conn, media_id, priority=5, source="manual")
     conn.commit()
     test_settings = Settings(data_dir=tmp_path / "data", admin_users="owner")
@@ -312,6 +316,10 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
         assert claim.status_code == 200
         job = claim.json()["job"]
         assert job["media_id"] == media_id
+        claimed_media = conn.execute(
+            "SELECT hls_status, hls_error FROM media WHERE id = ?", (media_id,)
+        ).fetchone()
+        assert tuple(claimed_media) == ("processing", None)
         plan = {
             "schema_version": 1,
             "source": {"path": str(source), "duration_seconds": 4.0},
