@@ -217,6 +217,52 @@ def test_processing_plan_copies_only_compatible_streams(tmp_path, monkeypatch) -
     assert plan["hls"]["audio"][0]["default"] is True
 
 
+def test_seven_channel_aac_is_downmixed_to_browser_safe_5_1(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    probe = {
+        "format": {"duration": "120", "format_name": "matroska"},
+        "streams": [
+            {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "profile": "LC",
+                "sample_rate": "48000",
+                "channels": 7,
+                "channel_layout": "6.1(back)",
+                "tags": {"language": "eng"},
+                "disposition": {"default": 1},
+            }
+        ],
+    }
+
+    plan = manager.build_plan(Path("/media/movie.mkv"), probe)
+    audio = plan["hls"]["audio"][0]
+
+    assert audio["action"] == "transcode"
+    assert audio["channels"] == 7
+    assert audio["output_channels"] == 6
+    assert audio["reason"] == "7-channel AAC requires a browser-safe 5.1 rendition"
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(manager, "_run_ffmpeg", lambda _media_id, command, _log: commands.append(command))
+    root = tmp_path / "stage"
+    manager._package_audio(1, Path("/media/movie.mkv"), root, audio)
+
+    command = commands[0]
+    assert command[command.index("-c:a") + 1] == "aac"
+    assert command[command.index("-ac") + 1] == "6"
+
+    playlist = root / "audio" / "eng-0" / "index.m3u8"
+    playlist.write_text("#EXTM3U\n#EXTINF:4.0,\nsegment_00000.m4s\n#EXT-X-ENDLIST\n", encoding="utf-8")
+    (playlist.parent / "segment_00000.m4s").write_bytes(b"segment")
+    manager._write_master(root, plan, ["eng-0"], [])
+
+    master = (root / "master.m3u8").read_text(encoding="utf-8")
+    assert 'CHANNELS="6"' in master
+    assert 'CHANNELS="7"' not in master
+
+
 def test_processing_plan_ignores_attached_cover_art_video_stream(tmp_path) -> None:
     manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
     probe = {
@@ -530,6 +576,32 @@ def test_normal_srt_sidecar_keeps_original_input_path(tmp_path, monkeypatch) -> 
     assert Path(commands[0][commands[0].index("-i") + 1]) == sidecar
 
 
+def test_cp1250_srt_uses_temporary_utf8_input(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "movie.pl.srt"
+    expected = "1\n00:00:00,000 --> 00:00:01,000\nNasze Słońce umiera.\n"
+    sidecar.write_bytes(expected.encode("cp1250"))
+    original = sidecar.read_bytes()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    inputs: list[Path] = []
+
+    def capture_input(_media_id, command, _log):
+        input_path = Path(command[command.index("-i") + 1])
+        inputs.append(input_path)
+        assert input_path != sidecar
+        assert input_path.read_text(encoding="utf-8") == expected
+
+    monkeypatch.setattr(manager, "_run_ffmpeg", capture_input)
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "pol", "sidecar": True}
+
+    manager._package_subtitle(1, tmp_path / "source.mkv", stage, plan, 1.0)
+
+    assert len(inputs) == 1
+    assert not inputs[0].exists()
+    assert sidecar.read_bytes() == original
+
+
 def test_irreversible_mojibake_srt_signature_fails_without_running_ffmpeg(tmp_path, monkeypatch) -> None:
     sidecar = tmp_path / "invalid.en.srt"
     sidecar.write_text("ď»ż1\n😀\n", encoding="utf-8")
@@ -702,6 +774,20 @@ def test_validation_rejects_missing_segment(tmp_path) -> None:
     segment.unlink()
 
     with pytest.raises(RuntimeError, match="missing or empty asset"):
+        manager.validate_package(root, probe_streams=False)
+
+
+def test_validation_rejects_audio_renditions_above_5_1(tmp_path) -> None:
+    source = make_source(tmp_path / "source.mkv", duration=5, audio_codecs=("aac",))
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    manager.package(15, source)
+    root = manager.published_root(15)
+    assert root is not None
+    master = root / "master.m3u8"
+    text = master.read_text(encoding="utf-8")
+    master.write_text(re.sub(r'CHANNELS="\d+"', 'CHANNELS="7"', text, count=1), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="supports at most 5.1"):
         manager.validate_package(root, probe_streams=False)
 
 

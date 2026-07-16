@@ -14,6 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from charset_normalizer import from_bytes
+
 from .config import Settings
 
 
@@ -31,6 +33,7 @@ HLS_SIDECAR_SUBTITLE_DEMUXERS = {
     "webvtt": "webvtt",
 }
 MOJIBAKE_UTF8_BOM_SIGNATURE = "ď»ż".encode("utf-8")
+SRT_FALLBACK_ENCODINGS = ("cp1250", "cp1251", "cp1252", "iso8859_1", "iso8859_2", "koi8_r")
 FFPROBE_TIMEOUT_SECONDS = 60
 FFPROBE_TIMEOUT_ATTEMPTS = 2
 ProgressCallback = Callable[[str, int, int], None]
@@ -140,8 +143,8 @@ def _audio_can_copy(stream: dict[str, Any]) -> tuple[bool, str | None]:
         return False, f"{codec or 'unknown'} audio requires AAC"
     if profile and profile not in {"lc", "aac lc", "low complexity"}:
         return False, f"AAC profile {stream.get('profile')} is not AAC-LC"
-    if channels > 8:
-        return False, f"{channels}-channel AAC is outside the supported layout"
+    if channels > 6:
+        return False, f"{channels}-channel AAC requires a browser-safe 5.1 rendition"
     if sample_rate and sample_rate not in {32000, 44100, 48000}:
         return False, f"{sample_rate} Hz AAC requires normalization"
     return True, None
@@ -449,6 +452,8 @@ class HlsManager:
         for relative_index, stream in enumerate(audio_streams):
             disposition = _disposition(stream)
             can_copy, reason = _audio_can_copy(stream)
+            channels = _integer(stream.get("channels"))
+            output_channels = min(channels, 6) if channels else channels
             default = bool(disposition.get("default")) and not default_audio_seen
             if default:
                 default_audio_seen = True
@@ -459,7 +464,8 @@ class HlsManager:
                     "codec": str(stream.get("codec_name") or "unknown"),
                     "profile": stream.get("profile"),
                     "sample_rate": _integer(stream.get("sample_rate")),
-                    "channels": _integer(stream.get("channels")),
+                    "channels": channels,
+                    "output_channels": output_channels,
                     "channel_layout": stream.get("channel_layout"),
                     "bitrate": _stream_bitrate(stream),
                     "language": _stream_language(stream),
@@ -711,6 +717,7 @@ class HlsManager:
         name = f"{_safe_component(plan.get('language'), 'und')}-{int(plan['index'])}"
         output_dir = root / "audio" / name
         output_dir.mkdir(parents=True, exist_ok=True)
+        output_channels = _integer(plan.get("output_channels")) or _integer(plan.get("channels"))
         audio_args = (
             ["-c:a", "copy"]
             if plan["action"] == "copy"
@@ -720,11 +727,14 @@ class HlsManager:
                 "-profile:a",
                 "aac_low",
                 "-b:a",
-                self._audio_bitrate(_integer(plan.get("channels"))),
+                self._audio_bitrate(output_channels),
                 "-ar",
                 "48000",
             ]
         )
+        source_channels = _integer(plan.get("channels"))
+        if plan["action"] != "copy" and output_channels and output_channels != source_channels:
+            audio_args.extend(["-ac", str(output_channels)])
         command = [
             "ffmpeg",
             "-hide_banner",
@@ -765,19 +775,27 @@ class HlsManager:
     @staticmethod
     def _normalized_mojibake_srt_input(source: Path, root: Path) -> Path | None:
         try:
-            with source.open("rb") as handle:
-                prefix = handle.read(len(MOJIBAKE_UTF8_BOM_SIGNATURE))
-                if prefix != MOJIBAKE_UTF8_BOM_SIGNATURE:
-                    return None
-                raw = prefix + handle.read()
+            raw = source.read_bytes()
         except OSError:
             return None
-        try:
-            normalized = raw.decode("utf-8").encode("cp1250").decode("utf-8-sig")
-        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
-            raise RuntimeError(
-                f"SRT sidecar {source} begins with the malformed UTF-8 BOM signature but could not be normalized"
-            ) from exc
+        if raw.startswith(MOJIBAKE_UTF8_BOM_SIGNATURE):
+            try:
+                normalized = raw.decode("utf-8").encode("cp1250").decode("utf-8-sig")
+            except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+                raise RuntimeError(
+                    f"SRT sidecar {source} begins with the malformed UTF-8 BOM signature but could not be normalized"
+                ) from exc
+        else:
+            try:
+                raw.decode("utf-8-sig")
+                return None
+            except UnicodeDecodeError:
+                detected = from_bytes(raw, cp_isolation=SRT_FALLBACK_ENCODINGS).best()
+                if detected is None or detected.chaos > 0.2:
+                    raise RuntimeError(f"SRT sidecar {source} is not UTF-8 and its encoding could not be detected")
+                normalized = str(detected)
+                if "\ufffd" in normalized or normalized.count("-->") != raw.count(b"-->"):
+                    raise RuntimeError(f"SRT sidecar {source} could not be decoded without losing subtitle cues")
         temporary = root / f".normalized-subtitle-{uuid.uuid4().hex}.srt"
         try:
             temporary.write_text(normalized, encoding="utf-8")
@@ -877,7 +895,7 @@ class HlsManager:
         lines = ["#EXTM3U", f"#EXT-X-VERSION:{HLS_VERSION}", "#EXT-X-INDEPENDENT-SEGMENTS"]
         for index, (audio, name) in enumerate(zip(audio_plans, audio_names)):
             label = audio.get("title") or audio.get("language") or f"Audio {index + 1}"
-            channels = _integer(audio.get("channels"))
+            channels = _integer(audio.get("output_channels")) or _integer(audio.get("channels"))
             attributes = [
                 "TYPE=AUDIO",
                 'GROUP-ID="audio"',
@@ -974,6 +992,17 @@ class HlsManager:
         master_text = master.read_text(encoding="utf-8")
         if "#EXT-X-STREAM-INF:" not in master_text:
             raise RuntimeError("HLS master playlist has no playable variant")
+        audio_channel_attributes = re.finditer(
+            r'^#EXT-X-MEDIA:TYPE=AUDIO,[^\n]*CHANNELS="(\d+)(?:/[^\"]*)?"',
+            master_text,
+            re.MULTILINE,
+        )
+        for match in audio_channel_attributes:
+            channels = int(match.group(1))
+            if channels > 6:
+                raise RuntimeError(
+                    f"HLS audio rendition declares {channels} channels; browser-safe playback supports at most 5.1"
+                )
         playlists = [master]
         visited: set[Path] = set()
         while playlists:
