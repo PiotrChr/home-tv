@@ -1,0 +1,29 @@
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_standalone_nomad_template_keeps_transcodes_on_dedicated_volume() -> None:
+    template = (ROOT / "deploy/nomad/home-tv.nomad.hcl.tpl").read_text()
+    renderer = (ROOT / "scripts/render_nomad.sh").read_text()
+
+    assert 'volume "transcodes"' in template
+    assert 'source    = "${HOME_TV_VOLUME_TRANSCODES}"' in template
+    assert 'volume      = "transcodes"' in template
+    assert 'destination = "/transcodes"' in template
+    assert 'HOME_TV_TRANSCODE_DIR           = "/transcodes"' in template
+    assert '${HOME_TV_VOLUME_TRANSCODES:=home_tv_transcodes}' in renderer
+    assert 'export HOME_TV_VOLUME_TRANSCODES' in renderer
+
+
+def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
+    workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
+
+    push_branches = workflow.split("workflow_dispatch:", 1)[0]
+    assert "      - main\n" in push_branches
+    assert "      - staging\n" not in push_branches
+    assert 'nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME"' in workflow
+    assert 'nomad job run -json "$job_file"' in workflow
+    assert "authoritative Nomad job lacks the bulk transcode contract" in workflow
+    assert "scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl" not in workflow

@@ -26,6 +26,12 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
       read_only = false
     }
 
+    volume "transcodes" {
+      type      = "host"
+      source    = "${HOME_TV_VOLUME_TRANSCODES}"
+      read_only = false
+    }
+
     volume "movies" {
       type      = "host"
       source    = "${HOME_TV_VOLUME_MOVIES}"
@@ -79,6 +85,12 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
       }
 
       volume_mount {
+        volume      = "transcodes"
+        destination = "/transcodes"
+        read_only   = false
+      }
+
+      volume_mount {
         volume      = "movies"
         destination = "/data/movies"
         read_only   = true
@@ -121,6 +133,7 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         HOME_TV_OPEN_REGISTRATION       = "${HOME_TV_OPEN_REGISTRATION}"
         HOME_TV_ADMIN_USERS             = "${HOME_TV_ADMIN_USERS}"
         HOME_TV_DATA_DIR                = "/data"
+        HOME_TV_TRANSCODE_DIR           = "/transcodes"
         HOME_TV_MOVIES_DIR              = "/data/movies"
         HOME_TV_TV_DIR                  = "/data/tv"
         HOME_TV_MUSIC_DIR               = "/data/music"

@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - staging
   workflow_dispatch:
 
 env:
@@ -15,37 +14,6 @@ env:
   REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME }}
   NOMAD_ADDR: ${{ vars.NOMAD_ADDR }}
   HOME_TV_NOMAD_JOB_NAME: ${{ vars.HOME_TV_NOMAD_JOB_NAME }}
-  HOME_TV_NOMAD_DATACENTER: ${{ vars.HOME_TV_NOMAD_DATACENTER }}
-  HOME_TV_NOMAD_NODE_CLASS_REGEX: ${{ vars.HOME_TV_NOMAD_NODE_CLASS_REGEX }}
-  HOME_TV_PORT: ${{ vars.HOME_TV_PORT }}
-  HOME_TV_OPEN_REGISTRATION: ${{ vars.HOME_TV_OPEN_REGISTRATION }}
-  HOME_TV_ADMIN_USERS: ${{ vars.HOME_TV_ADMIN_USERS }}
-  HOME_TV_PROBE_ON_SCAN: ${{ vars.HOME_TV_PROBE_ON_SCAN }}
-  HOME_TV_GENERATE_ART: ${{ vars.HOME_TV_GENERATE_ART }}
-  HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS: ${{ vars.HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS }}
-  HOME_TV_PLAYBACK_CONVERSION_WORKERS: ${{ vars.HOME_TV_PLAYBACK_CONVERSION_WORKERS }}
-  HOME_TV_PLAYBACK_FFMPEG_THREADS: ${{ vars.HOME_TV_PLAYBACK_FFMPEG_THREADS }}
-  HOME_TV_HLS_X264_PRESET: ${{ vars.HOME_TV_HLS_X264_PRESET }}
-  HOME_TV_HLS_X264_CRF: ${{ vars.HOME_TV_HLS_X264_CRF }}
-  TMDB_BASE_URL: ${{ vars.TMDB_BASE_URL }}
-  TMDB_IMAGE_BASE_URL: ${{ vars.TMDB_IMAGE_BASE_URL }}
-  HOME_TV_TVMAZE_ENABLED: ${{ vars.HOME_TV_TVMAZE_ENABLED }}
-  TVMAZE_BASE_URL: ${{ vars.TVMAZE_BASE_URL }}
-  HOME_TV_MUSICBRAINZ_ENABLED: ${{ vars.HOME_TV_MUSICBRAINZ_ENABLED }}
-  MUSICBRAINZ_BASE_URL: ${{ vars.MUSICBRAINZ_BASE_URL }}
-  MUSICBRAINZ_USER_AGENT: ${{ vars.MUSICBRAINZ_USER_AGENT }}
-  HOME_TV_ENABLE_DIRECT_DOWNLOADS: ${{ vars.HOME_TV_ENABLE_DIRECT_DOWNLOADS }}
-  AI_API_URL: ${{ vars.AI_API_URL }}
-  AI_API_MODEL: ${{ vars.AI_API_MODEL }}
-  HOME_TV_CPU: ${{ vars.HOME_TV_CPU }}
-  HOME_TV_MEMORY: ${{ vars.HOME_TV_MEMORY }}
-  HOME_TV_VOLUME_DATA: ${{ vars.HOME_TV_VOLUME_DATA }}
-  HOME_TV_VOLUME_MOVIES: ${{ vars.HOME_TV_VOLUME_MOVIES }}
-  HOME_TV_VOLUME_TV: ${{ vars.HOME_TV_VOLUME_TV }}
-  HOME_TV_VOLUME_MUSIC: ${{ vars.HOME_TV_VOLUME_MUSIC }}
-  HOME_TV_VOLUME_DOWNLOADS: ${{ vars.HOME_TV_VOLUME_DOWNLOADS }}
-  HOME_TV_VOLUME_SUBTITLES: ${{ vars.HOME_TV_VOLUME_SUBTITLES }}
-  HOME_TV_VOLUME_PLEX_CONFIG: ${{ vars.HOME_TV_VOLUME_PLEX_CONFIG }}
 
 jobs:
   build-and-deploy:
@@ -131,28 +99,15 @@ jobs:
       - name: Deploy to Nomad
         shell: bash
         env:
-          HOME_TV_SECRET_KEY: ${{ secrets.HOME_TV_SECRET_KEY }}
-          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
-          OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
-          OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
-          SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
-          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
-          AI_API_URL: ${{ vars.AI_API_URL }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_API_MODEL: ${{ vars.AI_API_MODEL }}
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
           : "${NOMAD_ADDR:=http://127.0.0.1:4646}"
-          : "${HOME_TV_NOMAD_NODE_CLASS_REGEX:=nas}"
-          : "${HOME_TV_ADMIN_USERS:=pchrusciel}"
+          : "${HOME_TV_NOMAD_JOB_NAME:=home-tv}"
           : "${IMAGE_NAME:=pchrusciel/home-tv}"
           : "${REGISTRY:=192.168.1.119:3001}"
           export NOMAD_ADDR
-          export HOME_TV_NOMAD_NODE_CLASS_REGEX
-          export HOME_TV_ADMIN_USERS
+          export HOME_TV_NOMAD_JOB_NAME
           if [ -f .home-tv-image ]; then
             HOME_TV_IMAGE="$(cat .home-tv-image)"
           else
@@ -166,32 +121,37 @@ jobs:
           export HOME_TV_IMAGE
           export HOME_TV_FORCE_PULL
 
-          deploy_env_file="$PWD/.gitea-deploy.env"
-          rm -f "$deploy_env_file"
-          trap 'rm -f "$deploy_env_file"' EXIT
+          job_file="$(mktemp)"
+          trap 'rm -f "$job_file"' EXIT
+          nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME" > "$job_file"
 
-          node <<'NODE'
+          JOB_FILE="$job_file" node <<'NODE'
           const fs = require("node:fs");
 
-          const lines = [];
-          for (const key of Object.keys(process.env).sort()) {
-            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-              continue;
-            }
-            const value = process.env[key] ?? "";
-            if (value.includes("\n")) {
-              continue;
-            }
-            lines.push(`${key}=${value.replace(/\r/g, "")}`);
+          const file = process.env.JOB_FILE;
+          const document = JSON.parse(fs.readFileSync(file, "utf8"));
+          const job = document.Job ?? document;
+          const group = job.TaskGroups?.find((item) => item.Name === "home-tv");
+          const task = group?.Tasks?.find((item) => item.Name === "home-tv");
+          const transcodes = group?.Volumes?.transcodes;
+          const transcodeMount = task?.VolumeMounts?.find(
+            (item) => item.Volume === "transcodes" && item.Destination === "/transcodes"
+          );
+
+          if (!task) {
+            throw new Error("The authoritative Nomad job has no home-tv task");
+          }
+          if (
+            transcodes?.Source !== "home_tv_transcodes" ||
+            !transcodeMount ||
+            task.Env?.HOME_TV_TRANSCODE_DIR !== "/transcodes"
+          ) {
+            throw new Error("Refusing to deploy: authoritative Nomad job lacks the bulk transcode contract");
           }
 
-          fs.writeFileSync(".gitea-deploy.env", `${lines.join("\n")}\n`, { mode: 0o600 });
-          NODE
+          task.Config.image = process.env.HOME_TV_IMAGE;
+          task.Config.force_pull = process.env.HOME_TV_FORCE_PULL === "true";
+          fs.writeFileSync(file, JSON.stringify(document));
+NODE
 
-          docker run --rm \
-            --network host \
-            --volumes-from "$(hostname)" \
-            --env-file "$deploy_env_file" \
-            -w "$PWD" \
-            192.168.1.119:3001/pchrusciel/deploy-toolkit:latest \
-            sh -c 'scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl && nomad job run /tmp/home-tv.nomad.hcl'
+          nomad job run -json "$job_file"
