@@ -440,11 +440,100 @@ Db = Annotated[sqlite3.Connection, Depends(db)]
 BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(api_bearer)]
 
 
+REMOTE_STAGING_ID = re.compile(r"[0-9a-f]{40}")
+REMOTE_COPYING_DIR = re.compile(r"\.copying-([0-9a-f]{40})-[0-9a-f]{32}")
+
+
+def remove_remote_staging_artifacts(remote_root: Path, staging_id: str) -> int:
+    """Remove both published staging and interrupted copy work for one lease."""
+
+    if not REMOTE_STAGING_ID.fullmatch(staging_id):
+        return 0
+    candidates = [remote_root / staging_id]
+    try:
+        if remote_root.exists():
+            candidates.extend(
+                path
+                for path in remote_root.glob(f".copying-{staging_id}-*")
+                if REMOTE_COPYING_DIR.fullmatch(path.name)
+            )
+    except OSError:
+        pass
+    removed = 0
+    for path in candidates:
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+            else:
+                continue
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def cleanup_orphaned_remote_staging(
+    conn: sqlite3.Connection,
+    remote_root: Path,
+    *,
+    stale_after_seconds: float = 0,
+) -> int:
+    """Remove remote staging entries not protected by a fresh worker lease."""
+
+    removed = 0
+    try:
+        if not remote_root.exists():
+            return removed
+        paths = list(remote_root.iterdir())
+    except OSError:
+        return removed
+    for path in paths:
+        copying = REMOTE_COPYING_DIR.fullmatch(path.name)
+        staging_id = copying.group(1) if copying else path.name
+        if not REMOTE_STAGING_ID.fullmatch(staging_id):
+            continue
+        if stale_after_seconds > 0:
+            try:
+                if time.time() - path.stat().st_mtime < stale_after_seconds:
+                    continue
+            except OSError:
+                continue
+        active = conn.execute(
+            """
+            SELECT 1
+              FROM playback_conversion_jobs
+             WHERE status = 'running'
+               AND worker_kind = 'remote'
+               AND lease_expires_at > ?
+               AND staging_id = ?
+             LIMIT 1
+            """,
+            (utcnow(), staging_id),
+        ).fetchone()
+        if active:
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+            else:
+                continue
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def recover_interrupted_playback_conversions(
     conn: sqlite3.Connection,
     transcode_dir: Path | None = None,
 ) -> dict[str, int]:
-    processing_root = (transcode_dir or settings.transcode_dir) / ".processing"
+    resolved_transcode_dir = transcode_dir or settings.transcode_dir
+    processing_root = resolved_transcode_dir / ".processing"
+    remote_root = resolved_transcode_dir / ".remote-processing"
     removed = 0
     if processing_root.exists():
         try:
@@ -455,8 +544,12 @@ def recover_interrupted_playback_conversions(
     interrupted_jobs = [*recover_running_jobs(conn), *requeue_expired_jobs(conn)]
     for job in interrupted_jobs:
         staging_id = str(job.get("staging_id") or "")
-        if re.fullmatch(r"[0-9a-f]{40}", staging_id):
-            shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+        removed += remove_remote_staging_artifacts(remote_root, staging_id)
+    removed += cleanup_orphaned_remote_staging(
+        conn,
+        remote_root,
+        stale_after_seconds=max(60, int(settings.worker_lease_seconds or 120)),
+    )
     now = utcnow()
     cursor = conn.execute(
         """
@@ -515,10 +608,14 @@ def playback_conversion_lease_reaper() -> None:
                     conn.commit()
                 else:
                     rows = []
+                cleanup_orphaned_remote_staging(
+                    conn,
+                    settings.remote_processing_dir,
+                    stale_after_seconds=max(60, int(settings.worker_lease_seconds or 120)),
+                )
             for job in expired:
                 staging_id = str(job.get("staging_id") or "")
-                if re.fullmatch(r"[0-9a-f]{40}", staging_id):
-                    shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+                remove_remote_staging_artifacts(settings.remote_processing_dir, staging_id)
             if rows:
                 with PLAYBACK_CONVERSION_JOB_LOCK:
                     for row in rows:
@@ -7554,8 +7651,7 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
     conn.commit()
     for stale in expired:
         staging_id = str(stale.get("staging_id") or "")
-        if re.fullmatch(r"[0-9a-f]{40}", staging_id):
-            shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+        remove_remote_staging_artifacts(settings.remote_processing_dir, staging_id)
     claimed = claim_next_job(
         conn,
         worker_kind="remote",
@@ -7802,8 +7898,7 @@ def fail_worker_conversion(
     )
     if not state:
         raise HTTPException(status_code=409, detail="Conversion lease is no longer valid")
-    if re.fullmatch(r"[0-9a-f]{40}", staging_id):
-        shutil.rmtree(settings.remote_processing_dir / staging_id, ignore_errors=True)
+    remove_remote_staging_artifacts(settings.remote_processing_dir, staging_id)
     now = utcnow()
     hls_status = "pending" if state == "queued" else "failed"
     conn.execute(

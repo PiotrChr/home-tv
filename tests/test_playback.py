@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.config import Settings
+from hometv.conversion_jobs import claim_next_job, queue_job
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
 from hometv.transcode import HlsManager
@@ -348,6 +349,143 @@ def test_restart_recovery_resets_interrupted_packages_and_removes_stale_work(tmp
         assert recovered[media_ids[status]] == ("pending", None)
     for status in ["pending", "ready", "failed"]:
         assert recovered[media_ids[status]] == (status, f"{status} error")
+    conn.close()
+
+
+def test_remote_staging_cleanup_preserves_fresh_worker_copy(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/active.mkv",
+            "title": "Active",
+            "sort_title": "active",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    queue_job(conn, media_id, priority=5, source="scan")
+    conn.commit()
+    claimed = claim_next_job(
+        conn,
+        worker_kind="remote",
+        worker_id="mac",
+        lease_seconds=120,
+    )
+    assert claimed
+
+    remote_root = tmp_path / ".remote-processing"
+    active_id = str(claimed["staging_id"])
+    orphan_id = "a" * 40
+    active_copy = remote_root / f".copying-{active_id}-{'b' * 32}"
+    active_final = remote_root / active_id
+    orphan_copy = remote_root / f".copying-{orphan_id}-{'c' * 32}"
+    orphan_final = remote_root / orphan_id
+    unrelated = remote_root / "keep-me"
+    for path in (active_copy, active_final, orphan_copy, orphan_final, unrelated):
+        path.mkdir(parents=True)
+
+    removed = app_module.cleanup_orphaned_remote_staging(conn, remote_root)
+
+    assert removed == 2
+    assert active_copy.is_dir()
+    assert active_final.is_dir()
+    assert unrelated.is_dir()
+    assert not orphan_copy.exists()
+    assert not orphan_final.exists()
+    conn.close()
+
+
+def test_remote_staging_cleanup_rechecks_lease_before_removal(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/racing.mkv",
+            "title": "Racing",
+            "sort_title": "racing",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    queue_job(conn, media_id, priority=5, source="scan")
+    conn.commit()
+    claimed = claim_next_job(
+        conn,
+        worker_kind="remote",
+        worker_id="mac",
+        lease_seconds=120,
+    )
+    assert claimed
+    conn.execute(
+        "UPDATE playback_conversion_jobs SET status = 'queued', lease_expires_at = NULL WHERE media_id = ?",
+        (media_id,),
+    )
+    conn.commit()
+
+    staging_id = str(claimed["staging_id"])
+    copy_dir = tmp_path / ".remote-processing" / f".copying-{staging_id}-{'d' * 32}"
+    copy_dir.mkdir(parents=True)
+
+    class ActivatingConnection:
+        activated = False
+
+        def execute(self, sql: str, params=()):
+            if not self.activated and "SELECT 1" in sql:
+                self.activated = True
+                conn.execute(
+                    """
+                    UPDATE playback_conversion_jobs
+                       SET status = 'running', worker_kind = 'remote',
+                           lease_expires_at = '2100-01-01T00:00:00+00:00'
+                     WHERE media_id = ?
+                    """,
+                    (media_id,),
+                )
+                conn.commit()
+            return conn.execute(sql, params)
+
+    removed = app_module.cleanup_orphaned_remote_staging(
+        ActivatingConnection(),  # type: ignore[arg-type]
+        copy_dir.parent,
+    )
+
+    assert removed == 0
+    assert copy_dir.is_dir()
+    conn.close()
+
+
+def test_remote_staging_cleanup_ignores_enumeration_failure() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    class UnreadableRemoteRoot:
+        def exists(self) -> bool:
+            return True
+
+        def iterdir(self):
+            raise OSError("share unavailable")
+
+    assert (
+        app_module.cleanup_orphaned_remote_staging(
+            conn,
+            UnreadableRemoteRoot(),  # type: ignore[arg-type]
+        )
+        == 0
+    )
     conn.close()
 
 
