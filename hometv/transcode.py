@@ -30,6 +30,7 @@ HLS_SIDECAR_SUBTITLE_DEMUXERS = {
     "ssa": "ass",
     "webvtt": "webvtt",
 }
+MOJIBAKE_UTF8_BOM_SIGNATURE = "ď»ż".encode("utf-8")
 FFPROBE_TIMEOUT_SECONDS = 60
 FFPROBE_TIMEOUT_ATTEMPTS = 2
 ProgressCallback = Callable[[str, int, int], None]
@@ -761,6 +762,30 @@ class HlsManager:
             encoding="utf-8",
         )
 
+    @staticmethod
+    def _normalized_mojibake_srt_input(source: Path, root: Path) -> Path | None:
+        try:
+            with source.open("rb") as handle:
+                prefix = handle.read(len(MOJIBAKE_UTF8_BOM_SIGNATURE))
+                if prefix != MOJIBAKE_UTF8_BOM_SIGNATURE:
+                    return None
+                raw = prefix + handle.read()
+        except OSError:
+            return None
+        try:
+            normalized = raw.decode("utf-8").encode("cp1250").decode("utf-8-sig")
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            raise RuntimeError(
+                f"SRT sidecar {source} begins with the malformed UTF-8 BOM signature but could not be normalized"
+            ) from exc
+        temporary = root / f".normalized-subtitle-{uuid.uuid4().hex}.srt"
+        try:
+            temporary.write_text(normalized, encoding="utf-8")
+        except OSError as exc:
+            temporary.unlink(missing_ok=True)
+            raise RuntimeError(f"Could not write normalized SRT sidecar input for {source}: {exc}") from exc
+        return temporary
+
     def _package_subtitle(
         self,
         media_id: int,
@@ -775,6 +800,12 @@ class HlsManager:
         output_dir = root / "subtitles" / name
         output_dir.mkdir(parents=True, exist_ok=True)
         subtitle_source = Path(str(plan.get("path") or source))
+        temporary_subtitle: Path | None = None
+        if plan.get("sidecar") and str(plan.get("codec") or "").lower() == "srt":
+            self._raise_if_cancelled(media_id)
+            temporary_subtitle = self._normalized_mojibake_srt_input(subtitle_source, root)
+            if temporary_subtitle is not None:
+                subtitle_source = temporary_subtitle
         command = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
         if plan.get("sidecar"):
             demuxer = HLS_SIDECAR_SUBTITLE_DEMUXERS.get(str(plan.get("codec") or "").lower())
@@ -784,7 +815,11 @@ class HlsManager:
         if not plan.get("sidecar"):
             command.extend(["-map", f"0:{plan['source_index']}"])
         command.extend(["-c:s", "webvtt", str(output_dir / "subtitle.vtt")])
-        self._run_ffmpeg(media_id, command, root / "logs" / f"subtitle-{name}.log")
+        try:
+            self._run_ffmpeg(media_id, command, root / "logs" / f"subtitle-{name}.log")
+        finally:
+            if temporary_subtitle is not None:
+                temporary_subtitle.unlink(missing_ok=True)
         self._write_subtitle_playlist(output_dir, duration_seconds)
         return name
 

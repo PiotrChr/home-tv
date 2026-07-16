@@ -412,10 +412,12 @@ def test_text_sidecar_is_normalized_and_declared_in_master_playlist(tmp_path) ->
 def test_mojibake_bom_srt_sidecar_is_forced_through_subrip_demuxer(tmp_path) -> None:
     source = make_source(tmp_path / "mojibake-subtitled.mkv", duration=3, audio_codecs=("aac",))
     subtitle = tmp_path / "movie.en.srt"
-    subtitle.write_text(
-        "ď»ż1\n00:00:00,500 --> 00:00:02,000\nRecovered subtitle\n",
-        encoding="utf-8",
-    )
+    expected = "1\n00:00:00,500 --> 00:00:02,000\nTekst, który odzyskano\n"
+    mojibake = ("\ufeff" + expected).encode("utf-8").decode("cp1250")
+    assert mojibake.startswith("ď»ż1")
+    assert "ktĂłry" in mojibake
+    subtitle.write_text(mojibake, encoding="utf-8")
+    original = subtitle.read_bytes()
     manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
 
     manager.package(
@@ -427,7 +429,121 @@ def test_mojibake_bom_srt_sidecar_is_forced_through_subrip_demuxer(tmp_path) -> 
     root = manager.published_root(14)
     assert root is not None
     vtt = next((root / "subtitles").glob("*/subtitle.vtt"))
-    assert "Recovered subtitle" in vtt.read_text(encoding="utf-8")
+    rendered = vtt.read_text(encoding="utf-8")
+    assert "Tekst, który odzyskano" in rendered
+    assert "ktĂłry" not in rendered
+    assert subtitle.read_bytes() == original
+    assert not list(root.glob(".normalized-subtitle-*.srt"))
+
+
+def test_mojibake_srt_uses_staged_input_and_removes_it_after_ffmpeg(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "movie.pl.srt"
+    expected = "1\n00:00:00,000 --> 00:00:01,000\nZażółć gęślą jaźń\n"
+    mojibake = ("\ufeff" + expected).encode("utf-8").decode("cp1250")
+    sidecar.write_text(mojibake, encoding="utf-8")
+    original = sidecar.read_bytes()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    inputs: list[Path] = []
+
+    def capture_input(_media_id, command, _log):
+        input_path = Path(command[command.index("-i") + 1])
+        inputs.append(input_path)
+        assert input_path.parent == stage
+        assert input_path != sidecar
+        assert input_path.read_text(encoding="utf-8") == expected
+
+    monkeypatch.setattr(manager, "_run_ffmpeg", capture_input)
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "pol", "sidecar": True}
+
+    manager._package_subtitle(1, tmp_path / "source.mkv", stage, plan, 1.0)
+
+    assert len(inputs) == 1
+    assert not inputs[0].exists()
+    assert sidecar.read_bytes() == original
+
+
+def test_mojibake_srt_removes_staged_input_when_ffmpeg_fails(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "movie.pl.srt"
+    expected = "1\n00:00:00,000 --> 00:00:01,000\nKtóry napis\n"
+    sidecar.write_text(("\ufeff" + expected).encode("utf-8").decode("cp1250"), encoding="utf-8")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    inputs: list[Path] = []
+
+    def fail_ffmpeg(_media_id, command, _log):
+        inputs.append(Path(command[command.index("-i") + 1]))
+        assert inputs[0].is_file()
+        raise RuntimeError("simulated FFmpeg failure")
+
+    monkeypatch.setattr(manager, "_run_ffmpeg", fail_ffmpeg)
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "pol", "sidecar": True}
+
+    with pytest.raises(RuntimeError, match="simulated FFmpeg failure"):
+        manager._package_subtitle(1, tmp_path / "source.mkv", stage, plan, 1.0)
+
+    assert len(inputs) == 1
+    assert not inputs[0].exists()
+
+
+def test_mojibake_srt_removes_staged_input_when_cancelled(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "movie.pl.srt"
+    expected = "1\n00:00:00,000 --> 00:00:01,000\nKtóry napis\n"
+    sidecar.write_text(("\ufeff" + expected).encode("utf-8").decode("cp1250"), encoding="utf-8")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    normalize = manager._normalized_mojibake_srt_input
+    inputs: list[Path] = []
+
+    def normalize_then_cancel(source, root):
+        normalized = normalize(source, root)
+        assert normalized is not None
+        inputs.append(normalized)
+        manager.request_cancel(1)
+        return normalized
+
+    monkeypatch.setattr(manager, "_normalized_mojibake_srt_input", normalize_then_cancel)
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "pol", "sidecar": True}
+
+    with pytest.raises(RuntimeError, match="yielded to an on-demand playback request"):
+        manager._package_subtitle(1, tmp_path / "source.mkv", stage, plan, 1.0)
+
+    assert len(inputs) == 1
+    assert not inputs[0].exists()
+    assert not manager.processes
+    manager.clear_cancel(1)
+
+
+def test_normal_srt_sidecar_keeps_original_input_path(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "movie.en.srt"
+    sidecar.write_text("\ufeff1\n00:00:00,000 --> 00:00:01,000\nNormal subtitle\n", encoding="utf-8")
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    commands: list[list[str]] = []
+    monkeypatch.setattr(manager, "_run_ffmpeg", lambda _media_id, command, _log: commands.append(command))
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "eng", "sidecar": True}
+
+    manager._package_subtitle(1, tmp_path / "source.mkv", tmp_path / "stage", plan, 1.0)
+
+    assert Path(commands[0][commands[0].index("-i") + 1]) == sidecar
+
+
+def test_irreversible_mojibake_srt_signature_fails_without_running_ffmpeg(tmp_path, monkeypatch) -> None:
+    sidecar = tmp_path / "invalid.en.srt"
+    sidecar.write_text("ď»ż1\n😀\n", encoding="utf-8")
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    calls: list[list[str]] = []
+    monkeypatch.setattr(manager, "_run_ffmpeg", lambda _media_id, command, _log: calls.append(command))
+    plan = {"index": 0, "path": str(sidecar), "codec": "srt", "language": "eng", "sidecar": True}
+
+    with pytest.raises(RuntimeError, match="malformed UTF-8 BOM signature but could not be normalized"):
+        manager._package_subtitle(1, tmp_path / "source.mkv", tmp_path / "stage", plan, 1.0)
+
+    assert calls == []
+    assert sidecar.read_text(encoding="utf-8") == "ď»ż1\n😀\n"
+    assert not list((tmp_path / "stage").glob(".normalized-subtitle-*.srt"))
 
 
 @pytest.mark.parametrize(
