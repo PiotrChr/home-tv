@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -142,6 +143,36 @@ def test_processing_plan_copies_only_compatible_streams(tmp_path, monkeypatch) -
     assert [track["action"] for track in plan["hls"]["audio"]] == ["copy", "transcode"]
     assert [track["language"] for track in plan["hls"]["audio"]] == ["eng", "pol"]
     assert plan["hls"]["audio"][0]["default"] is True
+
+
+def test_processing_plan_ignores_attached_cover_art_video_stream(tmp_path) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    probe = {
+        "format": {"duration": "120", "format_name": "flac"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "audio",
+                "codec_name": "flac",
+                "sample_rate": "48000",
+                "channels": 2,
+            },
+            {
+                "index": 1,
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 600,
+                "height": 600,
+                "disposition": {"attached_pic": 1},
+            },
+        ],
+    }
+
+    plan = manager.build_plan(Path("/media/album.flac"), probe)
+
+    assert plan["hls"]["video"] is None
+    assert len(plan["hls"]["audio"]) == 1
+    assert plan["hls"]["audio"][0]["source_index"] == 0
 
 
 def test_processing_plan_transcodes_unsafe_video_and_records_image_subtitle_warning(tmp_path) -> None:
@@ -337,6 +368,88 @@ def test_audio_only_source_is_fragmented_as_hls(tmp_path) -> None:
     assert "video/source" not in (root / "master.m3u8").read_text(encoding="utf-8")
 
 
+def test_flac_with_attached_cover_is_packaged_as_audio_only_hls(tmp_path) -> None:
+    require_ffmpeg()
+    audio_source = tmp_path / "music.flac"
+    cover = tmp_path / "cover.jpg"
+    source = tmp_path / "music-with-cover.flac"
+    run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=5",
+            "-c:a",
+            "flac",
+            str(audio_source),
+        ]
+    )
+    run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=32x32",
+            "-frames:v",
+            "1",
+            str(cover),
+        ]
+    )
+    run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(audio_source),
+            "-i",
+            str(cover),
+            "-map",
+            "0:a:0",
+            "-map",
+            "1:v:0",
+            "-c",
+            "copy",
+            "-disposition:v:0",
+            "attached_pic",
+            str(source),
+        ]
+    )
+    source_probe = json.loads(
+        run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(source)]).stdout
+    )
+    assert any(
+        stream.get("codec_type") == "video" and stream.get("disposition", {}).get("attached_pic") == 1
+        for stream in source_probe["streams"]
+    )
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+
+    result = manager.package(12, source)
+
+    root = manager.published_root(12)
+    assert root is not None
+    assert result["status"] == "ready"
+    assert result["plan"]["hls"]["video"] is None
+    assert not (root / "video").exists()
+    master = (root / "master.m3u8").read_text(encoding="utf-8")
+    assert "video/source" not in master
+    assert master.count("#EXT-X-STREAM-INF:") == 1
+    assert "audio/und-0/index.m3u8" in master
+    assert manager.validate_package(root)["playlists"] == 2
+
+
 def test_validation_rejects_missing_segment(tmp_path) -> None:
     source = make_source(tmp_path / "source.mkv", duration=5, audio_codecs=("aac",))
     manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
@@ -347,4 +460,21 @@ def test_validation_rejects_missing_segment(tmp_path) -> None:
     segment.unlink()
 
     with pytest.raises(RuntimeError, match="missing or empty asset"):
+        manager.validate_package(root, probe_streams=False)
+
+
+def test_validation_rejects_zero_target_duration(tmp_path) -> None:
+    source = make_source(tmp_path / "source.mkv", duration=5, audio_codecs=("aac",))
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    manager.package(13, source)
+    root = manager.published_root(13)
+    assert root is not None
+    playlist = root / "video" / "source" / "index.m3u8"
+    text = playlist.read_text(encoding="utf-8")
+    playlist.write_text(
+        re.sub(r"#EXT-X-TARGETDURATION:\d+", "#EXT-X-TARGETDURATION:0", text),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="invalid target duration"):
         manager.validate_package(root, probe_streams=False)

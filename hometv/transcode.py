@@ -51,6 +51,10 @@ def _disposition(stream: dict[str, Any]) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _is_attached_picture(stream: dict[str, Any]) -> bool:
+    return (_integer(_disposition(stream).get("attached_pic")) or 0) == 1
+
+
 def _stream_language(stream: dict[str, Any]) -> str:
     tags = _tags(stream)
     return str(tags.get("language") or tags.get("LANGUAGE") or "und").strip().lower() or "und"
@@ -359,7 +363,11 @@ class HlsManager:
     ) -> dict[str, Any]:
         payload = probe or self.probe_source(source)
         streams = [stream for stream in payload.get("streams", []) if isinstance(stream, dict)]
-        video_streams = [stream for stream in streams if stream.get("codec_type") == "video"]
+        video_streams = [
+            stream
+            for stream in streams
+            if stream.get("codec_type") == "video" and not _is_attached_picture(stream)
+        ]
         audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
         subtitle_streams = [stream for stream in streams if stream.get("codec_type") == "subtitle"]
         format_data = payload.get("format") if isinstance(payload.get("format"), dict) else {}
@@ -911,6 +919,9 @@ class HlsManager:
             text = playlist.read_text(encoding="utf-8")
             if "#EXT-X-ENDLIST" not in text or "#EXT-X-PLAYLIST-TYPE:VOD" not in text:
                 raise RuntimeError(f"HLS media playlist is not finalized VOD: {playlist.relative_to(root)}")
+            target_match = re.search(r"^#EXT-X-TARGETDURATION:(\d+)\s*$", text, re.MULTILINE)
+            if not target_match or int(target_match.group(1)) < 1:
+                raise RuntimeError(f"HLS media playlist has an invalid target duration: {playlist.relative_to(root)}")
         probed: dict[str, list[str]] = {}
         if probe_streams:
             for relative, expected in [("video/source/index.m3u8", "h264")]:
