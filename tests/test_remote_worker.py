@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import sqlite3
 import threading
@@ -10,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
+from hometv import worker as worker_module
 from hometv.config import Settings
 from hometv.conversion_jobs import (
     claim_next_job,
@@ -25,6 +27,7 @@ from hometv.transcode import HlsManager
 from hometv.worker import (
     DrainSignalHandler,
     RemoteConversionWorker,
+    build_parser,
     canonicalize_plan,
     default_path_mappings,
     main as worker_main,
@@ -350,6 +353,149 @@ def test_worker_main_removes_token_from_child_environment(monkeypatch) -> None:
     assert [worker.token for worker in created] == ["secret-worker-token"]
 
 
+def test_worker_upload_preserves_bytes_and_modes_without_file_mtimes(tmp_path: Path) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = tmp_path / "published"
+    package = tmp_path / "package"
+    nested = package / "video" / "source"
+    nested.mkdir(parents=True)
+    playlist = package / "master.m3u8"
+    segment = nested / "segment_00000.m4s"
+    playlist.write_bytes(b"#EXTM3U\n")
+    segment.write_bytes(b"segment-bytes")
+    playlist.chmod(0o640)
+    segment.chmod(0o640)
+    old_timestamp = 946684800
+    os.utime(playlist, (old_timestamp, old_timestamp))
+    os.utime(segment, (old_timestamp, old_timestamp))
+
+    destination = worker._upload(package, "a" * 40)
+
+    assert destination == worker.publish_root / ".remote-processing" / ("a" * 40)
+    assert (destination / "master.m3u8").read_bytes() == b"#EXTM3U\n"
+    assert (destination / "video/source/segment_00000.m4s").read_bytes() == b"segment-bytes"
+    assert (destination / "master.m3u8").stat().st_mode & 0o777 == 0o640
+    assert (destination / "video/source/segment_00000.m4s").stat().st_mode & 0o777 == 0o640
+    assert int((destination / "master.m3u8").stat().st_mtime) != old_timestamp
+    assert not list(destination.parent.glob(".copying-*"))
+
+
+def test_worker_upload_rejects_invalid_staging_ids_and_symlinks(tmp_path: Path) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = tmp_path / "published"
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "master.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="staging identifier"):
+        worker._upload(package, "../outside")
+    assert not worker.publish_root.exists()
+
+    package_link = tmp_path / "package-link"
+    package_link.symlink_to(package, target_is_directory=True)
+    with pytest.raises(ValueError, match="root must be a real directory"):
+        worker._upload(package_link, "b" * 40)
+    assert not worker.publish_root.exists()
+
+    target = tmp_path / "outside-segment.m4s"
+    target.write_bytes(b"outside")
+    (package / "segment.m4s").symlink_to(target)
+    with pytest.raises(OSError):
+        worker._upload(package, "c" * 40)
+    remote_root = worker.publish_root / ".remote-processing"
+    assert not (remote_root / ("c" * 40)).exists()
+    assert not list(remote_root.glob(".copying-*"))
+
+
+def test_worker_upload_removes_partial_copy_after_failure(tmp_path: Path, monkeypatch) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = tmp_path / "published"
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "master.m3u8").write_bytes(b"#EXTM3U\n")
+    (package / "segment.m4s").write_bytes(b"segment")
+    original_copy = worker_module._copy_open_package_file
+    copied = 0
+
+    def fail_second_copy(source_fd, destination, mode):
+        nonlocal copied
+        copied += 1
+        if copied == 2:
+            raise OSError("synthetic SMB interruption")
+        return original_copy(source_fd, destination, mode)
+
+    monkeypatch.setattr(worker_module, "_copy_open_package_file", fail_second_copy)
+
+    with pytest.raises(OSError, match="synthetic SMB interruption"):
+        worker._upload(package, "d" * 40)
+    remote_root = worker.publish_root / ".remote-processing"
+    assert not (remote_root / ("d" * 40)).exists()
+    assert not list(remote_root.glob(".copying-*"))
+
+
+def test_worker_upload_refuses_file_swapped_to_symlink_during_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = tmp_path / "published"
+    package = tmp_path / "package"
+    package.mkdir()
+    segment = package / "segment.m4s"
+    segment.write_bytes(b"inside")
+    outside = tmp_path / "outside.m4s"
+    outside.write_bytes(b"outside")
+    original_open = worker_module.os.open
+    swapped = False
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == "segment.m4s" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            segment.unlink()
+            segment.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(worker_module.os, "open", swap_before_open)
+
+    with pytest.raises(OSError):
+        worker._upload(package, "e" * 40)
+    remote_root = worker.publish_root / ".remote-processing"
+    assert not (remote_root / ("e" * 40)).exists()
+    assert not list(remote_root.glob(".copying-*"))
+
+
+def test_worker_upload_refuses_directory_swapped_to_symlink_during_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = tmp_path / "published"
+    package = tmp_path / "package"
+    inside = package / "inside"
+    inside.mkdir(parents=True)
+    (inside / "segment.m4s").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "escaped.m4s").write_bytes(b"outside")
+    original_open = worker_module.os.open
+    swapped = False
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == "inside" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            shutil.rmtree(inside)
+            inside.symlink_to(outside, target_is_directory=True)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(worker_module.os, "open", swap_before_open)
+
+    with pytest.raises(OSError):
+        worker._upload(package, "f" * 40)
+    remote_root = worker.publish_root / ".remote-processing"
+    assert not (remote_root / ("f" * 40)).exists()
+    assert not list(remote_root.glob(".copying-*"))
+
+
 def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None:
     conn = memory_db()
     source = tmp_path / "source.mkv"
@@ -410,6 +556,14 @@ def test_default_worker_mappings_use_the_media_share_roots() -> None:
     assert mappings["/data/music"] == Path("/Volumes/fast/Music")
     assert mappings["/downloads"] == Path("/Volumes/bulk1/downloads")
     assert mappings["/subtitles"] == Path("/Volumes/fast/home-tv/subtitles")
+
+
+def test_default_worker_publication_uses_the_bulk_share(monkeypatch) -> None:
+    monkeypatch.delenv("HOME_TV_WORKER_PUBLISH_ROOT", raising=False)
+
+    args = build_parser().parse_args([])
+
+    assert args.publish_root == Path("/Volumes/bulk1/home-tv/transcodes")
 
 
 def test_worker_resolves_unique_smb_alias_by_server_identity(tmp_path: Path) -> None:

@@ -115,8 +115,9 @@ redeploy do not strand unfinished work.
 
 On the server, sign in as an admin and create a **Conversion worker** token in
 Settings → API access. On the Mac, mount the fast share at `/Volumes/fast`
-(`Movies`, `TV`, `Music`, and `home-tv` beneath it) and the downloads share at
-`/Volumes/bulk1/downloads`, then run from this checkout:
+(`Movies`, `TV`, `Music`, and `home-tv` beneath it) and the bulk share at
+`/Volumes/bulk1` (`downloads` and the bulk-backed `home-tv/transcodes` beneath
+it), then run from this checkout:
 
 ```bash
 export HOME_TV_WORKER_TOKEN='htw_copy-the-token-here'
@@ -136,8 +137,9 @@ worker never opens or modifies
 
 Set `HOME_TV_TRANSCODE_DIR` on the server when immutable HLS packages should
 live on a different volume from the database and artwork. Remote workers must
-use the same shared directory via `--publish-root`; staging and final packages
-must remain on one filesystem so publication can stay atomic.
+use the same shared directory via `--publish-root` (the Mac default is
+`/Volumes/bulk1/home-tv/transcodes`); staging and final packages must remain on
+one filesystem so publication can stay atomic.
 
 ## Playback regression tests
 

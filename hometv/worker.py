@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -32,6 +33,7 @@ SMB_SHORT_NAME = re.compile(
     r"^[A-Z0-9_]{1,6}~[A-Z0-9](?:\.[A-Z0-9]{1,3})?$",
     re.IGNORECASE,
 )
+REMOTE_STAGING_ID = re.compile(r"[0-9a-f]{40}")
 
 
 class DrainSignalHandler:
@@ -114,6 +116,63 @@ def _identity_matches(path: Path, identity: tuple[int, int]) -> bool:
         stat.st_size == expected_size
         and abs(stat.st_mtime_ns - expected_mtime_ns) <= SMB_MTIME_TOLERANCE_NS
     )
+
+
+def _validate_package_root(root: Path) -> None:
+    try:
+        root_mode = root.lstat().st_mode
+    except OSError as exc:
+        raise FileNotFoundError(f"HLS package does not exist: {root}") from exc
+    if stat.S_ISLNK(root_mode) or not stat.S_ISDIR(root_mode):
+        raise ValueError(f"HLS package root must be a real directory: {root}")
+
+
+def _copy_open_package_file(source_fd: int, destination: Path, mode: int) -> None:
+    with os.fdopen(os.dup(source_fd), "rb") as source_file:
+        with destination.open("xb") as destination_file:
+            shutil.copyfileobj(source_file, destination_file, length=1024 * 1024)
+    os.chmod(destination, stat.S_IMODE(mode), follow_symlinks=False)
+
+
+def _copy_open_package_directory(source_fd: int, destination: Path) -> None:
+    for name in sorted(os.listdir(source_fd)):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        entry_fd = os.open(name, flags, dir_fd=source_fd)
+        try:
+            entry_stat = os.fstat(entry_fd)
+            target = destination / name
+            if stat.S_ISDIR(entry_stat.st_mode):
+                target.mkdir(mode=stat.S_IMODE(entry_stat.st_mode))
+                _copy_open_package_directory(entry_fd, target)
+                os.chmod(target, stat.S_IMODE(entry_stat.st_mode), follow_symlinks=False)
+            elif stat.S_ISREG(entry_stat.st_mode):
+                _copy_open_package_file(entry_fd, target, entry_stat.st_mode)
+            else:
+                raise ValueError(
+                    f"HLS packages may contain only directories and regular files: {name}"
+                )
+        finally:
+            os.close(entry_fd)
+
+
+def _copy_package_tree(source: Path, destination: Path) -> None:
+    _validate_package_root(source)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    source_fd = os.open(source, flags)
+    try:
+        source_stat = os.fstat(source_fd)
+        if not stat.S_ISDIR(source_stat.st_mode):
+            raise ValueError(f"HLS package root must be a real directory: {source}")
+        destination.mkdir(mode=stat.S_IMODE(source_stat.st_mode))
+        _copy_open_package_directory(source_fd, destination)
+        os.chmod(destination, stat.S_IMODE(source_stat.st_mode), follow_symlinks=False)
+    finally:
+        os.close(source_fd)
 
 
 def resolve_mapped_file(
@@ -265,6 +324,9 @@ class RemoteConversionWorker:
         )
 
     def _upload(self, package_root: Path, staging_id: str) -> Path:
+        if not REMOTE_STAGING_ID.fullmatch(staging_id):
+            raise ValueError("Remote staging identifier must be 40 lowercase hexadecimal characters")
+        _validate_package_root(package_root)
         remote_root = self.publish_root / ".remote-processing"
         remote_root.mkdir(parents=True, exist_ok=True)
         destination = remote_root / staging_id
@@ -272,7 +334,11 @@ class RemoteConversionWorker:
         if destination.exists():
             shutil.rmtree(destination)
         try:
-            shutil.copytree(package_root, temporary, copy_function=shutil.copy2)
+            # File timestamps, flags, and extended attributes are not part of
+            # the package contract.  Descriptor-relative traversal avoids both
+            # replaying that metadata over SMB and following a path swapped to
+            # a link or special file while the copy is in progress.
+            _copy_package_tree(package_root, temporary)
             os.replace(temporary, destination)
         except Exception:
             shutil.rmtree(temporary, ignore_errors=True)
@@ -460,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--publish-root",
         type=Path,
-        default=Path(os.getenv("HOME_TV_WORKER_PUBLISH_ROOT", "/Volumes/fast/home-tv/transcodes")),
+        default=Path(os.getenv("HOME_TV_WORKER_PUBLISH_ROOT", "/Volumes/bulk1/home-tv/transcodes")),
     )
     parser.add_argument(
         "--scratch-root",
