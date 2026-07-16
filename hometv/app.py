@@ -7738,15 +7738,17 @@ def complete_worker_conversion(
             media_id,
         ),
     )
-    conn.commit()
     if not complete_conversion_job(
         conn,
         media_id,
         worker_id=payload.worker_id,
         lease_token=payload.lease_token,
         progress={"stage": "ready", "percent": 100.0},
+        commit=False,
     ):
+        conn.rollback()
         raise HTTPException(status_code=409, detail="Conversion lease expired during publication")
+    conn.commit()
     playback_conversion_job_update(
         media_id,
         status="ready",

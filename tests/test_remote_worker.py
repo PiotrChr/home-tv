@@ -18,14 +18,70 @@ from hometv.conversion_jobs import (
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
 from hometv.transcode import HlsManager
-from hometv.worker import canonicalize_plan, map_server_path, parse_path_mapping
+from hometv.worker import canonicalize_plan, main as worker_main, map_server_path, parse_path_mapping
 from tests.playback_harness import make_problem_video
 
 
-def memory_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+class SelectedRows:
+    def __init__(self, rows: list[sqlite3.Row]) -> None:
+        self.rows = rows
+
+    def fetchall(self) -> list[sqlite3.Row]:
+        return self.rows
+
+
+class RaceConnection(sqlite3.Connection):
+    requeue_race: str | None = None
+
+    def execute(self, sql, parameters=()):  # type: ignore[no-untyped-def]
+        cursor = super().execute(sql, parameters)
+        if self.requeue_race and "SELECT *" in sql and "lease_expires_at <= ?" in sql:
+            rows = cursor.fetchall()
+            race = self.requeue_race
+            self.requeue_race = None
+            if race == "complete":
+                super().execute(
+                    """
+                    UPDATE playback_conversion_jobs
+                       SET status = 'ready', lease_expires_at = NULL, lease_token_hash = NULL
+                    """
+                )
+            elif race == "renew":
+                super().execute(
+                    "UPDATE playback_conversion_jobs SET lease_expires_at = '2100-01-01T00:00:00+00:00'"
+                )
+            return SelectedRows(rows)
+        return cursor
+
+
+class CommitTrackingConnection(sqlite3.Connection):
+    tracked_media_id: int | None = None
+    commit_snapshots: list[tuple[str, str]]
+
+    def commit(self) -> None:
+        if self.tracked_media_id is not None:
+            row = self.execute(
+                """
+                SELECT media.hls_status, job.status
+                  FROM media
+                  JOIN playback_conversion_jobs job ON job.media_id = media.id
+                 WHERE media.id = ?
+                """,
+                (self.tracked_media_id,),
+            ).fetchone()
+            if row:
+                self.commit_snapshots.append((str(row[0]), str(row[1])))
+        super().commit()
+
+
+def memory_db(
+    factory: type[sqlite3.Connection] = sqlite3.Connection,
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", check_same_thread=False, factory=factory)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    if isinstance(conn, CommitTrackingConnection):
+        conn.commit_snapshots = []
     return conn
 
 
@@ -107,6 +163,43 @@ def test_conversion_jobs_are_exclusive_and_expired_leases_requeue(tmp_path: Path
     conn.close()
 
 
+def test_expired_lease_requeue_does_not_overwrite_concurrent_completion_or_renewal(
+    tmp_path: Path,
+) -> None:
+    for race in ("complete", "renew"):
+        conn = memory_db(RaceConnection)
+        source = tmp_path / f"{race}.mkv"
+        source.write_bytes(b"media")
+        media_id = add_media(conn, source)
+        queue_job(conn, media_id, priority=5, source="manual")
+        conn.commit()
+        claimed = claim_next_job(conn, worker_kind="remote", worker_id="mac", lease_seconds=120)
+        assert claimed
+        conn.execute(
+            "UPDATE playback_conversion_jobs SET lease_expires_at = '2000-01-01T00:00:00+00:00'"
+        )
+        conn.commit()
+
+        conn.requeue_race = race
+        assert requeue_expired_jobs(conn, now="2020-01-01T00:00:00+00:00") == []
+        conn.commit()
+        job = get_job(conn, media_id)
+        assert job
+        if race == "complete":
+            assert job["status"] == "ready"
+        else:
+            assert job["status"] == "running"
+            assert job["lease_expires_at"] == "2100-01-01T00:00:00+00:00"
+        conn.close()
+
+
+def test_worker_refuses_to_claim_when_media_tools_are_missing(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("hometv.worker.shutil.which", lambda _tool: None)
+
+    assert worker_main(["--token", "worker-token", "--once"]) == 2
+    assert "ffmpeg, ffprobe" in capsys.readouterr().err
+
+
 def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None:
     conn = memory_db()
     source = tmp_path / "source.mkv"
@@ -182,7 +275,7 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    conn = memory_db()
+    conn = memory_db(CommitTrackingConnection)
     source = tmp_path / "movie.mkv"
     source.write_bytes(b"remote media")
     media_id = add_media(conn, source)
@@ -228,6 +321,9 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
         context = app_module._worker_version_context(source, [], plan)
         version = test_hls.package_version(source, plan, version_context=context)
         write_minimal_package(test_settings.remote_processing_dir / job["staging_id"], version)
+        assert isinstance(conn, CommitTrackingConnection)
+        conn.tracked_media_id = media_id
+        conn.commit_snapshots.clear()
         completed = worker.post(
             f"/api/workers/conversions/{media_id}/complete",
             headers=headers,
@@ -245,6 +341,8 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
         row = conn.execute("SELECT hls_status, hls_version FROM media WHERE id = ?", (media_id,)).fetchone()
         assert tuple(row) == ("ready", version)
         assert get_job(conn, media_id)["status"] == "ready"
+        assert ("ready", "running") not in conn.commit_snapshots
+        assert conn.commit_snapshots[-1] == ("ready", "ready")
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

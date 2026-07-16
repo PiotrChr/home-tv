@@ -358,6 +358,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.token:
         print("A worker token is required via --token or HOME_TV_WORKER_TOKEN", file=sys.stderr)
         return 2
+    missing_tools = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing_tools:
+        print(
+            f"Required media tool{'s are' if len(missing_tools) != 1 else ' is'} not available on PATH: "
+            + ", ".join(missing_tools),
+            file=sys.stderr,
+        )
+        return 2
     mappings = args.mappings or [
         ("/data", Path("/Volumes/fast/home-tv")),
         ("/data/movies", Path("/Volumes/fast/home-tv/movies")),

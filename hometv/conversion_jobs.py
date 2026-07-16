@@ -98,6 +98,13 @@ def queue_job(
 
 def requeue_expired_jobs(conn: sqlite3.Connection, *, now: str | None = None) -> list[dict[str, Any]]:
     selected_now = now or utcnow()
+    # Serialize the normal select/update path.  The predicates on the UPDATEs
+    # are still required: callers may already own a deferred transaction and,
+    # more importantly, they make this safe if a lease is completed or renewed
+    # after a stale row was observed.
+    started_transaction = not conn.in_transaction
+    if started_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
         """
         SELECT *
@@ -110,11 +117,13 @@ def requeue_expired_jobs(conn: sqlite3.Connection, *, now: str | None = None) ->
         (selected_now,),
     ).fetchall()
     if not rows:
+        if started_transaction:
+            conn.commit()
         return []
-    media_ids = [int(row["media_id"]) for row in rows]
-    placeholders = ",".join("?" for _ in media_ids)
-    conn.execute(
-        f"""
+    requeued: list[dict[str, Any]] = []
+    for row in rows:
+        cursor = conn.execute(
+            """
         UPDATE playback_conversion_jobs
            SET status = 'queued',
                worker_kind = NULL,
@@ -126,11 +135,24 @@ def requeue_expired_jobs(conn: sqlite3.Connection, *, now: str | None = None) ->
                error = NULL,
                cancel_requested = 0,
                updated_at = ?
-         WHERE media_id IN ({placeholders})
-        """,
-        (selected_now, *media_ids),
-    )
-    return [job_to_dict(row) or {} for row in rows]
+         WHERE media_id = ?
+           AND status = 'running'
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at <= ?
+           AND lease_expires_at = ?
+           AND lease_token_hash IS ?
+            """,
+            (
+                selected_now,
+                int(row["media_id"]),
+                selected_now,
+                row["lease_expires_at"],
+                row["lease_token_hash"],
+            ),
+        )
+        if cursor.rowcount == 1:
+            requeued.append(job_to_dict(row) or {})
+    return requeued
 
 
 def recover_running_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -318,6 +340,7 @@ def complete_job(
     worker_id: str,
     lease_token: str,
     progress: dict[str, Any] | None = None,
+    commit: bool = True,
 ) -> bool:
     now = utcnow()
     cursor = conn.execute(
@@ -345,7 +368,8 @@ def complete_job(
             lease_token_hash(lease_token),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cursor.rowcount == 1
 
 
