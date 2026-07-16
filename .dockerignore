@@ -1,6 +1,5 @@
 .git
 .github
-.gitea
 .venv
 .pytest_cache
 __pycache__
