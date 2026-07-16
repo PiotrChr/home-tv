@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import signal
 import sqlite3
 import threading
@@ -314,6 +315,36 @@ def test_worker_main_once_still_runs_one_slot_and_returns_empty_code(monkeypatch
     assert worker_main(["--token", "worker-token", "--once", "--concurrency", "8"]) == 3
     assert worker.calls == [(True, 5.0)]
     assert worker.closed is True
+
+
+def test_worker_main_removes_token_from_child_environment(monkeypatch) -> None:
+    class FakeWorker:
+        def __init__(self, token: str) -> None:
+            self.stop = threading.Event()
+            self.token = token
+
+        def run_slot(self, *, once: bool, poll_seconds: float) -> int:
+            assert once is True
+            assert "HOME_TV_WORKER_TOKEN" not in os.environ
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    created: list[FakeWorker] = []
+
+    def make_worker(**kwargs):
+        worker = FakeWorker(str(kwargs["token"]))
+        created.append(worker)
+        return worker
+
+    monkeypatch.setenv("HOME_TV_WORKER_TOKEN", "secret-worker-token")
+    monkeypatch.setattr("hometv.worker.RemoteConversionWorker", make_worker)
+    monkeypatch.setattr("hometv.worker.shutil.which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr("hometv.worker.signal.signal", lambda _signum, _handler: signal.SIG_DFL)
+
+    assert worker_main(["--once"]) == 3
+    assert [worker.token for worker in created] == ["secret-worker-token"]
 
 
 def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None:

@@ -410,6 +410,9 @@ def main(argv: list[str] | None = None) -> int:
         scratch_root=args.scratch_root,
         insecure=args.insecure,
     )
+    # The client has copied the credential into its private Authorization
+    # header. Do not let FFmpeg/FFprobe children inherit the worker token.
+    os.environ.pop("HOME_TV_WORKER_TOKEN", None)
     concurrency = 1 if args.once else max(1, min(8, int(args.concurrency)))
     drain_handler, previous_signal_handlers = install_drain_signal_handlers(worker.stop)
     try:
