@@ -152,6 +152,6 @@ jobs:
           task.Config.image = process.env.HOME_TV_IMAGE;
           task.Config.force_pull = process.env.HOME_TV_FORCE_PULL === "true";
           fs.writeFileSync(file, JSON.stringify(document));
-NODE
+          NODE
 
           nomad job run -json "$job_file"

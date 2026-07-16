@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,6 +22,7 @@ def test_standalone_nomad_template_keeps_transcodes_on_dedicated_volume() -> Non
 def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
     workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
 
+    assert isinstance(yaml.safe_load(workflow), dict)
     push_branches = workflow.split("workflow_dispatch:", 1)[0]
     assert "      - main\n" in push_branches
     assert "      - staging\n" not in push_branches
