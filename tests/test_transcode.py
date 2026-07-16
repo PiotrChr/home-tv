@@ -409,6 +409,60 @@ def test_text_sidecar_is_normalized_and_declared_in_master_playlist(tmp_path) ->
     assert "Dzień dobry" in vtt.read_text(encoding="utf-8")
 
 
+def test_mojibake_bom_srt_sidecar_is_forced_through_subrip_demuxer(tmp_path) -> None:
+    source = make_source(tmp_path / "mojibake-subtitled.mkv", duration=3, audio_codecs=("aac",))
+    subtitle = tmp_path / "movie.en.srt"
+    subtitle.write_text(
+        "ď»ż1\n00:00:00,500 --> 00:00:02,000\nRecovered subtitle\n",
+        encoding="utf-8",
+    )
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+
+    manager.package(
+        14,
+        source,
+        subtitle_sources=[{"path": str(subtitle), "language": "eng", "label": "English"}],
+    )
+
+    root = manager.published_root(14)
+    assert root is not None
+    vtt = next((root / "subtitles").glob("*/subtitle.vtt"))
+    assert "Recovered subtitle" in vtt.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("codec", "demuxer"),
+    [("srt", "srt"), ("ass", "ass"), ("ssa", "ass"), ("webvtt", "webvtt")],
+)
+def test_sidecar_subtitle_command_forces_validated_demuxer(tmp_path, monkeypatch, codec, demuxer) -> None:
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    commands: list[list[str]] = []
+    monkeypatch.setattr(manager, "_run_ffmpeg", lambda _media_id, command, _log: commands.append(command))
+    plan = {
+        "index": 0,
+        "path": str(tmp_path / "extensionless-alias"),
+        "codec": codec,
+        "language": "eng",
+        "sidecar": True,
+    }
+
+    manager._package_subtitle(1, tmp_path / "source.mkv", tmp_path / "stage", plan, 1.0)
+
+    assert commands[0][4:8] == ["-f", demuxer, "-i", str(tmp_path / "extensionless-alias")]
+
+
+def test_embedded_subtitle_command_does_not_force_sidecar_demuxer(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    commands: list[list[str]] = []
+    monkeypatch.setattr(manager, "_run_ffmpeg", lambda _media_id, command, _log: commands.append(command))
+    plan = {"index": 0, "source_index": 2, "codec": "srt", "language": "eng"}
+
+    manager._package_subtitle(1, tmp_path / "source.mkv", tmp_path / "stage", plan, 1.0)
+
+    assert commands[0][4:6] == ["-i", str(tmp_path / "source.mkv")]
+    assert commands[0][6:8] == ["-map", "0:2"]
+
+
 def test_audio_only_source_is_fragmented_as_hls(tmp_path) -> None:
     require_ffmpeg()
     source = tmp_path / "music.flac"

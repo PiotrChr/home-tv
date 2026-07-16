@@ -24,6 +24,12 @@ HLS_AUDIO_CODEC = "aac"
 HLS_SAFE_VIDEO_PIXEL_FORMATS = {"yuv420p", "yuvj420p"}
 HLS_TEXT_SUBTITLE_CODECS = {"ass", "mov_text", "ssa", "subrip", "text", "webvtt"}
 HLS_IMAGE_SUBTITLE_CODECS = {"dvb_subtitle", "dvd_subtitle", "hdmv_pgs_subtitle", "pgssub", "xsub"}
+HLS_SIDECAR_SUBTITLE_DEMUXERS = {
+    "ass": "ass",
+    "srt": "srt",
+    "ssa": "ass",
+    "webvtt": "webvtt",
+}
 FFPROBE_TIMEOUT_SECONDS = 60
 FFPROBE_TIMEOUT_ATTEMPTS = 2
 ProgressCallback = Callable[[str, int, int], None]
@@ -769,7 +775,12 @@ class HlsManager:
         output_dir = root / "subtitles" / name
         output_dir.mkdir(parents=True, exist_ok=True)
         subtitle_source = Path(str(plan.get("path") or source))
-        command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", str(subtitle_source)]
+        command = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
+        if plan.get("sidecar"):
+            demuxer = HLS_SIDECAR_SUBTITLE_DEMUXERS.get(str(plan.get("codec") or "").lower())
+            if demuxer:
+                command.extend(["-f", demuxer])
+        command.extend(["-i", str(subtitle_source)])
         if not plan.get("sidecar"):
             command.extend(["-map", f"0:{plan['source_index']}"])
         command.extend(["-c:s", "webvtt", str(output_dir / "subtitle.vtt")])
