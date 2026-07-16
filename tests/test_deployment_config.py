@@ -28,5 +28,6 @@ def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
     assert "      - staging\n" not in push_branches
     assert 'nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME"' in workflow
     assert 'nomad job run -json "$job_file"' in workflow
+    assert '${NOMAD_ADDR:=http://192.168.1.119:4646}' in workflow
     assert "authoritative Nomad job lacks the bulk transcode contract" in workflow
     assert "scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl" not in workflow

@@ -102,7 +102,7 @@ jobs:
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
-          : "${NOMAD_ADDR:=http://127.0.0.1:4646}"
+          : "${NOMAD_ADDR:=http://192.168.1.119:4646}"
           : "${HOME_TV_NOMAD_JOB_NAME:=home-tv}"
           : "${IMAGE_NAME:=pchrusciel/home-tv}"
           : "${REGISTRY:=192.168.1.119:3001}"
