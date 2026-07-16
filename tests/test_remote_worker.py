@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import signal
 import sqlite3
+import threading
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -18,7 +20,14 @@ from hometv.conversion_jobs import (
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
 from hometv.transcode import HlsManager
-from hometv.worker import canonicalize_plan, main as worker_main, map_server_path, parse_path_mapping
+from hometv.worker import (
+    DrainSignalHandler,
+    RemoteConversionWorker,
+    canonicalize_plan,
+    main as worker_main,
+    map_server_path,
+    parse_path_mapping,
+)
 from tests.playback_harness import make_problem_video
 
 
@@ -198,6 +207,113 @@ def test_worker_refuses_to_claim_when_media_tools_are_missing(monkeypatch, capsy
 
     assert worker_main(["--token", "worker-token", "--once"]) == 2
     assert "ffmpeg, ffprobe" in capsys.readouterr().err
+
+
+def test_drain_signal_finishes_active_job_without_claiming_another(monkeypatch) -> None:
+    worker = object.__new__(RemoteConversionWorker)
+    worker.stop = threading.Event()
+    handler = DrainSignalHandler(worker.stop)
+    jobs = [{"media_id": 1}, {"media_id": 2}]
+    claimed: list[int] = []
+    processed: list[int] = []
+
+    def claim():
+        job = jobs.pop(0)
+        claimed.append(int(job["media_id"]))
+        return job
+
+    def process(job) -> None:
+        processed.append(int(job["media_id"]))
+        handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(worker, "claim", claim)
+    monkeypatch.setattr(worker, "process", process)
+
+    assert worker.run_slot(once=False, poll_seconds=0.01) == 1
+    assert claimed == [1]
+    assert processed == [1]
+    assert jobs == [{"media_id": 2}]
+    assert handler.received_signal == signal.SIGTERM
+
+
+def test_worker_main_drains_all_slots_after_synthetic_signal(monkeypatch) -> None:
+    class FakeWorker:
+        def __init__(self) -> None:
+            self.stop = threading.Event()
+            self.lock = threading.Lock()
+            self.all_started = threading.Event()
+            self.started = 0
+            self.finished = 0
+            self.closed = False
+
+        def run_slot(self, *, once: bool, poll_seconds: float) -> int:
+            assert once is False
+            assert poll_seconds == 1.0
+            with self.lock:
+                self.started += 1
+                if self.started == 3:
+                    self.all_started.set()
+            assert self.all_started.wait(2)
+            assert self.stop.wait(2)
+            with self.lock:
+                self.finished += 1
+            return 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    worker = FakeWorker()
+    monkeypatch.setattr("hometv.worker.RemoteConversionWorker", lambda **_kwargs: worker)
+    monkeypatch.setattr("hometv.worker.shutil.which", lambda tool: f"/usr/bin/{tool}")
+    installed: dict[signal.Signals, object] = {}
+    trigger_threads: list[threading.Thread] = []
+
+    def fake_signal(signum, handler):
+        previous = installed.get(signum, signal.SIG_DFL)
+        installed[signum] = handler
+        if signum == signal.SIGTERM and isinstance(handler, DrainSignalHandler):
+            trigger = threading.Thread(
+                target=lambda: (worker.all_started.wait(2) and handler(signal.SIGTERM, None)),
+                daemon=True,
+            )
+            trigger.start()
+            trigger_threads.append(trigger)
+        return previous
+
+    monkeypatch.setattr("hometv.worker.signal.signal", fake_signal)
+
+    assert worker_main(
+        ["--token", "worker-token", "--concurrency", "3", "--poll-seconds", "1"]
+    ) == 128 + signal.SIGTERM
+    for trigger in trigger_threads:
+        trigger.join(timeout=2)
+    assert worker.started == 3
+    assert worker.finished == 3
+    assert worker.closed is True
+
+
+def test_worker_main_once_still_runs_one_slot_and_returns_empty_code(monkeypatch) -> None:
+    class FakeWorker:
+        def __init__(self) -> None:
+            self.stop = threading.Event()
+            self.calls: list[tuple[bool, float]] = []
+            self.closed = False
+
+        def run_slot(self, *, once: bool, poll_seconds: float) -> int:
+            self.calls.append((once, poll_seconds))
+            return 0
+
+        def close(self) -> None:
+            self.closed = True
+
+    worker = FakeWorker()
+    monkeypatch.setattr("hometv.worker.RemoteConversionWorker", lambda **_kwargs: worker)
+    monkeypatch.setattr("hometv.worker.shutil.which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr("hometv.worker.signal.signal", lambda _signum, _handler: signal.SIG_DFL)
+
+    assert worker_main(["--token", "worker-token", "--once", "--concurrency", "8"]) == 3
+    assert worker.calls == [(True, 5.0)]
+    assert worker.closed is True
 
 
 def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None:

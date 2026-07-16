@@ -129,7 +129,9 @@ The Mac defaults match those mount points. Use repeated
 `--map /server/prefix=/local/path` options for different mounts and
 `--publish-root` for a different shared transcode directory. Add `--insecure`
 only when the Home TV TLS certificate is not trusted by the Mac. `--once` is
-useful for a one-job smoke test. The worker never opens or modifies
+useful for a one-job smoke test. `SIGINT` and `SIGTERM` drain the worker: active
+leases finish packaging and publication, while no new jobs are claimed. The
+worker never opens or modifies
 `home-tv.sqlite` and never writes `current.json`.
 
 Set `HOME_TV_TRANSCODE_DIR` on the server when immutable HLS packages should

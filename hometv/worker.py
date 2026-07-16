@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -23,6 +24,32 @@ from .transcode import HlsManager
 
 class LeaseLost(RuntimeError):
     pass
+
+
+class DrainSignalHandler:
+    def __init__(self, stop: threading.Event) -> None:
+        self.stop = stop
+        self.received_signal: int | None = None
+
+    def __call__(self, signum: int, _frame: Any) -> None:
+        if self.received_signal is None:
+            self.received_signal = signum
+        self.stop.set()
+
+
+def install_drain_signal_handlers(
+    stop: threading.Event,
+) -> tuple[DrainSignalHandler, dict[signal.Signals, Any]]:
+    handler = DrainSignalHandler(stop)
+    previous: dict[signal.Signals, Any] = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous[signum] = signal.signal(signum, handler)
+    return handler, previous
+
+
+def restore_signal_handlers(previous: dict[signal.Signals, Any]) -> None:
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)
 
 
 def parse_path_mapping(value: str) -> tuple[str, Path]:
@@ -384,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         insecure=args.insecure,
     )
     concurrency = 1 if args.once else max(1, min(8, int(args.concurrency)))
+    drain_handler, previous_signal_handlers = install_drain_signal_handlers(worker.stop)
     try:
         with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="home-tv-remote") as executor:
             futures = [
@@ -391,12 +419,14 @@ def main(argv: list[str] | None = None) -> int:
                 for _ in range(concurrency)
             ]
             total = sum(future.result() for future in futures)
-        return 0 if total or not args.once else 3
-    except KeyboardInterrupt:
-        worker.stop.set()
-        return 130
     finally:
-        worker.close()
+        try:
+            worker.close()
+        finally:
+            restore_signal_handlers(previous_signal_handlers)
+    if drain_handler.received_signal is not None:
+        return 128 + drain_handler.received_signal
+    return 0 if total or not args.once else 3
 
 
 if __name__ == "__main__":
