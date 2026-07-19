@@ -31,3 +31,20 @@ def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
     assert '${NOMAD_ADDR:=http://192.168.1.119:4646}' in workflow
     assert "authoritative Nomad job lacks the bulk transcode contract" in workflow
     assert "scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl" not in workflow
+
+
+def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:
+    workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
+
+    assert "REGISTRY: 192.168.1.119:5000" in workflow
+    assert 'image_name="${IMAGE_NAME:-home-tv}"' in workflow
+    assert 'docker push "$registry_image"' in workflow
+    assert 'docker pull "$registry_image"' in workflow
+    assert 'HOME_TV_FORCE_PULL=true' in workflow
+    assert 'expected_image="${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}"' in workflow
+    assert 'deployment_version="$(printf' in workflow
+    assert 'if [ "$deployment_version" != "$target_job_version" ]' in workflow
+    assert 'LatestDeployment.Status // "pending"' in workflow
+    assert 'if [ "$running_image" != "$HOME_TV_IMAGE" ]' in workflow
+    assert "using local Docker image for Nomad" not in workflow
+    assert 'HOME_TV_FORCE_PULL="$(cat .home-tv-force-pull)"' not in workflow

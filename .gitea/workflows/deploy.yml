@@ -8,10 +8,9 @@ on:
 
 env:
   GITEA_SERVER_URL: http://192.168.1.119:3001
-  REGISTRY: 192.168.1.119:3001
+  REGISTRY: 192.168.1.119:5000
   IMAGE_NAME: ${{ vars.IMAGE_NAME }}
   PYTHON_BASE_IMAGE: ${{ vars.PYTHON_BASE_IMAGE }}
-  REGISTRY_USERNAME: ${{ vars.REGISTRY_USERNAME }}
   NOMAD_ADDR: ${{ vars.NOMAD_ADDR }}
   HOME_TV_NOMAD_JOB_NAME: ${{ vars.HOME_TV_NOMAD_JOB_NAME }}
 
@@ -66,35 +65,27 @@ jobs:
 
       - name: Build image
         shell: bash
-        env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN || secrets.REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
-          user="${REGISTRY_USERNAME:-pchrusciel}"
-          image_name="${IMAGE_NAME:-pchrusciel/home-tv}"
-          registry="${REGISTRY:-192.168.1.119:3001}"
+          image_name="${IMAGE_NAME:-home-tv}"
+          registry="${REGISTRY:?REGISTRY must name the durable deployment registry}"
           python_base_image="${PYTHON_BASE_IMAGE:-git.home:3001/pchrusciel/deploy-toolkit:latest}"
-          local_image="home-tv:${GITHUB_SHA}"
           registry_image="${registry}/${image_name}:${GITHUB_SHA}"
           latest="${registry}/${image_name}:latest"
 
           DOCKER_BUILDKIT=0 docker build --network host --pull=false \
             --build-arg "PYTHON_BASE_IMAGE=${python_base_image}" \
-            -t "$local_image" .
+            -t "$registry_image" \
+            -t "$latest" \
+            .
 
-          if [ -n "${REGISTRY_TOKEN:-}" ]; then
-            printf '%s' "$REGISTRY_TOKEN" | docker login "$registry" --username "$user" --password-stdin
-            docker tag "$local_image" "$registry_image"
-            docker tag "$local_image" "$latest"
-            docker push "$registry_image"
-            docker push "$latest"
-            printf '%s\n' "$registry_image" > .home-tv-image
-            printf '%s\n' "true" > .home-tv-force-pull
-          else
-            echo "REGISTRY_TOKEN is not set; using local Docker image for Nomad on this runner node."
-            printf '%s\n' "$local_image" > .home-tv-image
-            printf '%s\n' "false" > .home-tv-force-pull
-          fi
+          docker push "$registry_image"
+          docker push "$latest"
+
+          # This always contacts the registry. A successful local build is not
+          # sufficient evidence that a future Nomad allocation can recover.
+          docker pull "$registry_image"
+          printf '%s\n' "$registry_image" > .home-tv-image
 
       - name: Deploy to Nomad
         shell: bash
@@ -104,20 +95,18 @@ jobs:
           set -euo pipefail
           : "${NOMAD_ADDR:=http://192.168.1.119:4646}"
           : "${HOME_TV_NOMAD_JOB_NAME:=home-tv}"
-          : "${IMAGE_NAME:=pchrusciel/home-tv}"
-          : "${REGISTRY:=192.168.1.119:3001}"
+          : "${IMAGE_NAME:=home-tv}"
+          : "${REGISTRY:=192.168.1.119:5000}"
           export NOMAD_ADDR
           export HOME_TV_NOMAD_JOB_NAME
-          if [ -f .home-tv-image ]; then
-            HOME_TV_IMAGE="$(cat .home-tv-image)"
-          else
-            HOME_TV_IMAGE="${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}"
+          test -s .home-tv-image
+          HOME_TV_IMAGE="$(cat .home-tv-image)"
+          expected_image="${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}"
+          if [ "$HOME_TV_IMAGE" != "$expected_image" ]; then
+            echo "Refusing to deploy unexpected image: $HOME_TV_IMAGE" >&2
+            exit 1
           fi
-          if [ -f .home-tv-force-pull ]; then
-            HOME_TV_FORCE_PULL="$(cat .home-tv-force-pull)"
-          else
-            HOME_TV_FORCE_PULL=true
-          fi
+          HOME_TV_FORCE_PULL=true
           export HOME_TV_IMAGE
           export HOME_TV_FORCE_PULL
 
@@ -155,3 +144,34 @@ jobs:
           NODE
 
           nomad job run -json "$job_file"
+          target_job_version="$(nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME" | jq -r '.Version')"
+
+          for attempt in $(seq 1 60); do
+            status_json="$(nomad job status -json "$HOME_TV_NOMAD_JOB_NAME")"
+            deployment_version="$(printf '%s' "$status_json" | jq -r '.[0].LatestDeployment.JobVersion // -1')"
+            deployment_status="$(printf '%s' "$status_json" | jq -r '.[0].LatestDeployment.Status // "pending"')"
+            if [ "$deployment_version" != "$target_job_version" ]; then
+              sleep 5
+              continue
+            fi
+            case "$deployment_status" in
+              successful)
+                running_image="$(nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME" | jq -r '.TaskGroups[] | select(.Name == "home-tv") | .Tasks[] | select(.Name == "home-tv") | .Config.image')"
+                if [ "$running_image" != "$HOME_TV_IMAGE" ]; then
+                  echo "Nomad deployed unexpected image: $running_image" >&2
+                  exit 1
+                fi
+                exit 0
+                ;;
+              failed|cancelled|blocked)
+                echo "Nomad deployment ended with status: $deployment_status" >&2
+                nomad job status "$HOME_TV_NOMAD_JOB_NAME" >&2 || true
+                exit 1
+                ;;
+            esac
+            sleep 5
+          done
+
+          echo "Timed out waiting for a healthy Home TV deployment" >&2
+          nomad job status "$HOME_TV_NOMAD_JOB_NAME" >&2 || true
+          exit 1
