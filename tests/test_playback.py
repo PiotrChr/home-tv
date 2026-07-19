@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from hometv.conversion_jobs import claim_next_job, queue_job
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
 from hometv.transcode import HlsManager
+
+from playback_harness import DummySettings
 
 
 def test_subtitle_listing_exposes_playable_and_image_based_embedded_tracks() -> None:
@@ -349,6 +352,71 @@ def test_restart_recovery_resets_interrupted_packages_and_removes_stale_work(tmp
         assert recovered[media_ids[status]] == ("pending", None)
     for status in ["pending", "ready", "failed"]:
         assert recovered[media_ids[status]] == (status, f"{status} error")
+    conn.close()
+
+
+def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/published.mkv",
+            "title": "Published",
+            "sort_title": "published",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    missing_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/missing.mkv",
+            "title": "Missing",
+            "sort_title": "missing",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
+    version = "v0123456789abcdef"
+    conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'pending', hls_version = ?,
+               playback_optimized_at = '2026-07-19T12:00:00+00:00'
+         WHERE id IN (?, ?)
+        """,
+        (version, media_id, missing_id),
+    )
+    conn.commit()
+    transcode_dir = tmp_path / "transcodes"
+    package = transcode_dir / str(media_id) / version
+    package.mkdir(parents=True)
+    (package / "master.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+    (transcode_dir / str(media_id) / "current.json").write_text(
+        json.dumps({"version": version}) + "\n",
+        encoding="utf-8",
+    )
+    manager = HlsManager(DummySettings(transcode_dir))
+
+    reconciled = app_module.reconcile_published_playback_conversions(conn, manager)
+    conn.commit()
+
+    assert reconciled == 1
+    rows = conn.execute("SELECT id, hls_status FROM media ORDER BY id").fetchall()
+    assert {row["id"]: row["hls_status"] for row in rows} == {
+        media_id: "ready",
+        missing_id: "pending",
+    }
     conn.close()
 
 

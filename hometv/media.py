@@ -1314,21 +1314,38 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
     existing = conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
     payload = sanitize_media_item(dict(item))
+    hls_status_provided = "hls_status" in payload
     apply_playback_optimization_fields(payload)
     clear_fields = set(payload.get("_clear_fields") or [])
-    payload.setdefault("hls_status", "pending")
-    if existing and payload.get("source_fingerprint"):
-        unchanged_source = str(existing["source_fingerprint"] or "") == str(payload["source_fingerprint"])
-        if unchanged_source:
+    if existing:
+        if payload.get("source_fingerprint"):
+            unchanged_source = str(existing["source_fingerprint"] or "") == str(payload["source_fingerprint"])
+            if unchanged_source:
+                for field in ["hls_status", "hls_version", "hls_error", "hls_updated_at", "processing_plan"]:
+                    payload.pop(field, None)
+            else:
+                payload["hls_status"] = "pending"
+                payload["hls_version"] = None
+                payload["hls_error"] = None
+                payload["hls_updated_at"] = None
+                payload["processing_plan"] = None
+                payload["playback_optimized_at"] = None
+                clear_fields.update(
+                    {
+                        "hls_version",
+                        "hls_error",
+                        "hls_updated_at",
+                        "processing_plan",
+                        "playback_optimized_at",
+                    }
+                )
+        elif not hls_status_provided:
+            # A scan with probing disabled has no evidence that the source or
+            # its published package changed. Preserve the durable HLS state.
             for field in ["hls_status", "hls_version", "hls_error", "hls_updated_at", "processing_plan"]:
                 payload.pop(field, None)
-        else:
-            payload["hls_status"] = "pending"
-            payload["hls_version"] = None
-            payload["hls_error"] = None
-            payload["hls_updated_at"] = None
-            payload["processing_plan"] = None
-            clear_fields.update({"hls_version", "hls_error", "hls_updated_at", "processing_plan"})
+    else:
+        payload.setdefault("hls_status", "pending")
     payload.setdefault("summary", None)
     payload.setdefault("label_dirty", 1)
     payload.setdefault("label_cleaned_at", None)

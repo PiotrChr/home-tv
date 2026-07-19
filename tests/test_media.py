@@ -180,6 +180,71 @@ def test_parse_media_file_prefers_release_folder_for_scene_stub() -> None:
     assert item["sort_title"] == "citizen vigilante"
 
 
+def test_upsert_without_probe_preserves_published_hls_state() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = Path("/movies/example.mkv")
+    media_id = upsert_media(conn, parse_media_file(path, "Movies", "movie"))
+    conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'ready',
+               hls_version = 'v0123456789abcdef',
+               hls_updated_at = '2026-07-19T12:00:00+00:00',
+               playback_optimized_at = '2026-07-19T12:00:00+00:00'
+         WHERE id = ?
+        """,
+        (media_id,),
+    )
+    conn.commit()
+
+    upsert_media(conn, parse_media_file(path, "Movies", "movie"))
+    row = conn.execute(
+        "SELECT hls_status, hls_version, hls_updated_at, playback_optimized_at FROM media WHERE id = ?",
+        (media_id,),
+    ).fetchone()
+
+    assert tuple(row) == (
+        "ready",
+        "v0123456789abcdef",
+        "2026-07-19T12:00:00+00:00",
+        "2026-07-19T12:00:00+00:00",
+    )
+    conn.close()
+
+
+def test_upsert_changed_fingerprint_invalidates_published_hls_state() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    item = parse_media_file(Path("/movies/example.mkv"), "Movies", "movie")
+    item["source_fingerprint"] = "100:1"
+    media_id = upsert_media(conn, item)
+    conn.execute(
+        """
+        UPDATE media
+           SET hls_status = 'ready',
+               hls_version = 'v0123456789abcdef',
+               playback_optimized_at = '2026-07-19T12:00:00+00:00'
+         WHERE id = ?
+        """,
+        (media_id,),
+    )
+    conn.commit()
+
+    changed = dict(item)
+    changed["source_fingerprint"] = "101:2"
+    upsert_media(conn, changed)
+    row = conn.execute(
+        "SELECT hls_status, hls_version, playback_optimized_at FROM media WHERE id = ?",
+        (media_id,),
+    ).fetchone()
+
+    assert tuple(row) == ("pending", None, None)
+    conn.close()
+
+
 def test_parse_media_file_uses_release_folder_year_when_title_matches() -> None:
     item = parse_media_file(
         Path("/downloads/Citizen.Vigilante.2026.1080p.WEB.H264-GOREHOUNDS/Citizen.Vigilante.1080p.mkv"),

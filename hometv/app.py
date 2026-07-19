@@ -584,6 +584,52 @@ def recover_interrupted_playback_conversions(
     return {"reset": max(0, int(cursor.rowcount or 0)), "removed": removed}
 
 
+def reconcile_published_playback_conversions(
+    conn: sqlite3.Connection,
+    hls_manager: HlsManager | None = None,
+) -> int:
+    manager = hls_manager or hls
+    rows = conn.execute(
+        """
+        SELECT id, hls_version
+          FROM media
+         WHERE kind != 'music'
+           AND playback_optimization_candidate = 1
+           AND playback_optimized_at IS NOT NULL
+           AND hls_version IS NOT NULL
+           AND hls_status = 'pending'
+        """
+    ).fetchall()
+    now = utcnow()
+    repaired = 0
+    for row in rows:
+        media_id = int(row["id"])
+        version = str(row["hls_version"] or "")
+        if manager.current_version(media_id) != version:
+            continue
+        master = manager.master_path(media_id, version)
+        if not master or not master.is_file():
+            continue
+        # current.json is published only after package validation and an
+        # atomic directory promotion, so matching it is durable proof that a
+        # completed package exists. Playback still performs full validation.
+        cursor = conn.execute(
+            """
+            UPDATE media
+               SET hls_status = 'ready',
+                   hls_error = NULL,
+                   hls_updated_at = COALESCE(hls_updated_at, playback_optimized_at, ?),
+                   updated_at = ?
+             WHERE id = ?
+               AND hls_status = 'pending'
+               AND hls_version = ?
+            """,
+            (now, now, media_id, version),
+        )
+        repaired += max(0, int(cursor.rowcount or 0))
+    return repaired
+
+
 def playback_conversion_lease_reaper() -> None:
     interval = max(10, min(60, int(settings.worker_heartbeat_seconds or 20)))
     while True:
@@ -638,6 +684,7 @@ def startup() -> None:
         repair_catalog_metadata(conn, settings)
         mark_duplicate_media(conn)
         recovery = recover_interrupted_playback_conversions(conn)
+        reconciled = reconcile_published_playback_conversions(conn)
         conn.commit()
     if recovery["reset"] or recovery["removed"]:
         emit_backend_event(
@@ -649,6 +696,16 @@ def startup() -> None:
                 f"{'s' if recovery['removed'] != 1 else ''}."
             ),
             data=recovery,
+        )
+    if reconciled:
+        emit_backend_event(
+            "playback_conversion",
+            "Reconciled published HLS packages",
+            detail=(
+                f"Restored {reconciled} published package"
+                f"{'s' if reconciled != 1 else ''} from durable HLS metadata."
+            ),
+            data={"reconciled": reconciled},
         )
     if settings.auto_queue_playback_conversions:
         threading.Thread(
