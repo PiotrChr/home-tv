@@ -1785,6 +1785,10 @@ function isAdmin() {
   return state.user?.role === "admin";
 }
 
+function renderIptvNavVisibility() {
+  el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled && !isAdmin());
+}
+
 function isInteractiveTarget(target) {
   return target instanceof Element && Boolean(target.closest("button, a, input, select, textarea, summary, .action-menu"));
 }
@@ -1840,7 +1844,7 @@ function activateNav(button) {
 async function loadStatus() {
   const status = await api("/api/status");
   state.iptvEnabled = Boolean(status.iptv?.enabled);
-  el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
+  renderIptvNavVisibility();
   const existing = status.libraries.filter((library) => library.exists).map((library) => library.name);
   const providers = status.subtitle_providers?.filter((provider) => provider.configured).map((provider) => provider.label) || [];
   const subtitleText = providers.length ? `Subtitles: ${providers.join(", ")}` : "Subtitles: no provider keys";
@@ -1872,7 +1876,7 @@ async function loadIptvChannels(options = {}) {
     const data = await api(`/api/iptv/channels?${params.toString()}`);
     if (token !== state.iptv.token) return;
     state.iptvEnabled = Boolean(data.enabled);
-    el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
+    renderIptvNavVisibility();
     state.iptv.total = Number(data.total || 0);
     state.iptv.offset = nextOffset;
     state.iptv.sources = data.sources || [];
@@ -4208,7 +4212,7 @@ async function saveIptvConfigField(field, value) {
     });
     state.iptvSettings = { ...(state.iptvSettings || {}), config };
     state.iptvEnabled = Boolean(config.enabled);
-    el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
+    renderIptvNavVisibility();
     renderIptvAdminSettings();
     el("iptv-settings-status").textContent = "Saved";
     showToast("Live TV settings saved");
