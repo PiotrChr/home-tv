@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Added an opt-in Live TV section with M3U channel catalogs, search and
+  source/category/country/language filters, live-player semantics, and HLS
+  playback through the existing full-size and mini player.
+- Added administrator settings for IPTV availability, guide caching, stream
+  proxying, private-network access, source validation, 100+ public iptv-org
+  presets, and custom HTTP(S) M3U sources.
+- Added authenticated recursive HLS proxying, opaque nested-resource URLs,
+  playlist size/channel limits, redirect validation, and private-host SSRF
+  protection.
+- Added IPTV parser, permission, configuration, filtering, privacy, and HLS
+  manifest-rewrite tests.
+
 ## 1.0.0 - 2026-06-21
 
 This release rolls the current `staging` branch into the first 1.0 release. It
