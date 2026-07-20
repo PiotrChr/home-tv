@@ -6,7 +6,14 @@ from fastapi.testclient import TestClient
 
 from hometv import app as app_module
 from hometv.database import SCHEMA
-from hometv.iptv import IPTV_PRESETS, IptvError, parse_m3u, rewrite_hls_playlist, validate_remote_url
+from hometv.iptv import (
+    IPTV_PRESETS,
+    IptvError,
+    enrich_channels_from_grouped_m3u,
+    parse_m3u,
+    rewrite_hls_playlist,
+    validate_remote_url,
+)
 
 
 def test_m3u_parser_extracts_channel_metadata_and_resolves_relative_urls() -> None:
@@ -36,6 +43,52 @@ udp://239.0.0.1:1234
     assert channel["languages"] == ["German"]
     assert channel["format"] == "hls"
     assert len(channel["id"]) == 24
+
+
+def test_world_grouped_playlists_populate_language_and_country_facets() -> None:
+    base_playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="example.ch@SD" group-title="News",Example TV
+https://stream.example/live.m3u8
+"""
+    language_playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="example.ch@SD" group-title="French",Example TV
+https://stream.example/live.m3u8
+"""
+    country_playlist = """#EXTM3U
+#EXTINF:-1 tvg-id="example.ch@SD" group-title="Switzerland",Example TV
+https://stream.example/live.m3u8
+"""
+    source = {
+        "id": 4,
+        "name": "Worldwide",
+        "url": "https://iptv.example/index.m3u",
+        "preset_id": "world",
+    }
+
+    channels = parse_m3u(base_playlist, source)
+    enrich_channels_from_grouped_m3u(
+        channels,
+        language_playlist,
+        "https://iptv.example/index.language.m3u",
+        "languages",
+    )
+    enrich_channels_from_grouped_m3u(
+        channels,
+        country_playlist,
+        "https://iptv.example/index.country.m3u",
+        "countries",
+    )
+
+    assert channels[0]["categories"] == ["News"]
+    assert channels[0]["languages"] == ["French"]
+    assert channels[0]["countries"] == ["Switzerland"]
+
+    language_channels = parse_m3u(
+        language_playlist,
+        {**source, "preset_id": "world-language"},
+    )
+    assert language_channels[0]["categories"] == []
+    assert language_channels[0]["languages"] == ["French"]
 
 
 def test_hls_rewriter_makes_nested_resources_opaque_and_same_origin() -> None:
@@ -96,7 +149,7 @@ def test_admin_can_configure_iptv_presets_but_regular_users_cannot() -> None:
         assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple"}).status_code == 200
         assert regular.get("/api/admin/iptv").status_code == 403
         status = regular.get("/api/status").json()
-        assert status["iptv"] == {"enabled": True, "source_count": 1}
+        assert status["iptv"] == {"enabled": True, "source_count": 1, "channel_count": 0}
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
@@ -166,8 +219,10 @@ def test_channel_catalog_is_filterable_and_does_not_expose_proxy_targets(monkeyp
         assert body["items"][0]["playback_url"] == "/api/iptv/stream/channel-news"
         assert "url" not in body["items"][0]
         assert "token=hidden" not in response.text
+        assert body["channel_count"] == 2
         assert body["facets"]["categories"][0] == {"name": "News", "count": 1}
         assert {item["name"] for item in body["facets"]["categories"]} == {"News", "Public", "Sports"}
+        assert client.get("/api/sidebar").json()["counts"]["iptv"] == 2
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

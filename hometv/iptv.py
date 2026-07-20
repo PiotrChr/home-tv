@@ -204,6 +204,14 @@ IPTV_PRESETS: tuple[dict[str, str], ...] = (
     ),
 )
 IPTV_PRESET_BY_ID = {preset["id"]: preset for preset in IPTV_PRESETS}
+IPTV_PRESET_GROUP_FIELDS = {
+    "world-country": "countries",
+    "world-language": "languages",
+}
+IPTV_WORLD_FACET_PLAYLISTS = {
+    "countries": "https://iptv-org.github.io/iptv/index.country.m3u",
+    "languages": "https://iptv-org.github.io/iptv/index.language.m3u",
+}
 
 
 class IptvError(RuntimeError):
@@ -335,27 +343,86 @@ async def read_limited(response: httpx.Response, limit: int = MAX_PLAYLIST_BYTES
     return bytes(body)
 
 
-async def fetch_playlist(source: dict[str, Any], allow_private_hosts: bool) -> list[dict[str, Any]]:
-    timeout = httpx.Timeout(18.0, connect=8.0)
-    async with httpx.AsyncClient(timeout=timeout, headers={"User-Agent": IPTV_USER_AGENT}) as client:
-        response = await open_remote(
-            client,
-            str(source["url"]),
-            allow_private_hosts=allow_private_hosts,
-            headers={"Accept": "application/vnd.apple.mpegurl, application/x-mpegURL, text/plain, */*"},
-        )
-        try:
-            if response.status_code >= 400:
-                raise IptvError(f"IPTV playlist returned HTTP {response.status_code}")
-            body = await read_limited(response)
-            final_url = str(response.url)
-        finally:
-            await response.aclose()
+async def fetch_playlist_text(
+    client: httpx.AsyncClient,
+    url: str,
+    allow_private_hosts: bool,
+) -> tuple[str, str]:
+    response = await open_remote(
+        client,
+        url,
+        allow_private_hosts=allow_private_hosts,
+        headers={"Accept": "application/vnd.apple.mpegurl, application/x-mpegURL, text/plain, */*"},
+    )
+    try:
+        if response.status_code >= 400:
+            raise IptvError(f"IPTV playlist returned HTTP {response.status_code}")
+        body = await read_limited(response)
+        final_url = str(response.url)
+    finally:
+        await response.aclose()
     text = body.decode("utf-8-sig", errors="replace")
     if "#EXTM3U" not in text[:512].upper() and "#EXTINF" not in text.upper():
         raise IptvError("The source did not return an M3U playlist")
-    parsed_source = {**source, "url": final_url}
-    return parse_m3u(text, parsed_source)
+    return text, final_url
+
+
+def enrich_channels_from_grouped_m3u(
+    channels: list[dict[str, Any]],
+    text: str,
+    playlist_url: str,
+    field: str,
+) -> None:
+    preset_id = "world-country" if field == "countries" else "world-language"
+    grouped_channels = parse_m3u(
+        text,
+        {
+            "id": -1,
+            "name": "IPTV metadata",
+            "url": playlist_url,
+            "preset_id": preset_id,
+        },
+    )
+    by_url: dict[str, set[str]] = {}
+    by_tvg_id: dict[str, set[str]] = {}
+    for channel in grouped_channels:
+        values = {str(value) for value in channel.get(field) or [] if value}
+        if not values:
+            continue
+        by_url.setdefault(str(channel.get("url") or ""), set()).update(values)
+        tvg_id = str(channel.get("tvg_id") or "")
+        if tvg_id:
+            by_tvg_id.setdefault(tvg_id, set()).update(values)
+    for channel in channels:
+        values = set(channel.get(field) or [])
+        values.update(by_url.get(str(channel.get("url") or ""), set()))
+        tvg_id = str(channel.get("tvg_id") or "")
+        if tvg_id:
+            values.update(by_tvg_id.get(tvg_id, set()))
+        channel[field] = sorted(values, key=str.casefold)
+
+
+async def fetch_playlist(source: dict[str, Any], allow_private_hosts: bool) -> list[dict[str, Any]]:
+    timeout = httpx.Timeout(18.0, connect=8.0)
+    async with httpx.AsyncClient(timeout=timeout, headers={"User-Agent": IPTV_USER_AGENT}) as client:
+        text, final_url = await fetch_playlist_text(client, str(source["url"]), allow_private_hosts)
+        parsed_source = {**source, "url": final_url}
+        channels = parse_m3u(text, parsed_source)
+        if source.get("preset_id") == "world":
+            fields = list(IPTV_WORLD_FACET_PLAYLISTS)
+            results = await asyncio.gather(
+                *(
+                    fetch_playlist_text(client, IPTV_WORLD_FACET_PLAYLISTS[field], allow_private_hosts)
+                    for field in fields
+                ),
+                return_exceptions=True,
+            )
+            for field, result in zip(fields, results):
+                if isinstance(result, BaseException):
+                    continue
+                facet_text, facet_url = result
+                enrich_channels_from_grouped_m3u(channels, facet_text, facet_url, field)
+        return channels
 
 
 def _split_attribute_values(value: str) -> list[str]:
@@ -416,13 +483,19 @@ def parse_m3u(text: str, source: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         seen_urls.add(url)
         attributes = pending["attributes"]
-        groups = _split_attribute_values(attributes.get("group-title", ""))
+        raw_groups = _split_attribute_values(attributes.get("group-title", ""))
+        group_field = IPTV_PRESET_GROUP_FIELDS.get(str(source.get("preset_id") or ""), "categories")
+        groups = raw_groups if group_field == "categories" else []
         if not groups and preset.get("category"):
             groups = [preset["category"]]
         countries = _split_attribute_values(attributes.get("tvg-country", ""))
+        if group_field == "countries":
+            countries = raw_groups
         if not countries and preset.get("country"):
             countries = [preset["country"]]
         languages = _split_attribute_values(attributes.get("tvg-language", ""))
+        if group_field == "languages":
+            languages = raw_groups
         if not languages and preset.get("language"):
             languages = [preset["language"]]
         channel_id = hashlib.sha256(f"{source_id}\0{url}".encode("utf-8")).hexdigest()[:24]
@@ -434,7 +507,7 @@ def parse_m3u(text: str, source: dict[str, Any]) -> list[dict[str, Any]]:
                 "title": title,
                 "logo": attributes.get("tvg-logo") or "",
                 "tvg_id": attributes.get("tvg-id") or "",
-                "group": groups[0] if groups else "Other",
+                "group": raw_groups[0] if raw_groups else "Other",
                 "categories": groups,
                 "countries": countries,
                 "languages": languages,

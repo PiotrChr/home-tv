@@ -1882,6 +1882,8 @@ async function loadIptvChannels(options = {}) {
     state.iptv.sources = data.sources || [];
     state.iptv.facets = data.facets || { categories: [], countries: [], languages: [] };
     state.iptv.errors = data.errors || [];
+    state.sidebarCounts.iptv = Number(data.channel_count || 0);
+    renderSidebarCounts();
     if (options.append) {
       const existing = new Set(state.iptv.items.map((item) => item.id));
       state.iptv.items.push(...(data.items || []).filter((item) => !existing.has(item.id)));
@@ -4301,6 +4303,8 @@ async function refreshIptvSource(source, button) {
   el("iptv-settings-status").textContent = `Refreshing ${source.name}...`;
   try {
     const result = await api(`/api/admin/iptv/sources/${source.id}/refresh`, { method: "POST" });
+    state.sidebarCounts.iptv = Number(result.channel_count || 0);
+    renderSidebarCounts();
     el("iptv-settings-status").textContent = `${source.name}: ${formatNumber(result.channels)} channels`;
     showToast("IPTV source ready", `${formatNumber(result.channels)} channels found.`);
   } catch (error) {
