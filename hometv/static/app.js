@@ -45,6 +45,20 @@ const state = {
   searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
+  iptvEnabled: false,
+  iptvSettings: null,
+  iptv: {
+    items: [],
+    total: 0,
+    offset: 0,
+    limit: 240,
+    sources: [],
+    facets: { categories: [], countries: [], languages: [] },
+    filters: { sourceId: "", category: "", country: "", language: "", query: "" },
+    errors: [],
+    loading: false,
+    token: 0,
+  },
   apiTokens: [],
   apiTokenCreated: null,
   aiRecommendation: {
@@ -660,6 +674,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   if (section === "series") {
     return { ...route, view: "series", title: "Series", activeSeriesTitle: detail || null };
   }
+  if (section === "tv" || section === "live-tv") return { ...route, view: "iptv", title: "Live TV" };
   if (section === "catalog") return { ...route, view: "catalog", title: "Catalog" };
   if (section === "lists") {
     return { ...route, view: "lists", title: "Lists", activeListId: detail ? Number(detail) || null : null };
@@ -705,6 +720,7 @@ function routeForState() {
   if (state.view === "series") {
     return state.activeSeriesTitle ? `/series/${encodeURIComponent(state.activeSeriesTitle)}` : "/series";
   }
+  if (state.view === "iptv") return "/tv";
   if (state.view === "catalog") return "/catalog";
   if (state.view === "lists") return state.activeListId ? `/lists/${state.activeListId}` : "/lists";
   if (state.view === "people") return "/people";
@@ -1487,6 +1503,28 @@ function bindEvents() {
     if (el("search").value.trim().length >= 2) renderGlobalSearchResults();
   });
   el("search").addEventListener("keydown", handleGlobalSearchKeydown);
+  const debouncedIptvSearch = debounce(() => loadIptvChannels({ reset: true }), 280);
+  el("iptv-search").addEventListener("input", (event) => {
+    state.iptv.filters.query = event.target.value.trim();
+    debouncedIptvSearch();
+  });
+  el("iptv-source-filter").addEventListener("change", (event) => {
+    state.iptv.filters.sourceId = event.target.value;
+    state.iptv.filters.category = "";
+    state.iptv.filters.country = "";
+    state.iptv.filters.language = "";
+    loadIptvChannels({ reset: true });
+  });
+  [["iptv-category-filter", "category"], ["iptv-country-filter", "country"], ["iptv-language-filter", "language"]].forEach(([id, field]) => {
+    el(id).addEventListener("change", (event) => {
+      state.iptv.filters[field] = event.target.value;
+      loadIptvChannels({ reset: true });
+    });
+  });
+  el("iptv-refresh").addEventListener("click", () => loadIptvChannels({ reset: true }));
+  el("iptv-load-more").addEventListener("click", (event) => {
+    if (event.target.closest("button")) loadIptvChannels({ append: true });
+  });
   const debouncedPeopleSearch = debounce(loadPeopleUsers, 220);
   el("people-search").addEventListener("input", (event) => {
     state.peopleQuery = event.target.value.trim();
@@ -1601,6 +1639,12 @@ function bindEvents() {
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
   el("settings-save-taste").addEventListener("click", saveMovieTaste);
+  el("iptv-settings-enabled").addEventListener("change", () => saveIptvConfigField("enabled", el("iptv-settings-enabled").checked));
+  el("iptv-settings-proxy").addEventListener("change", () => saveIptvConfigField("proxy_streams", el("iptv-settings-proxy").checked));
+  el("iptv-settings-private").addEventListener("change", () => saveIptvConfigField("allow_private_hosts", el("iptv-settings-private").checked));
+  el("iptv-settings-cache").addEventListener("change", () => saveIptvConfigField("cache_minutes", Number(el("iptv-settings-cache").value || 30)));
+  el("iptv-preset-add").addEventListener("click", addIptvPreset);
+  el("iptv-custom-form").addEventListener("submit", addCustomIptvSource);
   el("metadata-cleanup-run").addEventListener("click", runMetadataCleanup);
   el("api-token-form").addEventListener("submit", createApiToken);
   window.addEventListener("pagehide", () => sendPlaybackBeacon("progress"));
@@ -1795,10 +1839,145 @@ function activateNav(button) {
 
 async function loadStatus() {
   const status = await api("/api/status");
+  state.iptvEnabled = Boolean(status.iptv?.enabled);
+  el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
   const existing = status.libraries.filter((library) => library.exists).map((library) => library.name);
   const providers = status.subtitle_providers?.filter((provider) => provider.configured).map((provider) => provider.label) || [];
   const subtitleText = providers.length ? `Subtitles: ${providers.join(", ")}` : "Subtitles: no provider keys";
   el("status-line").textContent = `${existing.length ? existing.join(" / ") : "No mounted libraries found"} · ${subtitleText}`;
+}
+
+async function loadIptvChannels(options = {}) {
+  if (state.iptv.loading && !options.reset) return;
+  const token = ++state.iptv.token;
+  const reset = options.reset !== false && !options.append;
+  const nextOffset = options.append ? state.iptv.items.length : 0;
+  if (reset) {
+    state.iptv.items = [];
+    state.iptv.offset = 0;
+    renderIptvChannels();
+  }
+  state.iptv.loading = true;
+  el("iptv-status").classList.remove("is-error");
+  el("iptv-status").textContent = options.append ? "Loading more channels..." : "Loading channel guide...";
+  renderIptvLoadMore();
+  const params = new URLSearchParams({ offset: String(nextOffset), limit: String(state.iptv.limit) });
+  const filters = state.iptv.filters;
+  if (filters.sourceId) params.set("source_id", filters.sourceId);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.country) params.set("country", filters.country);
+  if (filters.language) params.set("language", filters.language);
+  if (filters.query) params.set("q", filters.query);
+  try {
+    const data = await api(`/api/iptv/channels?${params.toString()}`);
+    if (token !== state.iptv.token) return;
+    state.iptvEnabled = Boolean(data.enabled);
+    el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
+    state.iptv.total = Number(data.total || 0);
+    state.iptv.offset = nextOffset;
+    state.iptv.sources = data.sources || [];
+    state.iptv.facets = data.facets || { categories: [], countries: [], languages: [] };
+    state.iptv.errors = data.errors || [];
+    if (options.append) {
+      const existing = new Set(state.iptv.items.map((item) => item.id));
+      state.iptv.items.push(...(data.items || []).filter((item) => !existing.has(item.id)));
+    } else {
+      state.iptv.items = data.items || [];
+    }
+    renderIptvChannels();
+  } catch (error) {
+    if (token !== state.iptv.token) return;
+    el("iptv-status").classList.add("is-error");
+    el("iptv-status").textContent = error.message;
+    renderIptvChannels();
+  } finally {
+    if (token === state.iptv.token) {
+      state.iptv.loading = false;
+      renderIptvChannels();
+    }
+  }
+}
+
+function renderIptvChannels() {
+  renderIptvFilters();
+  const grid = el("iptv-grid");
+  grid.innerHTML = "";
+  for (const channel of state.iptv.items) grid.appendChild(iptvChannelCard(channel));
+  const disabled = !state.iptvEnabled;
+  const noSources = state.iptvEnabled && !state.iptv.sources.length;
+  const empty = el("iptv-empty");
+  empty.classList.toggle("hidden", state.iptv.loading || state.iptv.items.length > 0);
+  if (disabled) {
+    empty.textContent = isAdmin()
+      ? "Live TV is disabled. Enable it and add a source in Settings."
+      : "Live TV is not enabled on this server.";
+  } else if (noSources) {
+    empty.textContent = isAdmin()
+      ? "Add an IPTV preset or custom M3U source in Settings."
+      : "No Live TV sources are configured.";
+  } else {
+    empty.textContent = "No matching live channels.";
+  }
+  const failures = state.iptv.errors || [];
+  const status = el("iptv-status");
+  if (!state.iptv.loading && !status.classList.contains("is-error")) {
+    const parts = [];
+    if (state.iptvEnabled && state.iptv.sources.length) parts.push(`${formatNumber(state.iptv.total)} matching channels`);
+    if (failures.length) parts.push(`${pluralize(failures.length, "source")} could not be loaded`);
+    status.textContent = parts.join(" · ");
+    status.classList.toggle("is-error", failures.length > 0 && !state.iptv.items.length);
+    if (failures.length) status.title = failures.map((item) => `${item.source_name}: ${item.detail}`).join("\n");
+    else status.removeAttribute("title");
+  }
+  renderIptvLoadMore();
+  icons();
+}
+
+function renderIptvFilters() {
+  renderIptvSelect("iptv-source-filter", "All sources", state.iptv.sources, state.iptv.filters.sourceId, (item) => [item.id, item.name]);
+  renderIptvSelect("iptv-category-filter", "All categories", state.iptv.facets.categories, state.iptv.filters.category, (item) => [item.name, `${item.name} (${formatNumber(item.count)})`]);
+  renderIptvSelect("iptv-country-filter", "All countries", state.iptv.facets.countries, state.iptv.filters.country, (item) => [item.name, `${item.name} (${formatNumber(item.count)})`]);
+  renderIptvSelect("iptv-language-filter", "All languages", state.iptv.facets.languages, state.iptv.filters.language, (item) => [item.name, `${item.name} (${formatNumber(item.count)})`]);
+  if (el("iptv-search").value !== state.iptv.filters.query) el("iptv-search").value = state.iptv.filters.query;
+}
+
+function renderIptvSelect(id, allLabel, items, selected, valueLabel) {
+  const select = el(id);
+  const options = [["", allLabel], ...(items || []).slice(0, 300).map(valueLabel)];
+  if (selected && !options.some(([value]) => String(value) === String(selected))) options.splice(1, 0, [selected, selected]);
+  select.innerHTML = options.map(([value, label]) => `<option value="${escapeHtml(value)}"${String(value) === String(selected) ? " selected" : ""}>${escapeHtml(label)}</option>`).join("");
+}
+
+function iptvChannelCard(channel) {
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = "iptv-channel-card";
+  card.setAttribute("aria-label", `Play ${channel.title}`);
+  const meta = [channel.group, channel.countries?.[0], channel.languages?.[0]].filter(Boolean).join(" · ");
+  card.innerHTML = `
+    <span class="iptv-channel-art">
+      <i data-lucide="radio-tower"></i>
+      ${channel.logo ? `<img src="${escapeHtml(channel.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove();" />` : ""}
+      <span class="iptv-live-badge">LIVE</span>
+    </span>
+    <span class="iptv-channel-copy">
+      <strong>${escapeHtml(channel.title || "Untitled channel")}</strong>
+      <small>${escapeHtml(meta || "Live stream")}</small>
+      <small>${escapeHtml(channel.source_name || "IPTV")}</small>
+    </span>
+  `;
+  card.addEventListener("click", () => openIptvPlayer(channel));
+  return card;
+}
+
+function renderIptvLoadMore() {
+  const host = el("iptv-load-more");
+  const hasMore = state.iptv.items.length < state.iptv.total;
+  host.classList.toggle("hidden", !hasMore && !state.iptv.loading);
+  host.innerHTML = hasMore
+    ? `<button type="button"${state.iptv.loading ? " disabled" : ""}><i data-lucide="${state.iptv.loading ? "loader-circle" : "chevrons-down"}"></i><span>${state.iptv.loading ? "Loading" : `Load more (${formatNumber(state.iptv.total - state.iptv.items.length)})`}</span></button>`
+    : "";
+  icons();
 }
 
 async function runGlobalSearch(query) {
@@ -2326,6 +2505,11 @@ async function loadCurrentView() {
     if (state.activeSeriesTitle) await openSeries(state.activeSeriesTitle, { updateRoute: false });
     return;
   }
+  if (state.view === "iptv") {
+    el("iptv-view").classList.remove("hidden");
+    await loadIptvChannels({ reset: true });
+    return;
+  }
   if (state.view === "people") {
     el("people-view").classList.remove("hidden");
     await loadPeople();
@@ -2360,6 +2544,7 @@ function hideViews() {
     "catalog-view",
     "lists-view",
     "series-view",
+    "iptv-view",
     "people-view",
     "user-profile-view",
     "settings-view",
@@ -3904,8 +4089,13 @@ function profileActivityStatus(item) {
 
 async function loadSettings() {
   return withLoading("Loading settings", async () => {
-    const [settings, tokens] = await Promise.all([api("/api/settings"), api("/api/tokens")]);
+    const [settings, tokens, iptvSettings] = await Promise.all([
+      api("/api/settings"),
+      api("/api/tokens"),
+      isAdmin() ? api("/api/admin/iptv") : Promise.resolve(null),
+    ]);
     state.settings = settings;
+    state.iptvSettings = iptvSettings;
     window.localStorage.setItem("home_tv_language", normalizeUiLanguage(settings.language));
     state.apiTokens = tokens.items || [];
     renderSettings();
@@ -3929,9 +4119,208 @@ function renderSettings() {
   if (workerScopeOption) workerScopeOption.hidden = !isAdmin();
   if (!isAdmin() && el("api-token-scope")) el("api-token-scope").value = "api";
   renderBrandMark();
+  renderIptvAdminSettings();
   renderMetadataCleanup();
   renderApiTokens();
   icons();
+}
+
+function renderIptvAdminSettings() {
+  const panel = el("iptv-settings-panel");
+  if (!panel || !isAdmin()) return;
+  const config = state.iptvSettings?.config || {};
+  el("iptv-settings-enabled").checked = Boolean(config.enabled);
+  el("iptv-settings-proxy").checked = config.proxy_streams !== false;
+  el("iptv-settings-private").checked = Boolean(config.allow_private_hosts);
+  el("iptv-settings-cache").value = String(config.cache_minutes || 30);
+  renderIptvPresetOptions();
+  renderIptvSourceSettings();
+}
+
+function renderIptvPresetOptions() {
+  const select = el("iptv-preset-select");
+  if (!select) return;
+  const configured = new Set((state.iptvSettings?.sources || []).map((source) => source.preset_id).filter(Boolean));
+  const groups = new Map();
+  for (const preset of state.iptvSettings?.presets || []) {
+    const group = preset.group || "Presets";
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(preset);
+  }
+  select.innerHTML = [...groups.entries()].map(([group, presets]) => `
+    <optgroup label="${escapeHtml(group)}">
+      ${presets.map((preset) => `<option value="${escapeHtml(preset.id)}"${configured.has(preset.id) ? " disabled" : ""}>${escapeHtml(preset.name)}${configured.has(preset.id) ? " · added" : ""}</option>`).join("")}
+    </optgroup>
+  `).join("");
+  const available = [...select.options].find((option) => !option.disabled);
+  if (available) select.value = available.value;
+  el("iptv-preset-add").disabled = !available;
+}
+
+function renderIptvSourceSettings() {
+  const list = el("iptv-source-list");
+  const sources = state.iptvSettings?.sources || [];
+  list.innerHTML = "";
+  el("iptv-source-empty").classList.toggle("hidden", sources.length > 0);
+  for (const source of sources) {
+    const row = document.createElement("article");
+    row.className = "iptv-source-row";
+    row.innerHTML = `
+      <input type="checkbox" ${source.enabled ? "checked" : ""} aria-label="Enable ${escapeHtml(source.name)}" />
+      <span class="iptv-source-copy">
+        <strong>${escapeHtml(source.name)}</strong>
+        <small>${escapeHtml(source.url || "")}</small>
+      </span>
+      <span class="iptv-source-actions">
+        <button type="button" class="icon-button" data-action="refresh" data-tooltip="Validate and refresh" aria-label="Refresh ${escapeHtml(source.name)}"><i data-lucide="refresh-cw"></i></button>
+        <button type="button" class="icon-button danger-button" data-action="delete" data-tooltip="Remove source" aria-label="Remove ${escapeHtml(source.name)}"><i data-lucide="trash-2"></i></button>
+      </span>
+    `;
+    row.querySelector('input[type="checkbox"]').addEventListener("change", (event) => updateIptvSource(source.id, { enabled: event.target.checked }, event.target));
+    row.querySelector('[data-action="refresh"]').addEventListener("click", (event) => refreshIptvSource(source, event.currentTarget));
+    row.querySelector('[data-action="delete"]').addEventListener("click", () => deleteIptvSource(source));
+    list.appendChild(row);
+  }
+  icons();
+}
+
+async function reloadIptvAdminSettings() {
+  state.iptvSettings = await api("/api/admin/iptv");
+  renderIptvAdminSettings();
+  await loadStatus();
+}
+
+async function saveIptvConfigField(field, value) {
+  if (!isAdmin()) return;
+  const controlByField = {
+    enabled: el("iptv-settings-enabled"),
+    proxy_streams: el("iptv-settings-proxy"),
+    allow_private_hosts: el("iptv-settings-private"),
+    cache_minutes: el("iptv-settings-cache"),
+  };
+  const control = controlByField[field];
+  if (control) control.disabled = true;
+  el("iptv-settings-status").textContent = "Saving...";
+  try {
+    const config = await api("/api/admin/iptv", {
+      method: "PATCH",
+      body: JSON.stringify({ [field]: value }),
+    });
+    state.iptvSettings = { ...(state.iptvSettings || {}), config };
+    state.iptvEnabled = Boolean(config.enabled);
+    el("iptv-nav")?.classList.toggle("hidden", !state.iptvEnabled);
+    renderIptvAdminSettings();
+    el("iptv-settings-status").textContent = "Saved";
+    showToast("Live TV settings saved");
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    renderIptvAdminSettings();
+    showToast("Live TV settings failed", error.message, 8000);
+  } finally {
+    if (control) control.disabled = false;
+  }
+}
+
+async function addIptvPreset() {
+  const presetId = el("iptv-preset-select").value;
+  if (!presetId) return;
+  const button = el("iptv-preset-add");
+  button.disabled = true;
+  el("iptv-settings-status").textContent = "Adding preset...";
+  try {
+    await api("/api/admin/iptv/sources", {
+      method: "POST",
+      body: JSON.stringify({ preset_id: presetId }),
+    });
+    await reloadIptvAdminSettings();
+    el("iptv-settings-status").textContent = "Preset added";
+    showToast("IPTV preset added");
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    showToast("Could not add IPTV preset", error.message, 8000);
+  } finally {
+    renderIptvPresetOptions();
+  }
+}
+
+async function addCustomIptvSource(event) {
+  event.preventDefault();
+  const name = el("iptv-custom-name").value.trim();
+  const url = el("iptv-custom-url").value.trim();
+  if (!name || !url) {
+    el("iptv-settings-status").textContent = "Enter a name and M3U URL.";
+    return;
+  }
+  const button = event.submitter || event.currentTarget.querySelector('button[type="submit"]');
+  button.disabled = true;
+  el("iptv-settings-status").textContent = "Adding source...";
+  try {
+    await api("/api/admin/iptv/sources", {
+      method: "POST",
+      body: JSON.stringify({ name, url }),
+    });
+    el("iptv-custom-name").value = "";
+    el("iptv-custom-url").value = "";
+    await reloadIptvAdminSettings();
+    el("iptv-settings-status").textContent = "Source added";
+    showToast("IPTV source added");
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    showToast("Could not add IPTV source", error.message, 8000);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function updateIptvSource(sourceId, payload, control = null) {
+  if (control) control.disabled = true;
+  try {
+    await api(`/api/admin/iptv/sources/${sourceId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    await reloadIptvAdminSettings();
+    el("iptv-settings-status").textContent = "Source updated";
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    renderIptvAdminSettings();
+    showToast("Could not update IPTV source", error.message, 8000);
+  } finally {
+    if (control) control.disabled = false;
+  }
+}
+
+async function refreshIptvSource(source, button) {
+  button.disabled = true;
+  button.innerHTML = '<i data-lucide="loader-circle"></i>';
+  icons();
+  el("iptv-settings-status").textContent = `Refreshing ${source.name}...`;
+  try {
+    const result = await api(`/api/admin/iptv/sources/${source.id}/refresh`, { method: "POST" });
+    el("iptv-settings-status").textContent = `${source.name}: ${formatNumber(result.channels)} channels`;
+    showToast("IPTV source ready", `${formatNumber(result.channels)} channels found.`);
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    showToast("IPTV source failed", error.message, 8000);
+  } finally {
+    button.disabled = false;
+    button.innerHTML = '<i data-lucide="refresh-cw"></i>';
+    icons();
+  }
+}
+
+async function deleteIptvSource(source) {
+  if (!window.confirm(`Remove ${source.name} from Live TV?`)) return;
+  el("iptv-settings-status").textContent = "Removing source...";
+  try {
+    await api(`/api/admin/iptv/sources/${source.id}`, { method: "DELETE" });
+    await reloadIptvAdminSettings();
+    el("iptv-settings-status").textContent = "Source removed";
+    showToast("IPTV source removed");
+  } catch (error) {
+    el("iptv-settings-status").textContent = error.message;
+    showToast("Could not remove IPTV source", error.message, 8000);
+  }
 }
 
 function renderMetadataCleanup(job = null) {
@@ -6106,7 +6495,12 @@ function displayTitle(item) {
 
 function metaLine(item) {
   const parts = [];
-  if (item.kind === "tv") {
+  if (item.kind === "iptv") {
+    if (item.group) parts.push(item.group);
+    if (item.countries?.length) parts.push(item.countries[0]);
+    if (item.languages?.length) parts.push(item.languages[0]);
+    if (item.source_name) parts.push(item.source_name);
+  } else if (item.kind === "tv") {
     if (item.show_title) parts.push(item.show_title);
     if (item.year) parts.push(item.year);
     if (item.last_watched_at) parts.push(`Watched ${formatDate(item.last_watched_at)}`);
@@ -6916,6 +7310,7 @@ function toggleMusicShuffle() {
 
 async function handlePlaybackEnded(player) {
   await savePlaybackProgress("ended", player);
+  if (state.selected?.kind === "iptv") return;
   if (state.selected?.kind !== "music") {
     const index = currentPlaybackQueueIndex();
     if (index >= 0 && index < state.playbackQueue.items.length - 1) {
@@ -6934,6 +7329,45 @@ async function handlePlaybackEnded(player) {
     state.musicQueue.index = index + 1;
     await openPlayer(state.musicQueue.items[state.musicQueue.index].id, { preserveMusicQueue: true, startFresh: true });
   }
+}
+
+async function openIptvPlayer(channel) {
+  if (state.playerOpen) await closePlayer();
+  restorePlayerElements();
+  state.selected = { ...channel, kind: "iptv", library: channel.source_name || "Live TV" };
+  state.selectedProgress = null;
+  state.lastProgressSentAt = 0;
+  state.playbackStarted = false;
+  state.playerOpen = true;
+  state.playerMinimized = false;
+  state.closingPlayer = false;
+  state.startFreshPlayback = true;
+  state.playerStageHover = false;
+  state.selectedSubtitleId = null;
+  state.subtitlesEnabled = false;
+  state.selectedAudioTrackIndex = 0;
+  state.playbackMode = "iptv";
+  state.hlsOptimized = true;
+  state.playbackQueue = { items: [], index: -1, source: "Live TV" };
+  clearPlayerStageClickTimer();
+  renderResumeBar(state.currentPlayback);
+  el("player-title").textContent = displayTitle(state.selected);
+  el("player-meta").textContent = metaLine(state.selected);
+  el("bar-title").textContent = displayTitle(state.selected);
+  el("bar-meta").textContent = metaLine(state.selected);
+  el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
+  renderAudioStage(state.selected);
+  renderAudioTrackSelector(state.selected);
+  el("video-player").classList.remove("hidden");
+  el("audio-player").classList.add("hidden");
+  toggleSubtitleTools(false);
+  renderPlayerActionMenu(state.selected);
+  renderMetadata(state.selected);
+  renderMusicPlayerControls();
+  updateCustomPlayerBar();
+  showPlayerDialog();
+  startIptvPlayback(state.selected);
+  icons();
 }
 
 async function openPlayer(id, options = {}) {
@@ -6999,7 +7433,14 @@ async function openPlayer(id, options = {}) {
 function renderMetadata(item) {
   const panel = el("metadata-panel");
   const rows = [];
-  if (item.id) rows.push(["ID", `#${item.id}`]);
+  if (item.id && item.kind !== "iptv") rows.push(["ID", `#${item.id}`]);
+  if (item.kind === "iptv") {
+    if (item.source_name) rows.push(["Source", item.source_name]);
+    if (item.categories?.length) rows.push(["Category", item.categories.join(", ")]);
+    if (item.countries?.length) rows.push(["Country", item.countries.join(", ")]);
+    if (item.languages?.length) rows.push(["Language", item.languages.join(", ")]);
+    if (item.tvg_id) rows.push(["Guide ID", item.tvg_id]);
+  }
   if (item.originally_available_at) rows.push(["Released", item.originally_available_at]);
   if (item.studio) rows.push(["Studio", item.studio]);
   if (item.content_rating) rows.push(["Rated", item.content_rating]);
@@ -7009,7 +7450,7 @@ function renderMetadata(item) {
   if (item.actors?.length) rows.push(["Cast", item.actors.slice(0, 5).join(", ")]);
   if (item.artist) rows.push(["Artist", item.artist]);
   if (item.album) rows.push(["Album", item.album]);
-  const labelChips = mergedChipValues(item.genres, item.tags);
+  const labelChips = mergedChipValues(item.genres, item.tags, item.categories);
   panel.innerHTML = `
     ${item.tagline ? `<p class="tagline">${escapeHtml(item.tagline)}</p>` : ""}
     ${item.summary ? `<p>${escapeHtml(item.summary)}</p>` : ""}
@@ -7025,6 +7466,10 @@ function renderMetadata(item) {
 function renderPlayerActionMenu(item) {
   const host = el("player-action-menu");
   if (!host) return;
+  if (item.kind === "iptv") {
+    host.innerHTML = "";
+    return;
+  }
   host.innerHTML = mediaActionMenuMarkup("player-cleanup-menu", item);
   bindActionMenu(host, {
     download: () => downloadMediaItem(item),
@@ -7132,6 +7577,54 @@ function startPreferredPlayback() {
   startHlsPlayback({ audioTrackIndex: selectedAudioTrackIndex(), positionSeconds: resumePosition }).catch((error) => {
     showToast("Playback failed", error.message || "HLS playback could not be prepared.", 8000);
   });
+}
+
+function startIptvPlayback(channel) {
+  const player = el("video-player");
+  const streamUrl = channel.playback_url;
+  if (!streamUrl) {
+    showToast("Playback failed", "This channel does not have a playable URL.", 8000);
+    return;
+  }
+  destroyHls();
+  state.playbackMode = "iptv";
+  state.hlsOptimized = true;
+  player.volume = Number(el("bar-volume").value || 1);
+  bindPlaybackProgress(player);
+  const directVideo = channel.format === "video";
+  if (!directVideo && window.Hls && window.Hls.isSupported()) {
+    state.hls = new window.Hls({
+      enableWorker: true,
+      lowLatencyMode: true,
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 8,
+      backBufferLength: 30,
+      xhrSetup: (xhr) => { xhr.withCredentials = true; },
+    });
+    state.hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      if (state.selected?.id === channel.id) player.play().catch(() => {});
+      updateCustomPlayerBar();
+    });
+    state.hls.on(window.Hls.Events.ERROR, (_event, data) => {
+      if (!data?.fatal) return;
+      if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+        state.hls?.startLoad();
+      } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+        state.hls?.recoverMediaError();
+      } else {
+        showToast("Live TV playback failed", data.details || "The channel stream stopped.", 8000);
+      }
+    });
+    state.hls.loadSource(streamUrl);
+    state.hls.attachMedia(player);
+  } else if (!directVideo && player.canPlayType("application/vnd.apple.mpegurl")) {
+    player.src = streamUrl;
+    player.addEventListener("loadedmetadata", () => player.play().catch(() => {}), { once: true });
+  } else {
+    player.src = streamUrl;
+    player.addEventListener("loadedmetadata", () => player.play().catch(() => {}), { once: true });
+  }
+  updateCustomPlayerBar();
 }
 
 async function requestReadyHls(mediaId, audioTrackIndex, loadToken) {
@@ -7258,7 +7751,7 @@ function bindPlaybackProgress(player) {
 }
 
 function savePlaybackProgress(eventName, player) {
-  if (!state.selected || !player || Number.isNaN(player.currentTime)) return;
+  if (!state.selected || state.selected.kind === "iptv" || !player || Number.isNaN(player.currentTime)) return;
   if (eventName === "start" && state.playbackStarted) return;
   if (eventName === "start") state.playbackStarted = true;
   state.lastProgressSentAt = Date.now();
@@ -7291,7 +7784,7 @@ function playbackProgressBody(eventName, player) {
 }
 
 function sendPlaybackBeacon(eventName) {
-  if (!state.selected || state.closingPlayer) return;
+  if (!state.selected || state.selected.kind === "iptv" || state.closingPlayer) return;
   const player = currentPlayerElement();
   if (!player || Number.isNaN(player.currentTime)) return;
   const body = playbackProgressBody(eventName, player);
@@ -7499,10 +7992,11 @@ function updateCustomPlayerBar() {
   const duration = el("bar-duration");
   const volume = el("bar-volume");
   const hasPlayer = Boolean(player);
+  const isLive = state.selected?.kind === "iptv";
   play.disabled = !hasPlayer;
-  seek.disabled = !hasPlayer;
-  el("bar-back").disabled = !hasPlayer;
-  el("bar-forward").disabled = !hasPlayer;
+  seek.disabled = !hasPlayer || isLive;
+  el("bar-back").disabled = !hasPlayer || isLive;
+  el("bar-forward").disabled = !hasPlayer || isLive;
   el("bar-stop").disabled = !hasPlayer;
   el("bar-fullscreen").classList.toggle("hidden", state.selected?.kind === "music");
   updatePlaybackQueueControls();
@@ -7517,8 +8011,8 @@ function updateCustomPlayerBar() {
   }
   const total = playerDurationSeconds(player);
   const position = playbackDisplayPositionSeconds(player);
-  current.textContent = formatDuration(position);
-  duration.textContent = total ? formatDuration(total) : "0:00";
+  current.textContent = isLive ? (player.paused ? "Paused" : "Live") : formatDuration(position);
+  duration.textContent = isLive ? "LIVE" : total ? formatDuration(total) : "0:00";
   if (!state.seekingPlayback) {
     seek.value = total ? String(Math.max(0, Math.min(1000, Math.round((position / total) * 1000)))) : "0";
   }
@@ -7534,7 +8028,8 @@ function updatePlaybackModeControls() {
   const mode = el("bar-mode");
   if (!mode) return;
   const isMusic = state.selected?.kind === "music";
-  mode.textContent = isMusic ? "HLS Audio" : state.hlsOptimized ? "HLS" : "Preparing HLS";
+  const isLive = state.selected?.kind === "iptv";
+  mode.textContent = isLive ? "Live TV" : isMusic ? "HLS Audio" : state.hlsOptimized ? "HLS" : "Preparing HLS";
   mode.classList.add("hls");
   mode.classList.toggle("optimized", state.hlsOptimized);
 }
@@ -7549,7 +8044,7 @@ function toggleCurrentPlayback() {
 
 function seekRelative(deltaSeconds) {
   const player = currentPlayerElement();
-  if (!player) return;
+  if (!player || state.selected?.kind === "iptv") return;
   const duration = playerDurationSeconds(player);
   const next = Math.max(0, Math.min(duration || Number.MAX_SAFE_INTEGER, currentPlaybackPositionSeconds(player) + deltaSeconds));
   player.currentTime = next;
@@ -7560,7 +8055,7 @@ function seekRelative(deltaSeconds) {
 
 function handleSeekInput(event) {
   const player = currentPlayerElement();
-  if (!player) return;
+  if (!player || state.selected?.kind === "iptv") return;
   const duration = playerDurationSeconds(player);
   if (!duration) return;
   state.seekingPlayback = true;

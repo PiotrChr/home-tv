@@ -372,6 +372,33 @@ CREATE INDEX IF NOT EXISTS idx_movie_requests_status
 CREATE INDEX IF NOT EXISTS idx_movie_requests_user
   ON movie_requests(user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS iptv_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  proxy_streams INTEGER NOT NULL DEFAULT 1,
+  allow_private_hosts INTEGER NOT NULL DEFAULT 0,
+  cache_minutes INTEGER NOT NULL DEFAULT 30,
+  updated_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO iptv_config (
+  id, enabled, proxy_streams, allow_private_hosts, cache_minutes, updated_at
+)
+VALUES (1, 0, 1, 0, 30, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+
+CREATE TABLE IF NOT EXISTS iptv_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL UNIQUE,
+  preset_id TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_iptv_sources_enabled
+  ON iptv_sources(enabled, name COLLATE NOCASE, id);
+
 CREATE TABLE IF NOT EXISTS app_state (
   key TEXT PRIMARY KEY,
   value INTEGER NOT NULL,

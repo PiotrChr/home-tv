@@ -86,6 +86,9 @@
             <button class="nav" data-view="series" data-count-key="series" data-tooltip="Series grouped by show" title="Series grouped by show">
               <i data-lucide="tv"></i><span>Series</span><small class="nav-count hidden"></small>
             </button>
+            <button id="iptv-nav" class="nav hidden" data-view="iptv" data-tooltip="Live public and configured IPTV channels" title="Live public and configured IPTV channels">
+              <i data-lucide="radio-tower"></i><span>Live TV</span>
+            </button>
             <button class="nav" data-kind="music" data-count-key="music" data-tooltip="Songs and albums" title="Songs and albums">
               <i data-lucide="music"></i><span>Music</span><small class="nav-count hidden"></small>
             </button>
@@ -203,6 +206,33 @@
             </div>
             <aside id="album-detail" class="collection-detail album-detail hidden"></aside>
           </div>
+        </section>
+
+        <section id="iptv-view" class="iptv-view hidden">
+          <section class="catalog-header iptv-header">
+            <div>
+              <p class="eyebrow">Live TV</p>
+              <h3>Channels</h3>
+              <p>Public and administrator-configured IPTV streams. Availability can vary by region and broadcaster.</p>
+            </div>
+            <div class="iptv-toolbar">
+              <label class="search iptv-search">
+                <i data-lucide="search"></i>
+                <input id="iptv-search" placeholder="Search channels" autocomplete="off" />
+              </label>
+              <button id="iptv-refresh" class="icon-button" type="button" data-tooltip="Reload channel guide" title="Reload channel guide" aria-label="Reload channel guide"><i data-lucide="refresh-cw"></i></button>
+            </div>
+          </section>
+          <div class="iptv-filters" aria-label="Live TV filters">
+            <label><span>Source</span><select id="iptv-source-filter"></select></label>
+            <label><span>Category</span><select id="iptv-category-filter"></select></label>
+            <label><span>Country</span><select id="iptv-country-filter"></select></label>
+            <label><span>Language</span><select id="iptv-language-filter"></select></label>
+          </div>
+          <p id="iptv-status" class="iptv-status" aria-live="polite"></p>
+          <div id="iptv-grid" class="iptv-grid"></div>
+          <div id="iptv-empty" class="empty hidden">No matching live channels.</div>
+          <div id="iptv-load-more" class="list-load-more hidden"></div>
         </section>
 
         <section id="catalog-view" class="catalog-view hidden">
@@ -347,6 +377,42 @@
             </section>
           </div>
           <div class="settings-column">
+            <section id="iptv-settings-panel" class="dashboard-section settings-panel iptv-settings-panel" data-admin-only="true">
+              <div class="section-heading">
+                <div>
+                  <h3>Live TV</h3>
+                  <p class="section-subtitle">Enable IPTV and choose public presets or your own M3U playlists.</p>
+                </div>
+              </div>
+              <label class="toggle-row">
+                <input id="iptv-settings-enabled" type="checkbox" />
+                <span><strong>Enable Live TV</strong><small>Shows the Live TV section to signed-in users.</small></span>
+              </label>
+              <label class="toggle-row">
+                <input id="iptv-settings-proxy" type="checkbox" />
+                <span><strong>Proxy streams through Home TV</strong><small>Recommended for authenticated playback and browser CORS compatibility.</small></span>
+              </label>
+              <label class="toggle-row">
+                <input id="iptv-settings-private" type="checkbox" />
+                <span><strong>Allow private-network hosts</strong><small>Only enable this for trusted LAN tuners or playlist servers.</small></span>
+              </label>
+              <label class="settings-field iptv-cache-field">
+                <span><strong>Guide cache</strong><small>Minutes before Home TV reloads M3U sources.</small></span>
+                <input id="iptv-settings-cache" type="number" min="1" max="1440" step="1" />
+              </label>
+              <div class="iptv-preset-create">
+                <select id="iptv-preset-select" aria-label="IPTV preset"></select>
+                <button id="iptv-preset-add" type="button"><i data-lucide="list-plus"></i><span>Add preset</span></button>
+              </div>
+              <form id="iptv-custom-form" class="iptv-custom-form">
+                <input id="iptv-custom-name" maxlength="120" placeholder="Custom source name" aria-label="Custom IPTV source name" />
+                <input id="iptv-custom-url" type="url" maxlength="2000" placeholder="https://example.com/channels.m3u" aria-label="Custom M3U URL" />
+                <button type="submit"><i data-lucide="plus"></i><span>Add source</span></button>
+              </form>
+              <div id="iptv-source-list" class="iptv-source-list"></div>
+              <div id="iptv-source-empty" class="empty compact-empty hidden">No IPTV sources configured.</div>
+              <p id="iptv-settings-status" class="subtitle-search-state"></p>
+            </section>
             <section class="dashboard-section settings-panel metadata-cleanup-panel" data-admin-only="true">
               <div class="section-heading">
                 <div>

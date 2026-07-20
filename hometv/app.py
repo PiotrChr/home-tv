@@ -29,10 +29,11 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 
 from .auth import hash_password, sign_session, verify_password, verify_session
 from .config import settings
@@ -59,6 +60,23 @@ from .database import (
     rows_to_dicts,
 )
 from .downloads import create_download, run_download
+from .iptv import (
+    IPTV_PRESET_BY_ID,
+    IPTV_PRESETS,
+    IPTV_USER_AGENT,
+    IptvError,
+    channel_by_id,
+    channel_client_dict,
+    clean_http_url,
+    invalidate_source,
+    is_hls_response,
+    load_source_channels,
+    open_remote,
+    proxy_target,
+    read_limited,
+    rewrite_hls_playlist,
+    source_public_dict,
+)
 from .media import (
     MediaScanner,
     dedupe_media_items,
@@ -333,6 +351,26 @@ class UserSettingsRequest(BaseModel):
     language: str | None = Field(default=None, max_length=8)
     movie_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
     music_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
+
+
+class IptvConfigRequest(BaseModel):
+    enabled: bool | None = None
+    proxy_streams: bool | None = None
+    allow_private_hosts: bool | None = None
+    cache_minutes: int | None = Field(default=None, ge=1, le=1440)
+
+
+class IptvSourceCreateRequest(BaseModel):
+    preset_id: str | None = Field(default=None, max_length=80)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    url: str | None = Field(default=None, min_length=8, max_length=2000)
+    enabled: bool = True
+
+
+class IptvSourceUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    url: str | None = Field(default=None, min_length=8, max_length=2000)
+    enabled: bool | None = None
 
 
 class ApiTokenCreateRequest(BaseModel):
@@ -1156,6 +1194,54 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
         "ai_enabled": settings.ai_enabled,
         "updated_at": data.get("updated_at"),
     }
+
+
+def ensure_iptv_config(conn: sqlite3.Connection) -> sqlite3.Row:
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO iptv_config (
+          id, enabled, proxy_streams, allow_private_hosts, cache_minutes, updated_at
+        ) VALUES (1, 0, 1, 0, 30, ?)
+        """,
+        (utcnow(),),
+    )
+    row = conn.execute("SELECT * FROM iptv_config WHERE id = 1").fetchone()
+    conn.commit()
+    return row
+
+
+def serialize_iptv_config(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data = data or {}
+    return {
+        "enabled": bool(data.get("enabled")),
+        "proxy_streams": bool(data.get("proxy_streams", 1)),
+        "allow_private_hosts": bool(data.get("allow_private_hosts")),
+        "cache_minutes": int(data.get("cache_minutes") or 30),
+        "updated_at": data.get("updated_at"),
+    }
+
+
+def iptv_source_rows(conn: sqlite3.Connection, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+    where = "WHERE enabled = 1" if enabled_only else ""
+    rows = conn.execute(
+        f"SELECT * FROM iptv_sources {where} ORDER BY name COLLATE NOCASE, id"
+    ).fetchall()
+    return [row_to_dict(row) or {} for row in rows]
+
+
+def clean_iptv_source_name(value: str | None) -> str:
+    name = " ".join(str(value or "").strip().split())
+    if not name:
+        raise HTTPException(status_code=400, detail="IPTV source name is required")
+    return name[:120]
+
+
+def clean_iptv_source_url(value: str | None) -> str:
+    try:
+        return clean_http_url(str(value or ""))
+    except IptvError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def media_state_rows(conn: sqlite3.Connection, user_id: int, media_ids: list[int]) -> dict[int, sqlite3.Row]:
@@ -4728,6 +4814,331 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     return serialize_user_settings(row)
 
 
+@app.get("/api/admin/iptv")
+def admin_iptv_settings(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    config = serialize_iptv_config(ensure_iptv_config(conn))
+    sources = [source_public_dict(source, include_url=True) for source in iptv_source_rows(conn)]
+    return {
+        "config": config,
+        "sources": sources,
+        "presets": [dict(preset) for preset in IPTV_PRESETS],
+    }
+
+
+@app.patch("/api/admin/iptv")
+def update_admin_iptv_settings(payload: IptvConfigRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    ensure_iptv_config(conn)
+    updates: list[str] = []
+    values: list[Any] = []
+    for field in ("enabled", "proxy_streams", "allow_private_hosts"):
+        value = getattr(payload, field)
+        if value is not None:
+            updates.append(f"{field} = ?")
+            values.append(int(value))
+    if payload.cache_minutes is not None:
+        updates.append("cache_minutes = ?")
+        values.append(int(payload.cache_minutes))
+    if updates:
+        updates.append("updated_at = ?")
+        values.append(utcnow())
+        conn.execute(f"UPDATE iptv_config SET {', '.join(updates)} WHERE id = 1", values)
+        conn.commit()
+        if payload.allow_private_hosts is not None or payload.cache_minutes is not None:
+            invalidate_source()
+    row = conn.execute("SELECT * FROM iptv_config WHERE id = 1").fetchone()
+    return serialize_iptv_config(row)
+
+
+@app.post("/api/admin/iptv/sources")
+def create_iptv_source(payload: IptvSourceCreateRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    preset_id = str(payload.preset_id or "").strip()
+    preset = IPTV_PRESET_BY_ID.get(preset_id) if preset_id else None
+    if preset_id and not preset:
+        raise HTTPException(status_code=400, detail="Unknown IPTV preset")
+    name = clean_iptv_source_name(preset["name"] if preset else payload.name)
+    url = clean_iptv_source_url(preset["url"] if preset else payload.url)
+    now = utcnow()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO iptv_sources (name, url, preset_id, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (name, url, preset_id or None, int(payload.enabled), now, now),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="That IPTV source is already configured") from None
+    row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return source_public_dict(row_to_dict(row) or {}, include_url=True)
+
+
+@app.patch("/api/admin/iptv/sources/{source_id}")
+def update_iptv_source(
+    source_id: int,
+    payload: IptvSourceUpdateRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_admin(user)
+    existing = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="IPTV source not found")
+    updates: list[str] = []
+    values: list[Any] = []
+    if payload.name is not None:
+        updates.append("name = ?")
+        values.append(clean_iptv_source_name(payload.name))
+    if payload.url is not None:
+        updates.extend(["url = ?", "preset_id = NULL"])
+        values.append(clean_iptv_source_url(payload.url))
+    if payload.enabled is not None:
+        updates.append("enabled = ?")
+        values.append(int(payload.enabled))
+    if updates:
+        updates.append("updated_at = ?")
+        values.extend([utcnow(), source_id])
+        try:
+            conn.execute(f"UPDATE iptv_sources SET {', '.join(updates)} WHERE id = ?", values)
+            conn.commit()
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="That IPTV source is already configured") from None
+        invalidate_source(source_id)
+    row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
+    return source_public_dict(row_to_dict(row) or {}, include_url=True)
+
+
+@app.delete("/api/admin/iptv/sources/{source_id}")
+def delete_iptv_source(source_id: int, user: User, conn: Db) -> dict[str, str]:
+    require_admin(user)
+    cur = conn.execute("DELETE FROM iptv_sources WHERE id = ?", (source_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="IPTV source not found")
+    conn.commit()
+    invalidate_source(source_id)
+    return {"status": "ok"}
+
+
+async def refresh_iptv_source_channels(
+    source: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    try:
+        return await load_source_channels(
+            source,
+            cache_minutes=int(config["cache_minutes"]),
+            allow_private_hosts=bool(config["allow_private_hosts"]),
+            force=force,
+        )
+    except IptvError:
+        raise
+    except (httpx.HTTPError, OSError) as exc:
+        raise IptvError("Could not load the IPTV source") from exc
+
+
+@app.post("/api/admin/iptv/sources/{source_id}/refresh")
+async def refresh_iptv_source(source_id: int, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="IPTV source not found")
+    config = serialize_iptv_config(ensure_iptv_config(conn))
+    try:
+        channels = await refresh_iptv_source_channels(row_to_dict(row) or {}, config, force=True)
+    except IptvError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", "channels": len(channels), "source_id": source_id}
+
+
+def _iptv_facet_values(channels: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
+    counts: Counter[str] = Counter()
+    for channel in channels:
+        for value in channel.get(field) or []:
+            if value:
+                counts[str(value)] += 1
+    return [
+        {"name": name, "count": count}
+        for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0].casefold()))
+    ]
+
+
+@app.get("/api/iptv/channels")
+async def list_iptv_channels(
+    user: User,
+    conn: Db,
+    source_id: int | None = None,
+    category: str | None = None,
+    country: str | None = None,
+    language: str | None = None,
+    q: str | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(240, ge=1, le=500),
+) -> dict[str, Any]:
+    config = serialize_iptv_config(ensure_iptv_config(conn))
+    sources = iptv_source_rows(conn, enabled_only=True)
+    public_sources = [source_public_dict(source) for source in sources]
+    if not config["enabled"]:
+        return {
+            "enabled": False,
+            "items": [],
+            "total": 0,
+            "sources": public_sources,
+            "facets": {"categories": [], "countries": [], "languages": []},
+            "errors": [],
+        }
+    selected_sources = [source for source in sources if source_id is None or int(source["id"]) == source_id]
+    tasks = [refresh_iptv_source_channels(source, config) for source in selected_sources]
+    results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+    channels: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for source, result in zip(selected_sources, results):
+        if isinstance(result, BaseException):
+            errors.append({"source_id": int(source["id"]), "source_name": source["name"], "detail": str(result)})
+            continue
+        for channel in result:
+            url_key = str(channel.get("url") or "")
+            if url_key in seen_urls:
+                continue
+            seen_urls.add(url_key)
+            channels.append(channel)
+    channels.sort(key=lambda item: (str(item.get("source_name") or "").casefold(), str(item.get("title") or "").casefold()))
+    facet_source = list(channels)
+    needle = " ".join(str(q or "").strip().casefold().split())
+    if needle:
+        channels = [
+            channel
+            for channel in channels
+            if needle in " ".join(
+                [
+                    str(channel.get("title") or ""),
+                    str(channel.get("tvg_id") or ""),
+                    str(channel.get("source_name") or ""),
+                    " ".join(channel.get("categories") or []),
+                    " ".join(channel.get("countries") or []),
+                    " ".join(channel.get("languages") or []),
+                ]
+            ).casefold()
+        ]
+    if category:
+        channels = [channel for channel in channels if category.casefold() in {str(value).casefold() for value in channel.get("categories") or []}]
+    if country:
+        channels = [channel for channel in channels if country.casefold() in {str(value).casefold() for value in channel.get("countries") or []}]
+    if language:
+        channels = [channel for channel in channels if language.casefold() in {str(value).casefold() for value in channel.get("languages") or []}]
+    total = len(channels)
+    items = [channel_client_dict(channel, proxy_streams=bool(config["proxy_streams"])) for channel in channels[offset : offset + limit]]
+    return {
+        "enabled": True,
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "sources": public_sources,
+        "facets": {
+            "categories": _iptv_facet_values(facet_source, "categories"),
+            "countries": _iptv_facet_values(facet_source, "countries"),
+            "languages": _iptv_facet_values(facet_source, "languages"),
+        },
+        "errors": errors,
+    }
+
+
+async def resolve_iptv_channel(conn: sqlite3.Connection, channel_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    config = serialize_iptv_config(ensure_iptv_config(conn))
+    if not config["enabled"]:
+        raise HTTPException(status_code=404, detail="Live TV is disabled")
+    channel = channel_by_id(channel_id)
+    enabled_source_ids = {int(source["id"]) for source in iptv_source_rows(conn, enabled_only=True)}
+    if channel and int(channel.get("source_id") or 0) in enabled_source_ids:
+        return channel, config
+    for source in iptv_source_rows(conn, enabled_only=True):
+        try:
+            await refresh_iptv_source_channels(source, config)
+        except IptvError:
+            continue
+        channel = channel_by_id(channel_id)
+        if channel and int(channel.get("source_id") or 0) == int(source["id"]):
+            return channel, config
+    raise HTTPException(status_code=404, detail="IPTV channel not found; refresh the TV guide")
+
+
+async def iptv_proxy_response(url: str, allow_private_hosts: bool, request: Request) -> Response:
+    headers = {"User-Agent": IPTV_USER_AGENT, "Accept": "*/*"}
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0))
+    try:
+        upstream = await open_remote(
+            client,
+            url,
+            allow_private_hosts=allow_private_hosts,
+            headers=headers,
+        )
+    except (IptvError, httpx.HTTPError, OSError) as exc:
+        await client.aclose()
+        detail = str(exc) if isinstance(exc, IptvError) else "Could not connect to the IPTV stream"
+        raise HTTPException(status_code=502, detail=detail) from exc
+    if upstream.status_code >= 400:
+        status_code = upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"IPTV stream returned HTTP {status_code}")
+    if is_hls_response(upstream):
+        try:
+            body = await read_limited(upstream)
+            manifest = rewrite_hls_playlist(
+                body.decode("utf-8-sig", errors="replace"),
+                str(upstream.url),
+                allow_private_hosts,
+            )
+        except IptvError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+        return Response(
+            content=manifest,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def close_upstream() -> None:
+        await upstream.aclose()
+        await client.aclose()
+
+    response_headers: dict[str, str] = {"Cache-Control": "no-store"}
+    for header in ("content-length", "content-range", "accept-ranges"):
+        if upstream.headers.get(header):
+            response_headers[header] = upstream.headers[header]
+    return StreamingResponse(
+        upstream.aiter_raw(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/octet-stream").split(";", 1)[0],
+        headers=response_headers,
+        background=BackgroundTask(close_upstream),
+    )
+
+
+@app.get("/api/iptv/stream/{channel_id}")
+async def stream_iptv_channel(channel_id: str, request: Request, user: User, conn: Db) -> Response:
+    channel, config = await resolve_iptv_channel(conn, channel_id)
+    return await iptv_proxy_response(str(channel["url"]), bool(config["allow_private_hosts"]), request)
+
+
+@app.get("/api/iptv/proxy/{token}")
+async def proxy_iptv_resource(token: str, request: Request, user: User) -> Response:
+    target = proxy_target(token)
+    if not target:
+        raise HTTPException(status_code=404, detail="IPTV stream link expired; reopen the channel")
+    return await iptv_proxy_response(target.url, target.allow_private_hosts, request)
+
+
 @app.get("/api/tokens")
 def list_api_tokens(user: User, conn: Db) -> dict[str, Any]:
     rows = conn.execute(
@@ -5202,7 +5613,8 @@ def list_single_friend_activity(
 
 
 @app.get("/api/status")
-def status(user: User) -> dict[str, Any]:
+def status(user: User, conn: Db) -> dict[str, Any]:
+    iptv_config = serialize_iptv_config(ensure_iptv_config(conn))
     return {
         "user": user,
         "libraries": [
@@ -5216,6 +5628,10 @@ def status(user: User) -> dict[str, Any]:
             for provider in subtitle_providers.status()
         ),
         "direct_downloads_enabled": settings.enable_direct_downloads,
+        "iptv": {
+            "enabled": bool(iptv_config["enabled"]),
+            "source_count": len(iptv_source_rows(conn, enabled_only=True)),
+        },
     }
 
 

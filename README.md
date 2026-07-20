@@ -34,6 +34,8 @@ More rollout screenshots are available in
 
 - Responsive library browsing for movies, series, music, downloads, lists,
   people, catalog filters, metrics, and settings.
+- Opt-in Live TV with M3U/IPTV sources, 100+ public iptv-org presets, channel
+  search and facets, live HLS playback, and administrator-owned configuration.
 - Localized UI with user-selectable English, Polish, German, French, Italian,
   Spanish, Chinese, and Japanese labels.
 - Background library scans with progress toasts, duplicate cleanup, subtitle
@@ -68,6 +70,24 @@ make run
 ```
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
+
+## Live TV and IPTV
+
+Live TV is off by default. An administrator can enable it in **Settings → Live
+TV**, then add one or more baked public presets or a custom HTTP(S) M3U playlist.
+The preset catalog includes worldwide collections plus category, language, and
+country playlists from [iptv-org](https://github.com/iptv-org/iptv), a community
+collection of publicly available channels. Stream availability, rights, and
+geo-restrictions remain the responsibility of the configured source and the
+server operator.
+
+Home TV caches channel guides and proxies HLS manifests, renditions, encryption
+keys, and media segments through authenticated same-origin endpoints by default.
+This avoids common browser CORS failures and keeps playlist target URLs out of
+the channel API. Private and loopback hosts are blocked unless an administrator
+explicitly enables private-network IPTV for a trusted LAN tuner or playlist
+server. Disable the proxy only when every configured stream already supports
+browser playback and cross-origin requests directly.
 
 ## Backend event log
 
