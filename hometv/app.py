@@ -4826,6 +4826,23 @@ def admin_iptv_settings(user: User, conn: Db) -> dict[str, Any]:
     }
 
 
+def cached_iptv_channel_count(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM app_state WHERE key = 'iptv_channel_count'").fetchone()
+    return int(row["value"] if row else 0)
+
+
+def set_cached_iptv_channel_count(conn: sqlite3.Connection, count: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO app_state (key, value, updated_at)
+        VALUES ('iptv_channel_count', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (max(0, int(count)), utcnow()),
+    )
+    conn.commit()
+
+
 @app.patch("/api/admin/iptv")
 def update_admin_iptv_settings(payload: IptvConfigRequest, user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)
@@ -4845,6 +4862,8 @@ def update_admin_iptv_settings(payload: IptvConfigRequest, user: User, conn: Db)
         values.append(utcnow())
         conn.execute(f"UPDATE iptv_config SET {', '.join(updates)} WHERE id = 1", values)
         conn.commit()
+        if payload.enabled is False:
+            set_cached_iptv_channel_count(conn, 0)
         if payload.allow_private_hosts is not None or payload.cache_minutes is not None:
             invalidate_source()
     row = conn.execute("SELECT * FROM iptv_config WHERE id = 1").fetchone()
@@ -4870,6 +4889,7 @@ def create_iptv_source(payload: IptvSourceCreateRequest, user: User, conn: Db) -
             (name, url, preset_id or None, int(payload.enabled), now, now),
         )
         conn.commit()
+        set_cached_iptv_channel_count(conn, 0)
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="That IPTV source is already configured") from None
     row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -4907,6 +4927,7 @@ def update_iptv_source(
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="That IPTV source is already configured") from None
         invalidate_source(source_id)
+        set_cached_iptv_channel_count(conn, 0)
     row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
     return source_public_dict(row_to_dict(row) or {}, include_url=True)
 
@@ -4919,6 +4940,7 @@ def delete_iptv_source(source_id: int, user: User, conn: Db) -> dict[str, str]:
         raise HTTPException(status_code=404, detail="IPTV source not found")
     conn.commit()
     invalidate_source(source_id)
+    set_cached_iptv_channel_count(conn, 0)
     return {"status": "ok"}
 
 
@@ -4952,7 +4974,14 @@ async def refresh_iptv_source(source_id: int, user: User, conn: Db) -> dict[str,
         channels = await refresh_iptv_source_channels(row_to_dict(row) or {}, config, force=True)
     except IptvError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return {"status": "ok", "channels": len(channels), "source_id": source_id}
+    if len(iptv_source_rows(conn, enabled_only=True)) == 1:
+        set_cached_iptv_channel_count(conn, len(channels))
+    return {
+        "status": "ok",
+        "channels": len(channels),
+        "channel_count": cached_iptv_channel_count(conn),
+        "source_id": source_id,
+    }
 
 
 def _iptv_facet_values(channels: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
@@ -4989,6 +5018,7 @@ async def list_iptv_channels(
             "total": 0,
             "sources": public_sources,
             "facets": {"categories": [], "countries": [], "languages": []},
+            "channel_count": 0,
             "errors": [],
         }
     selected_sources = [source for source in sources if source_id is None or int(source["id"]) == source_id]
@@ -5009,6 +5039,9 @@ async def list_iptv_channels(
             channels.append(channel)
     channels.sort(key=lambda item: (str(item.get("source_name") or "").casefold(), str(item.get("title") or "").casefold()))
     facet_source = list(channels)
+    if source_id is None:
+        set_cached_iptv_channel_count(conn, len(facet_source))
+    channel_count = len(facet_source) if source_id is None else cached_iptv_channel_count(conn)
     needle = " ".join(str(q or "").strip().casefold().split())
     if needle:
         channels = [
@@ -5040,6 +5073,7 @@ async def list_iptv_channels(
         "offset": offset,
         "limit": limit,
         "sources": public_sources,
+        "channel_count": channel_count,
         "facets": {
             "categories": _iptv_facet_values(facet_source, "categories"),
             "countries": _iptv_facet_values(facet_source, "countries"),
@@ -5631,6 +5665,7 @@ def status(user: User, conn: Db) -> dict[str, Any]:
         "iptv": {
             "enabled": bool(iptv_config["enabled"]),
             "source_count": len(iptv_source_rows(conn, enabled_only=True)),
+            "channel_count": cached_iptv_channel_count(conn) if iptv_config["enabled"] else 0,
         },
     }
 
@@ -5668,6 +5703,7 @@ def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
             "dashboard": catalog_total,
             "movies": movie_like_count,
             "series": int(series_count or 0),
+            "iptv": cached_iptv_channel_count(conn) if ensure_iptv_config(conn)["enabled"] else 0,
             "music": media_counts.get("music", 0),
             "catalog": catalog_total,
             "lists": int(list_count or 0),

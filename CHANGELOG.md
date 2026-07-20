@@ -13,6 +13,9 @@
   protection.
 - Added IPTV parser, permission, configuration, filtering, privacy, and HLS
   manifest-rewrite tests.
+- Enriched the worldwide IPTV preset with the companion country and language
+  indexes so both filters remain available, and added a cached Live TV channel
+  count to the sidebar.
 
 ## 1.0.0 - 2026-06-21
 
