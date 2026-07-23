@@ -50,6 +50,72 @@ def test_admin_only_routes_reject_regular_users() -> None:
         conn.close()
 
 
+def test_admin_can_list_users_and_reset_a_password() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        admin = TestClient(app_module.app)
+        regular = TestClient(app_module.app)
+        assert admin.post(
+            "/api/auth/register",
+            json={"username": "owner", "password": "correct horse battery staple"},
+        ).status_code == 200
+        created = regular.post(
+            "/api/auth/register",
+            json={"username": "regular", "password": "correct horse battery staple"},
+        )
+        assert created.status_code == 200
+        regular_id = created.json()["id"]
+
+        assert regular.get("/api/admin/users").status_code == 403
+        assert regular.put(
+            f"/api/admin/users/{regular_id}/password",
+            json={"password": "new password value"},
+        ).status_code == 403
+
+        users = admin.get("/api/admin/users")
+        assert users.status_code == 200
+        assert [(item["username"], item["role"]) for item in users.json()["items"]] == [
+            ("owner", "admin"),
+            ("regular", "user"),
+        ]
+        assert admin.put(
+            f"/api/admin/users/{regular_id}/password",
+            json={"password": "short"},
+        ).status_code == 422
+        assert admin.put(
+            "/api/admin/users/999/password",
+            json={"password": "new password value"},
+        ).status_code == 404
+
+        reset = admin.put(
+            f"/api/admin/users/{regular_id}/password",
+            json={"password": "new password value"},
+        )
+        assert reset.status_code == 200
+        assert reset.json() == {
+            "status": "ok",
+            "user": {"id": regular_id, "username": "regular", "role": "user"},
+        }
+        assert TestClient(app_module.app).post(
+            "/api/auth/login",
+            json={"username": "regular", "password": "correct horse battery staple"},
+        ).status_code == 401
+        assert TestClient(app_module.app).post(
+            "/api/auth/login",
+            json={"username": "regular", "password": "new password value"},
+        ).status_code == 200
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_admin_backend_events_are_listed_and_paginated() -> None:
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row

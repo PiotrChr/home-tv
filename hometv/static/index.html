@@ -34,8 +34,29 @@
             Password
             <input id="password" type="password" autocomplete="current-password" required minlength="8" />
           </label>
+          <label id="auth-email-row" class="hidden">
+            Email
+            <input id="auth-email" type="email" autocomplete="email" maxlength="254" />
+            <small>Optional, but required for password recovery.</small>
+          </label>
           <button id="auth-submit" type="submit"><i data-lucide="log-in"></i><span>Sign in</span></button>
+          <button id="forgot-password-open" class="link-button" type="button">Forgot password?</button>
           <p id="auth-error" class="error"></p>
+        </form>
+        <form id="forgot-password-form" class="hidden" novalidate>
+          <label>
+            Username or email
+            <input id="forgot-password-identifier" autocomplete="username" required maxlength="254" />
+          </label>
+          <button type="submit"><i data-lucide="mail"></i><span>Send reset link</span></button>
+          <button id="forgot-password-back" class="link-button" type="button">Back to sign in</button>
+          <p id="forgot-password-status" class="auth-subtitle" aria-live="polite"></p>
+        </form>
+        <form id="reset-password-form" class="hidden" novalidate>
+          <label>New password<input id="reset-password-new" type="password" minlength="8" maxlength="256" autocomplete="new-password" required /></label>
+          <label>Confirm password<input id="reset-password-confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required /></label>
+          <button type="submit"><i data-lucide="key-round"></i><span>Reset password</span></button>
+          <p id="reset-password-status" class="auth-subtitle" aria-live="polite"></p>
         </form>
       </section>
     </main>
@@ -360,6 +381,20 @@
                 </span>
                 <select id="settings-language" aria-label="Language" data-no-i18n></select>
               </label>
+              <div class="settings-email-block">
+                <label class="settings-field">
+                  <span><strong>Account email</strong><small id="settings-email-state">Used for password recovery.</small></span>
+                  <input id="settings-email" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com" />
+                </label>
+                <div class="settings-email-actions">
+                  <button id="settings-email-save" type="button"><i data-lucide="save"></i><span>Save email</span></button>
+                  <button id="settings-email-resend" class="ghost-button" type="button"><i data-lucide="mail"></i><span>Resend verification</span></button>
+                </div>
+              </div>
+              <label class="toggle-row">
+                <input id="settings-email-notifications" type="checkbox" />
+                <span><strong>Email important notifications</strong><small>Friend requests, recommendations, and request updates.</small></span>
+              </label>
               <label id="settings-ai-taste-row" class="settings-field hidden">
                 <span>
                   <strong>Movie and series taste</strong>
@@ -377,6 +412,40 @@
             </section>
           </div>
           <div class="settings-column">
+            <section class="dashboard-section settings-panel" data-admin-only="true">
+              <div class="section-heading">
+                <div>
+                  <h3>Conversion workers</h3>
+                  <p class="section-subtitle">Registered remote encoders and their current health.</p>
+                </div>
+              </div>
+              <div id="conversion-worker-list" class="social-list"></div>
+              <div id="conversion-worker-empty" class="empty compact-empty hidden">No remote workers registered.</div>
+            </section>
+            <section class="dashboard-section settings-panel admin-password-panel" data-admin-only="true">
+              <div class="section-heading">
+                <div>
+                  <h3>Account access</h3>
+                  <p class="section-subtitle">Set a new password for a user who cannot sign in.</p>
+                </div>
+              </div>
+              <form id="admin-password-form" class="admin-password-form">
+                <label>
+                  <span>User</span>
+                  <select id="admin-password-user" aria-label="User account" required></select>
+                </label>
+                <label>
+                  <span>New password</span>
+                  <input id="admin-password-new" type="password" minlength="8" maxlength="256" autocomplete="new-password" required />
+                </label>
+                <label>
+                  <span>Confirm password</span>
+                  <input id="admin-password-confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required />
+                </label>
+                <button id="admin-password-submit" type="submit"><i data-lucide="key-round"></i><span>Reset password</span></button>
+              </form>
+              <p id="admin-password-status" class="subtitle-search-state" aria-live="polite"></p>
+            </section>
             <section id="iptv-settings-panel" class="dashboard-section settings-panel iptv-settings-panel" data-admin-only="true">
               <div class="section-heading">
                 <div>

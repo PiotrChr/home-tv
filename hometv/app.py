@@ -5,6 +5,7 @@ import base64
 import binascii
 import copy
 import hashlib
+import html
 import inspect
 import itertools
 import json
@@ -36,18 +37,30 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
 from .auth import hash_password, sign_session, verify_password, verify_session
+from .account_recovery import (
+    action_token_row,
+    enqueue_password_changed_email,
+    enqueue_password_reset_email,
+    enqueue_verification_email,
+    issue_action_token,
+    normalize_email,
+    record_and_check_rate_limit,
+)
 from .config import settings
 from .conversion_jobs import (
+    begin_finalization_job,
     claim_media_job,
     claim_next_job,
     complete_job as complete_conversion_job,
     fail_job as fail_conversion_job,
     get_job as get_conversion_job,
     heartbeat_job,
+    release_job as release_conversion_job,
     queue_job as queue_conversion_job,
     recover_running_jobs,
     requeue_expired_jobs,
 )
+from . import __version__ as APP_VERSION
 from .database import (
     album_sort_title,
     backfill_media_album_ids,
@@ -60,6 +73,7 @@ from .database import (
     rows_to_dicts,
 )
 from .downloads import create_download, run_download
+from .email_delivery import EmailDispatcher, enqueue_email
 from .iptv import (
     IPTV_PRESET_BY_ID,
     IPTV_PRESETS,
@@ -98,6 +112,7 @@ from .media import (
 )
 from .subtitles import SubtitleProviderManager, subtitle_body
 from .transcode import HLS_IMAGE_SUBTITLE_CODECS, HLS_TEXT_SUBTITLE_CODECS, HlsManager
+from .worker_protocol import WORKER_PROTOCOL_VERSION, ensure_volume_identity
 
 
 SESSION_COOKIE = "home_tv_session"
@@ -114,7 +129,16 @@ AVATAR_MIME_EXTENSIONS = {
 }
 MOVIE_REQUEST_STATUSES = {"pending", "handled", "added"}
 USER_FEEDBACK_STATUSES = {"open", "seen", "handled"}
+EMAIL_NOTIFICATION_EVENT_TYPES = {
+    "feedback_handled",
+    "friend_request",
+    "friend_request_accepted",
+    "movie_request_added",
+    "recommendation",
+}
 MCP_PROTOCOL_VERSION = "2025-03-26"
+EMAIL_DISPATCHER: EmailDispatcher | None = None
+TRANSCODE_VOLUME_ID = ""
 MEDIA_SORT_ORDERS = {
     "title_asc": "sort_title COLLATE NOCASE ASC, COALESCE(year, 0) ASC, title COLLATE NOCASE ASC, id ASC",
     "title_desc": "sort_title COLLATE NOCASE DESC, COALESCE(year, 0) DESC, title COLLATE NOCASE DESC, id DESC",
@@ -291,6 +315,24 @@ AI_LABEL_MEDIA_EXT_RE = re.compile(r"\.(?:mkv|mp4|m4v|avi|webm|mov|mp3|flac|m4a|
 class Credentials(BaseModel):
     username: str = Field(min_length=2, max_length=80)
     password: str = Field(min_length=8, max_length=256)
+    email: str | None = Field(default=None, max_length=254)
+
+
+class EmailAddressRequest(BaseModel):
+    email: str | None = Field(default=None, max_length=254)
+
+
+class ForgotPasswordRequest(BaseModel):
+    identifier: str = Field(min_length=2, max_length=254)
+
+
+class PasswordResetRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class ActionTokenRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
 
 
 class DownloadRequest(BaseModel):
@@ -351,6 +393,11 @@ class UserSettingsRequest(BaseModel):
     language: str | None = Field(default=None, max_length=8)
     movie_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
     music_taste_description: str | None = Field(default=None, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
+    email_notifications_enabled: bool | None = None
+
+
+class AdminPasswordResetRequest(BaseModel):
+    password: str = Field(min_length=8, max_length=256)
 
 
 class IptvConfigRequest(BaseModel):
@@ -380,6 +427,18 @@ class ApiTokenCreateRequest(BaseModel):
 
 class WorkerClaimRequest(BaseModel):
     worker_id: str = Field(min_length=1, max_length=128)
+    protocol_version: str = Field(min_length=1, max_length=32)
+    app_version: str = Field(min_length=1, max_length=64)
+    path_prefixes: list[str] = Field(min_length=1, max_length=64)
+    concurrency: int = Field(default=1, ge=1, le=64)
+    ffmpeg_threads: int = Field(default=1, ge=1, le=256)
+    ffmpeg_version: str | None = Field(default=None, max_length=300)
+    ffprobe_version: str | None = Field(default=None, max_length=300)
+
+
+class WorkerRegistrationRequest(WorkerClaimRequest):
+    display_name: str | None = Field(default=None, max_length=128)
+    draining: bool = False
 
 
 class WorkerHeartbeatRequest(BaseModel):
@@ -406,6 +465,12 @@ class WorkerFailureRequest(BaseModel):
     lease_token: str = Field(min_length=20, max_length=256)
     error: str = Field(min_length=1, max_length=4000)
     retryable: bool = True
+
+
+class WorkerReleaseRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: str = Field(min_length=20, max_length=256)
+    reason: str = Field(default="Worker is draining", min_length=1, max_length=1000)
 
 
 class AvatarUploadRequest(BaseModel):
@@ -629,21 +694,16 @@ def reconcile_published_playback_conversions(
     manager = hls_manager or hls
     rows = conn.execute(
         """
-        SELECT id, hls_version
+        SELECT id, hls_version, hls_status
           FROM media
-         WHERE kind != 'music'
-           AND playback_optimization_candidate = 1
-           AND playback_optimized_at IS NOT NULL
-           AND hls_version IS NOT NULL
-           AND hls_status = 'pending'
         """
     ).fetchall()
     now = utcnow()
     repaired = 0
     for row in rows:
         media_id = int(row["id"])
-        version = str(row["hls_version"] or "")
-        if manager.current_version(media_id) != version:
+        version = str(manager.current_version(media_id) or "")
+        if not version:
             continue
         master = manager.master_path(media_id, version)
         if not master or not master.is_file():
@@ -655,16 +715,28 @@ def reconcile_published_playback_conversions(
             """
             UPDATE media
                SET hls_status = 'ready',
+                   hls_version = ?,
                    hls_error = NULL,
                    hls_updated_at = COALESCE(hls_updated_at, playback_optimized_at, ?),
                    updated_at = ?
              WHERE id = ?
-               AND hls_status = 'pending'
-               AND hls_version = ?
+               AND (hls_status != 'ready' OR hls_version IS NULL OR hls_version != ?)
             """,
-            (now, now, media_id, version),
+            (version, now, now, media_id, version),
         )
-        repaired += max(0, int(cursor.rowcount or 0))
+        changed = max(0, int(cursor.rowcount or 0))
+        if changed:
+            conn.execute(
+                """
+                UPDATE playback_conversion_jobs
+                   SET status = 'ready', lease_token_hash = NULL, lease_expires_at = NULL,
+                       staging_id = NULL, finalizing_at = NULL, finalize_expires_at = NULL,
+                       progress = ?, error = NULL, completed_at = COALESCE(completed_at, ?), updated_at = ?
+                 WHERE media_id = ? AND status != 'running'
+                """,
+                (json.dumps({"stage": "ready", "percent": 100.0}), now, now, media_id),
+            )
+        repaired += changed
     return repaired
 
 
@@ -715,7 +787,9 @@ def playback_conversion_lease_reaper() -> None:
 
 @app.on_event("startup")
 def startup() -> None:
+    global EMAIL_DISPATCHER, TRANSCODE_VOLUME_ID
     init_db(settings)
+    TRANSCODE_VOLUME_ID = ensure_volume_identity(settings.transcode_dir)
     initialize_backend_events_from_disk()
     with connect(settings.db_path) as conn:
         apply_configured_admins(conn)
@@ -751,11 +825,21 @@ def startup() -> None:
             name="home-tv-hls-recovery",
             daemon=True,
         ).start()
+    EMAIL_DISPATCHER = EmailDispatcher(settings)
+    EMAIL_DISPATCHER.start()
     threading.Thread(
         target=playback_conversion_lease_reaper,
         name="home-tv-hls-lease-reaper",
         daemon=True,
     ).start()
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    global EMAIL_DISPATCHER
+    if EMAIL_DISPATCHER:
+        EMAIL_DISPATCHER.close()
+        EMAIL_DISPATCHER = None
 
 
 def api_token_hash(token: str) -> str:
@@ -830,6 +914,7 @@ def session_user(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] | Non
         SELECT u.id,
                u.username,
                u.role,
+               u.session_version,
                u.created_at,
                us.avatar_path,
                us.updated_at AS settings_updated_at
@@ -864,6 +949,9 @@ def current_user(request: Request, conn: Db, credentials: BearerCredentials) -> 
     user = session_user(conn, int(payload["uid"]))
     if not user:
         raise HTTPException(status_code=401, detail="Invalid session")
+    if int(payload.get("sv", -1)) != int(user.get("session_version") or 0):
+        raise HTTPException(status_code=401, detail="Invalid session")
+    user.pop("session_version", None)
     return user
 
 
@@ -1191,9 +1279,31 @@ def serialize_user_settings(row: sqlite3.Row) -> dict[str, Any]:
         "avatar_url": avatar_url_for(data.get("user_id"), data.get("avatar_path"), data.get("updated_at")),
         "movie_taste_description": data.get("movie_taste_description") or "",
         "music_taste_description": data.get("music_taste_description") or "",
+        "email_notifications_enabled": bool(data.get("email_notifications_enabled")),
         "ai_enabled": settings.ai_enabled,
         "updated_at": data.get("updated_at"),
     }
+
+
+def serialize_settings_for_user(
+    conn: sqlite3.Connection,
+    user_id: int,
+    row: sqlite3.Row | None = None,
+) -> dict[str, Any]:
+    settings_row = row or ensure_user_settings(conn, user_id)
+    data = serialize_user_settings(settings_row)
+    account = conn.execute(
+        "SELECT email, email_verified_at FROM users WHERE id = ?",
+        (int(user_id),),
+    ).fetchone()
+    data.update(
+        {
+            "email": account["email"] if account else None,
+            "email_verified": bool(account and account["email_verified_at"]),
+            "email_delivery_available": settings.mail_enabled,
+        }
+    )
+    return data
 
 
 def ensure_iptv_config(conn: sqlite3.Connection) -> sqlite3.Row:
@@ -1621,6 +1731,87 @@ def require_worker_token(user: dict[str, Any]) -> None:
         raise HTTPException(status_code=403, detail="A worker-scoped admin token is required")
 
 
+def require_worker_protocol(protocol_version: str) -> None:
+    if protocol_version != WORKER_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Worker protocol {protocol_version} is incompatible with server protocol "
+                f"{WORKER_PROTOCOL_VERSION}"
+            ),
+        )
+
+
+def register_conversion_worker(
+    conn: sqlite3.Connection,
+    payload: WorkerClaimRequest | WorkerRegistrationRequest,
+    *,
+    status: str,
+    last_error: str | None = None,
+) -> None:
+    now = utcnow()
+    display_name = getattr(payload, "display_name", None) or payload.worker_id
+    conn.execute(
+        """
+        INSERT INTO conversion_workers (
+          worker_id, display_name, protocol_version, app_version, ffmpeg_version,
+          ffprobe_version, path_prefixes, concurrency, ffmpeg_threads, status,
+          active_jobs, last_error, first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        ON CONFLICT(worker_id) DO UPDATE SET
+          display_name = excluded.display_name,
+          protocol_version = excluded.protocol_version,
+          app_version = excluded.app_version,
+          ffmpeg_version = excluded.ffmpeg_version,
+          ffprobe_version = excluded.ffprobe_version,
+          path_prefixes = excluded.path_prefixes,
+          concurrency = excluded.concurrency,
+          ffmpeg_threads = excluded.ffmpeg_threads,
+          status = excluded.status,
+          last_error = excluded.last_error,
+          last_seen_at = excluded.last_seen_at
+        """,
+        (
+            payload.worker_id,
+            display_name,
+            payload.protocol_version,
+            payload.app_version,
+            payload.ffmpeg_version,
+            payload.ffprobe_version,
+            json.dumps(payload.path_prefixes, separators=(",", ":")),
+            int(payload.concurrency),
+            int(payload.ffmpeg_threads),
+            status,
+            last_error,
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+
+
+def touch_conversion_worker(
+    conn: sqlite3.Connection,
+    worker_id: str,
+    *,
+    status: str,
+    last_error: str | None = None,
+) -> None:
+    active = conn.execute(
+        "SELECT COUNT(*) AS count FROM playback_conversion_jobs WHERE status = 'running' AND worker_kind = 'remote' AND worker_id = ?",
+        (worker_id,),
+    ).fetchone()["count"]
+    conn.execute(
+        """
+        UPDATE conversion_workers
+           SET status = ?, active_jobs = ?, last_error = ?, last_seen_at = ?
+         WHERE worker_id = ?
+        """,
+        (status, int(active or 0), last_error, utcnow(), worker_id),
+    )
+    conn.commit()
+
+
 def payload_field_names(payload: BaseModel) -> set[str]:
     fields = getattr(payload, "model_fields_set", None)
     if fields is None:
@@ -1656,6 +1847,35 @@ def create_notification(
         (user_id, event_type, title, body, json.dumps(metadata or {}, separators=(",", ":")), now),
     )
     row = conn.execute("SELECT * FROM user_notifications WHERE id = ?", (cur.lastrowid,)).fetchone()
+    if settings.mail_enabled and event_type in EMAIL_NOTIFICATION_EVENT_TYPES:
+        recipient = conn.execute(
+            """
+            SELECT users.email
+              FROM users
+              JOIN user_settings ON user_settings.user_id = users.id
+             WHERE users.id = ?
+               AND users.email IS NOT NULL
+               AND users.email_verified_at IS NOT NULL
+               AND user_settings.email_notifications_enabled = 1
+            """,
+            (int(user_id),),
+        ).fetchone()
+        if recipient:
+            message_body = body or title
+            link = settings.public_url
+            enqueue_email(
+                conn,
+                recipient=str(recipient["email"]),
+                subject=f"HomeTV: {title}",
+                text_body=f"{title}\n\n{message_body}\n\nOpen HomeTV: {link}\n",
+                html_body=(
+                    f"<h2>{html.escape(title)}</h2><p>{html.escape(message_body)}</p>"
+                    f'<p><a href="{html.escape(link, quote=True)}">Open HomeTV</a></p>'
+                ),
+                kind="notification",
+                user_id=int(user_id),
+                dedupe_key=f"notification:{int(cur.lastrowid)}",
+            )
     return row
 
 
@@ -4703,8 +4923,8 @@ def rendered_index_html() -> str:
     return template.replace("{{ASSET_VERSION}}", STATIC_ASSET_VERSION)
 
 
-def set_session_cookie(response: Response, user_id: int) -> None:
-    token = sign_session({"uid": user_id}, settings.secret_key)
+def set_session_cookie(response: Response, user_id: int, session_version: int = 0) -> None:
+    token = sign_session({"uid": user_id, "sv": int(session_version)}, settings.secret_key)
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -4739,18 +4959,39 @@ def register(credentials: Credentials, response: Response, conn: Db) -> dict[str
     if not settings.open_registration and count > 0:
         raise HTTPException(status_code=403, detail="Registration is closed")
     username = credentials.username.strip()
+    try:
+        email = normalize_email(credentials.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     role = "admin" if count == 0 or is_configured_admin(username) else "user"
     try:
         cur = conn.execute(
-            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-            (username, hash_password(credentials.password), role, utcnow()),
+            "INSERT INTO users (username, password_hash, email, role, created_at) VALUES (?, ?, ?, ?, ?)",
+            (username, hash_password(credentials.password), email, role, utcnow()),
         )
         conn.commit()
     except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="Username already exists") from None
+        raise HTTPException(status_code=409, detail="Username or email already exists") from None
     ensure_default_user_lists(conn, int(cur.lastrowid))
     ensure_user_settings(conn, int(cur.lastrowid))
-    set_session_cookie(response, int(cur.lastrowid))
+    if email and settings.mail_enabled:
+        token = issue_action_token(
+            conn,
+            user_id=int(cur.lastrowid),
+            purpose="verify_email",
+            email=email,
+            ttl_minutes=24 * 60,
+        )
+        enqueue_verification_email(
+            conn,
+            settings,
+            user_id=int(cur.lastrowid),
+            username=username,
+            email=email,
+            token=token,
+        )
+        conn.commit()
+    set_session_cookie(response, int(cur.lastrowid), 0)
     return {"id": cur.lastrowid, "username": username, "role": role}
 
 
@@ -4761,7 +5002,7 @@ def login(credentials: Credentials, response: Response, conn: Db) -> dict[str, A
         raise HTTPException(status_code=401, detail="Invalid username or password")
     ensure_default_user_lists(conn, int(row["id"]))
     ensure_user_settings(conn, int(row["id"]))
-    set_session_cookie(response, int(row["id"]))
+    set_session_cookie(response, int(row["id"]), int(row["session_version"] or 0))
     return {"id": row["id"], "username": row["username"], "role": row["role"]}
 
 
@@ -4771,6 +5012,94 @@ def logout(response: Response) -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/auth/forgot-password", status_code=202)
+def forgot_password(payload: ForgotPasswordRequest, request: Request, conn: Db) -> dict[str, str]:
+    identifier = payload.identifier.strip()
+    source = request.client.host if request.client else "unknown"
+    allowed = record_and_check_rate_limit(
+        conn,
+        settings,
+        request_type="password_reset",
+        identifier=identifier,
+        source=source,
+    )
+    if allowed and settings.mail_enabled:
+        row = conn.execute(
+            """
+            SELECT id, username, email FROM users
+             WHERE (lower(username) = lower(?) OR lower(email) = lower(?))
+               AND email IS NOT NULL
+               AND email_verified_at IS NOT NULL
+             LIMIT 1
+            """,
+            (identifier, identifier),
+        ).fetchone()
+        if row:
+            token = issue_action_token(
+                conn,
+                user_id=int(row["id"]),
+                purpose="password_reset",
+                email=str(row["email"]),
+                ttl_minutes=45,
+            )
+            enqueue_password_reset_email(
+                conn,
+                settings,
+                user_id=int(row["id"]),
+                username=str(row["username"]),
+                email=str(row["email"]),
+                token=token,
+            )
+    conn.commit()
+    return {"status": "accepted"}
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(payload: PasswordResetRequest, conn: Db) -> dict[str, str]:
+    conn.execute("BEGIN IMMEDIATE")
+    row = action_token_row(conn, payload.token, "password_reset")
+    if not row:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="Reset link is invalid or expired")
+    now = utcnow()
+    user_id = int(row["user_id"])
+    conn.execute(
+        "UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?",
+        (hash_password(payload.password), user_id),
+    )
+    conn.execute(
+        "UPDATE account_action_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+        (now, user_id),
+    )
+    conn.execute(
+        "UPDATE user_api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        (now, user_id),
+    )
+    if row["email"]:
+        enqueue_password_changed_email(
+            conn,
+            user_id=user_id,
+            username=str(row["username"]),
+            email=str(row["email"]),
+        )
+    conn.commit()
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/verify-email")
+def verify_email(payload: ActionTokenRequest, conn: Db) -> dict[str, str]:
+    conn.execute("BEGIN IMMEDIATE")
+    row = action_token_row(conn, payload.token, "verify_email")
+    if not row or not row["email"] or str(row["current_email"] or "").lower() != str(row["email"]).lower():
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="Verification link is invalid or expired")
+    now = utcnow()
+    conn.execute("UPDATE users SET email_verified_at = ? WHERE id = ?", (now, int(row["user_id"])))
+    conn.execute("UPDATE account_action_tokens SET used_at = ? WHERE id = ?", (now, int(row["id"])))
+    conn.commit()
+    return {"status": "verified"}
+
+
 @app.get("/api/me")
 def me(user: User) -> dict[str, Any]:
     return user
@@ -4778,7 +5107,7 @@ def me(user: User) -> dict[str, Any]:
 
 @app.get("/api/settings")
 def get_settings(user: User, conn: Db) -> dict[str, Any]:
-    return serialize_user_settings(ensure_user_settings(conn, int(user["id"])))
+    return serialize_settings_for_user(conn, int(user["id"]))
 
 
 @app.patch("/api/settings")
@@ -4805,13 +5134,143 @@ def update_settings(payload: UserSettingsRequest, user: User, conn: Db) -> dict[
     if payload.music_taste_description is not None:
         updates.append("music_taste_description = ?")
         values.append(payload.music_taste_description.strip()[:TASTE_DESCRIPTION_MAX_LENGTH])
+    if payload.email_notifications_enabled is not None:
+        if payload.email_notifications_enabled:
+            if not settings.mail_enabled:
+                raise HTTPException(status_code=503, detail="Email delivery is not configured")
+            account = conn.execute(
+                "SELECT email, email_verified_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not account or not account["email"] or not account["email_verified_at"]:
+                raise HTTPException(status_code=400, detail="Verify an email address before enabling email notifications")
+        updates.append("email_notifications_enabled = ?")
+        values.append(int(payload.email_notifications_enabled))
     if updates:
         updates.append("updated_at = ?")
         values.extend([utcnow(), user_id])
         conn.execute(f"UPDATE user_settings SET {', '.join(updates)} WHERE user_id = ?", values)
         conn.commit()
     row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
-    return serialize_user_settings(row)
+    return serialize_settings_for_user(conn, user_id, row)
+
+
+@app.put("/api/settings/email")
+def update_account_email(payload: EmailAddressRequest, user: User, conn: Db) -> dict[str, Any]:
+    user_id = int(user["id"])
+    try:
+        email = normalize_email(payload.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    account = conn.execute("SELECT username, email FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not account:
+        raise HTTPException(status_code=404, detail="User not found")
+    try:
+        conn.execute(
+            "UPDATE users SET email = ?, email_verified_at = NULL WHERE id = ?",
+            (email, user_id),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Email address is already in use") from None
+    conn.execute(
+        "UPDATE account_action_tokens SET used_at = ? WHERE user_id = ? AND purpose = 'verify_email' AND used_at IS NULL",
+        (utcnow(), user_id),
+    )
+    if not email:
+        conn.execute(
+            "UPDATE user_settings SET email_notifications_enabled = 0, updated_at = ? WHERE user_id = ?",
+            (utcnow(), user_id),
+        )
+    elif settings.mail_enabled:
+        token = issue_action_token(
+            conn,
+            user_id=user_id,
+            purpose="verify_email",
+            email=email,
+            ttl_minutes=24 * 60,
+        )
+        enqueue_verification_email(
+            conn,
+            settings,
+            user_id=user_id,
+            username=str(account["username"]),
+            email=email,
+            token=token,
+        )
+    conn.commit()
+    return serialize_settings_for_user(conn, user_id)
+
+
+@app.post("/api/settings/email/resend")
+def resend_account_verification(user: User, conn: Db) -> dict[str, str]:
+    user_id = int(user["id"])
+    account = conn.execute(
+        "SELECT username, email, email_verified_at FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    if not account or not account["email"]:
+        raise HTTPException(status_code=400, detail="Add an email address first")
+    if account["email_verified_at"]:
+        return {"status": "verified"}
+    if not settings.mail_enabled:
+        raise HTTPException(status_code=503, detail="Email delivery is not configured")
+    token = issue_action_token(
+        conn,
+        user_id=user_id,
+        purpose="verify_email",
+        email=str(account["email"]),
+        ttl_minutes=24 * 60,
+    )
+    enqueue_verification_email(
+        conn,
+        settings,
+        user_id=user_id,
+        username=str(account["username"]),
+        email=str(account["email"]),
+        token=token,
+    )
+    conn.commit()
+    return {"status": "sent"}
+
+
+@app.get("/api/admin/users")
+def admin_users(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    rows = conn.execute(
+        "SELECT id, username, role, created_at FROM users ORDER BY lower(username), id"
+    ).fetchall()
+    return {"items": [row_to_dict(row) for row in rows]}
+
+
+@app.put("/api/admin/users/{target_user_id}/password")
+def admin_reset_user_password(
+    target_user_id: int,
+    payload: AdminPasswordResetRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_admin(user)
+    row = conn.execute(
+        "SELECT id, username, role FROM users WHERE id = ?",
+        (target_user_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    now = utcnow()
+    conn.execute(
+        "UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?",
+        (hash_password(payload.password), target_user_id),
+    )
+    conn.execute(
+        "UPDATE user_api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+        (now, target_user_id),
+    )
+    conn.execute(
+        "UPDATE account_action_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+        (now, target_user_id),
+    )
+    conn.commit()
+    return {"status": "ok", "user": row_to_dict(row)}
 
 
 @app.get("/api/admin/iptv")
@@ -5248,7 +5707,7 @@ def upload_avatar(payload: AvatarUploadRequest, user: User, conn: Db) -> dict[st
     user_id = int(user["id"])
     ensure_user_settings(conn, user_id)
     mime_type, body = decode_avatar_upload(payload.data_url)
-    return serialize_user_settings(store_avatar(conn, user_id, mime_type, body))
+    return serialize_settings_for_user(conn, user_id, store_avatar(conn, user_id, mime_type, body))
 
 
 @app.delete("/api/settings/avatar")
@@ -5261,7 +5720,7 @@ def delete_avatar(user: User, conn: Db) -> dict[str, Any]:
     conn.execute("UPDATE user_settings SET avatar_path = NULL, updated_at = ? WHERE user_id = ?", (utcnow(), user_id))
     conn.commit()
     row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
-    return serialize_user_settings(row)
+    return serialize_settings_for_user(conn, user_id, row)
 
 
 @app.get("/api/users/{target_user_id}/avatar")
@@ -6117,7 +6576,7 @@ def playback_conversion_worker() -> None:
 
 
 def ensure_playback_conversion_workers() -> None:
-    desired = max(1, int(settings.playback_conversion_workers or 1))
+    desired = max(0, int(settings.playback_conversion_workers))
     with PLAYBACK_CONVERSION_WORKER_LOCK:
         PLAYBACK_CONVERSION_WORKERS[:] = [worker for worker in PLAYBACK_CONVERSION_WORKERS if worker.is_alive()]
         while len(PLAYBACK_CONVERSION_WORKERS) < desired:
@@ -6132,7 +6591,9 @@ def ensure_playback_conversion_workers() -> None:
 
 
 def preempt_background_conversion_for_playback(media_id: int) -> int | None:
-    desired = max(1, int(settings.playback_conversion_workers or 1))
+    desired = max(0, int(settings.playback_conversion_workers))
+    if desired == 0:
+        return None
     victim_id: int | None = None
     with PLAYBACK_CONVERSION_JOB_LOCK:
         target = PLAYBACK_CONVERSION_JOBS.get(int(media_id))
@@ -6218,10 +6679,12 @@ def queue_playback_conversion_rows(
             reason=item.get("playback_optimization_reason") or "",
             error="",
         )
-        PLAYBACK_CONVERSION_QUEUE.put((priority, next(PLAYBACK_CONVERSION_QUEUE_SEQUENCE), media_id, row, token))
+        if int(settings.playback_conversion_workers) > 0:
+            PLAYBACK_CONVERSION_QUEUE.put((priority, next(PLAYBACK_CONVERSION_QUEUE_SEQUENCE), media_id, row, token))
     if not queued_rows:
         return 0
-    ensure_playback_conversion_workers()
+    if int(settings.playback_conversion_workers) > 0:
+        ensure_playback_conversion_workers()
     if source == "playback":
         for row in queued_rows:
             preempt_background_conversion_for_playback(int(row["id"]))
@@ -8153,9 +8616,68 @@ def _worker_version_context(
     }
 
 
+@app.get("/api/workers/info")
+def worker_server_info(user: User) -> dict[str, Any]:
+    require_worker_token(user)
+    volume_id = ensure_volume_identity(settings.transcode_dir)
+    return {
+        "server_version": APP_VERSION,
+        "protocol_version": WORKER_PROTOCOL_VERSION,
+        "volume_id": volume_id,
+        "heartbeat_seconds": max(5, int(settings.worker_heartbeat_seconds)),
+    }
+
+
+@app.post("/api/workers/register")
+def register_worker(payload: WorkerRegistrationRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_worker_token(user)
+    require_worker_protocol(payload.protocol_version)
+    register_conversion_worker(
+        conn,
+        payload,
+        status="draining" if payload.draining else "idle",
+    )
+    return worker_server_info(user)
+
+
+@app.get("/api/admin/conversion-workers")
+def admin_conversion_workers(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=max(30, int(settings.worker_heartbeat_seconds) * 3)
+    )
+    items: list[dict[str, Any]] = []
+    for row in conn.execute("SELECT * FROM conversion_workers ORDER BY lower(display_name), worker_id").fetchall():
+        item = row_to_dict(row) or {}
+        try:
+            item["path_prefixes"] = json.loads(str(item.get("path_prefixes") or "[]"))
+        except json.JSONDecodeError:
+            item["path_prefixes"] = []
+        try:
+            last_seen = datetime.fromisoformat(str(item.get("last_seen_at") or ""))
+            online = last_seen >= cutoff
+        except ValueError:
+            online = False
+        item["online"] = online
+        if not online:
+            item["status"] = "offline"
+        items.append(item)
+    jobs = conn.execute(
+        """
+        SELECT media_id, worker_id, progress, lease_expires_at, finalizing_at, updated_at
+          FROM playback_conversion_jobs
+         WHERE status = 'running' AND worker_kind = 'remote'
+         ORDER BY updated_at DESC
+        """
+    ).fetchall()
+    return {"items": items, "active_jobs": rows_to_dicts(jobs)}
+
+
 @app.post("/api/workers/conversions/claim")
 def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -> dict[str, Any]:
     require_worker_token(user)
+    require_worker_protocol(payload.protocol_version)
+    register_conversion_worker(conn, payload, status="idle")
     expired = requeue_expired_jobs(conn)
     conn.commit()
     for stale in expired:
@@ -8166,8 +8688,10 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
         worker_kind="remote",
         worker_id=payload.worker_id,
         lease_seconds=settings.worker_lease_seconds,
+        eligible_path_prefixes=payload.path_prefixes,
     )
     if not claimed:
+        touch_conversion_worker(conn, payload.worker_id, status="idle")
         return {"job": None, "retry_after_seconds": 5}
     media_id = int(claimed["media_id"])
     row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
@@ -8207,6 +8731,7 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
         percent=0.0,
         error="",
     )
+    touch_conversion_worker(conn, payload.worker_id, status="working")
     return {
         "job": {
             "media_id": media_id,
@@ -8223,6 +8748,8 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
             "lease_expires_at": claimed["lease_expires_at"],
             "staging_id": claimed["staging_id"],
             "heartbeat_seconds": max(5, int(settings.worker_heartbeat_seconds)),
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "volume_id": ensure_volume_identity(settings.transcode_dir),
             "hls": {
                 "ffmpeg_threads": max(1, int(settings.playback_ffmpeg_threads)),
                 "x264_preset": settings.hls_x264_preset,
@@ -8271,6 +8798,7 @@ def heartbeat_worker_conversion(
         percent=payload.percent,
         error="",
     )
+    touch_conversion_worker(conn, payload.worker_id, status="working")
     return {"status": "ok", "cancel_requested": bool(job.get("cancel_requested"))}
 
 
@@ -8284,13 +8812,12 @@ def complete_worker_conversion(
     require_worker_token(user)
     if not re.fullmatch(r"[0-9a-f]{40}", payload.staging_id):
         raise HTTPException(status_code=400, detail="Invalid staging identifier")
-    job = heartbeat_job(
+    job = begin_finalization_job(
         conn,
         media_id,
         worker_id=payload.worker_id,
         lease_token=payload.lease_token,
-        lease_seconds=settings.worker_lease_seconds,
-        progress={"stage": "validating", "percent": 99.0},
+        finalization_seconds=max(15 * 60, int(settings.worker_lease_seconds) * 3),
     )
     if not job or job.get("staging_id") != payload.staging_id:
         raise HTTPException(status_code=409, detail="Conversion lease or staging identifier is no longer valid")
@@ -8326,6 +8853,7 @@ def complete_worker_conversion(
         (now, now, media_id),
     )
     conn.commit()
+    touch_conversion_worker(conn, payload.worker_id, status="idle")
     try:
         validation = hls.publish_staged_package(media_id, payload.version, staging_root)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -8386,6 +8914,35 @@ def complete_worker_conversion(
     return {"status": "ready", "version": payload.version, "validation": validation}
 
 
+@app.post("/api/workers/conversions/{media_id}/release")
+def release_worker_conversion(
+    media_id: int,
+    payload: WorkerReleaseRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, str]:
+    require_worker_token(user)
+    job = get_conversion_job(conn, media_id)
+    staging_id = str(job.get("staging_id") or "") if job else ""
+    if not release_conversion_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        reason=payload.reason,
+    ):
+        raise HTTPException(status_code=409, detail="Conversion lease is no longer valid")
+    remove_remote_staging_artifacts(settings.remote_processing_dir, staging_id)
+    now = utcnow()
+    conn.execute(
+        "UPDATE media SET hls_status = 'pending', hls_error = NULL, hls_updated_at = ?, updated_at = ? WHERE id = ?",
+        (now, now, media_id),
+    )
+    conn.commit()
+    touch_conversion_worker(conn, payload.worker_id, status="draining")
+    return {"status": "queued"}
+
+
 @app.post("/api/workers/conversions/{media_id}/fail")
 def fail_worker_conversion(
     media_id: int,
@@ -8430,6 +8987,12 @@ def fail_worker_conversion(
             detail="Remote HLS packaging failed.",
             error=payload.error,
         )
+    touch_conversion_worker(
+        conn,
+        payload.worker_id,
+        status="idle" if state == "queued" else "error",
+        last_error=None if state == "queued" else payload.error,
+    )
     return {"status": state}
 
 

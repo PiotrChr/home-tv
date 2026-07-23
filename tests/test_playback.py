@@ -387,6 +387,20 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
             "source": "scan",
         },
     )
+    stale_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/stale.mkv",
+            "title": "Stale",
+            "sort_title": "stale",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
     version = "v0123456789abcdef"
     conn.execute(
         """
@@ -397,6 +411,10 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
         """,
         (version, media_id, missing_id),
     )
+    conn.execute(
+        "UPDATE media SET hls_status = 'ready', hls_version = 'vffffffffffffffff' WHERE id = ?",
+        (stale_id,),
+    )
     conn.commit()
     transcode_dir = tmp_path / "transcodes"
     package = transcode_dir / str(media_id) / version
@@ -406,16 +424,24 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
         json.dumps({"version": version}) + "\n",
         encoding="utf-8",
     )
+    stale_package = transcode_dir / str(stale_id) / version
+    stale_package.mkdir(parents=True)
+    (stale_package / "master.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+    (transcode_dir / str(stale_id) / "current.json").write_text(
+        json.dumps({"version": version}) + "\n",
+        encoding="utf-8",
+    )
     manager = HlsManager(DummySettings(transcode_dir))
 
     reconciled = app_module.reconcile_published_playback_conversions(conn, manager)
     conn.commit()
 
-    assert reconciled == 1
-    rows = conn.execute("SELECT id, hls_status FROM media ORDER BY id").fetchall()
-    assert {row["id"]: row["hls_status"] for row in rows} == {
-        media_id: "ready",
-        missing_id: "pending",
+    assert reconciled == 2
+    rows = conn.execute("SELECT id, hls_status, hls_version FROM media ORDER BY id").fetchall()
+    assert {row["id"]: (row["hls_status"], row["hls_version"]) for row in rows} == {
+        media_id: ("ready", version),
+        missing_id: ("pending", version),
+        stale_id: ("ready", version),
     }
     conn.close()
 

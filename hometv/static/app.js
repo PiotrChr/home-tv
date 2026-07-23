@@ -1,6 +1,7 @@
 const state = {
   user: null,
   authMode: "login",
+  authResetToken: "",
   view: "dashboard",
   kind: "all",
   query: "",
@@ -45,6 +46,8 @@ const state = {
   searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
+  adminUsers: [],
+  conversionWorkers: [],
   iptvEnabled: false,
   iptvSettings: null,
   iptv: {
@@ -1383,6 +1386,25 @@ async function optimizePlaybackSeries(series, options = {}) {
 }
 
 async function boot() {
+  const authParams = new URLSearchParams(window.location.search);
+  const resetToken = authParams.get("token") || "";
+  if (authParams.get("reset-password") === "1" && resetToken) {
+    showAuth();
+    showPasswordReset(resetToken);
+    bindEvents();
+    icons();
+    return;
+  }
+  if (authParams.get("verify-email") === "1" && resetToken) {
+    try {
+      await api("/api/auth/verify-email", { method: "POST", body: JSON.stringify({ token: resetToken }) });
+      window.history.replaceState({}, "", window.location.pathname);
+      showToast("Email verified", "Password recovery and email notifications are now available.");
+    } catch (error) {
+      window.history.replaceState({}, "", window.location.pathname);
+      showToast("Email verification failed", error.message, 8000);
+    }
+  }
   try {
     state.user = await api("/api/me");
   } catch (error) {
@@ -1429,6 +1451,10 @@ function bindEvents() {
     event.preventDefault();
     await authenticate(state.authMode);
   });
+  el("forgot-password-open").addEventListener("click", showForgotPassword);
+  el("forgot-password-back").addEventListener("click", () => setAuthMode("login"));
+  el("forgot-password-form").addEventListener("submit", requestPasswordReset);
+  el("reset-password-form").addEventListener("submit", completePasswordReset);
   el("logout").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
     showAuth();
@@ -1634,11 +1660,15 @@ function bindEvents() {
   el("download-form").addEventListener("submit", createDownload);
   el("settings-show-activity").addEventListener("change", saveUserSettings);
   el("settings-show-taste").addEventListener("change", saveUserSettings);
+  el("settings-email-notifications").addEventListener("change", saveUserSettings);
+  el("settings-email-save").addEventListener("click", saveAccountEmail);
+  el("settings-email-resend").addEventListener("click", resendEmailVerification);
   el("settings-language").addEventListener("change", saveLanguageSetting);
   el("settings-avatar-upload").addEventListener("click", () => el("settings-avatar-input").click());
   el("settings-avatar-input").addEventListener("change", uploadSelectedAvatar);
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
   el("settings-save-taste").addEventListener("click", saveMovieTaste);
+  el("admin-password-form").addEventListener("submit", resetUserPassword);
   el("iptv-settings-enabled").addEventListener("change", () => saveIptvConfigField("enabled", el("iptv-settings-enabled").checked));
   el("iptv-settings-proxy").addEventListener("change", () => saveIptvConfigField("proxy_streams", el("iptv-settings-proxy").checked));
   el("iptv-settings-private").addEventListener("change", () => saveIptvConfigField("allow_private_hosts", el("iptv-settings-private").checked));
@@ -1692,9 +1722,16 @@ function bindPlaybackControlClickIsolation() {
 function setAuthMode(mode) {
   state.authMode = mode === "register" ? "register" : "login";
   const isRegister = state.authMode === "register";
+  state.authResetToken = "";
+  el("auth-form").classList.remove("hidden");
+  el("forgot-password-form").classList.add("hidden");
+  el("reset-password-form").classList.add("hidden");
+  document.querySelector(".auth-mode-switch")?.classList.remove("hidden");
   el("auth-title").textContent = isRegister ? "Create account" : "Sign in";
   el("auth-subtitle").textContent = isRegister ? "Open registration is enabled." : "Use your Home TV account.";
   el("password").autocomplete = isRegister ? "new-password" : "current-password";
+  el("auth-email-row").classList.toggle("hidden", !isRegister);
+  el("forgot-password-open").classList.toggle("hidden", isRegister);
   el("auth-submit").innerHTML = isRegister
     ? '<i data-lucide="user-plus"></i><span>Create account</span>'
     : '<i data-lucide="log-in"></i><span>Sign in</span>';
@@ -1704,6 +1741,75 @@ function setAuthMode(mode) {
   el("auth-register-tab").setAttribute("aria-selected", String(isRegister));
   el("auth-error").textContent = "";
   icons();
+}
+
+function showForgotPassword() {
+  state.authMode = "forgot";
+  el("auth-title").textContent = "Reset password";
+  el("auth-subtitle").textContent = "We will send a one-time link to your verified email address.";
+  el("auth-form").classList.add("hidden");
+  el("forgot-password-form").classList.remove("hidden");
+  el("reset-password-form").classList.add("hidden");
+  document.querySelector(".auth-mode-switch")?.classList.add("hidden");
+  el("forgot-password-status").textContent = "";
+  el("forgot-password-identifier").focus();
+}
+
+function showPasswordReset(token) {
+  state.authMode = "reset";
+  state.authResetToken = token;
+  el("auth-title").textContent = "Choose a new password";
+  el("auth-subtitle").textContent = "This reset link can be used once.";
+  el("auth-form").classList.add("hidden");
+  el("forgot-password-form").classList.add("hidden");
+  el("reset-password-form").classList.remove("hidden");
+  document.querySelector(".auth-mode-switch")?.classList.add("hidden");
+  el("reset-password-status").textContent = "";
+}
+
+async function requestPasswordReset(event) {
+  event.preventDefault();
+  const identifier = el("forgot-password-identifier").value.trim();
+  if (identifier.length < 2) return;
+  const button = event.submitter || event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    await api("/api/auth/forgot-password", { method: "POST", body: JSON.stringify({ identifier }) });
+    el("forgot-password-status").textContent = "If that account has a verified email, a reset link has been sent.";
+  } catch (error) {
+    el("forgot-password-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function completePasswordReset(event) {
+  event.preventDefault();
+  const password = el("reset-password-new").value;
+  const confirmation = el("reset-password-confirm").value;
+  if (password.length < 8) {
+    el("reset-password-status").textContent = "Password must be at least 8 characters.";
+    return;
+  }
+  if (password !== confirmation) {
+    el("reset-password-status").textContent = "Passwords do not match.";
+    return;
+  }
+  const button = event.submitter || event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    await api("/api/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify({ token: state.authResetToken, password }),
+    });
+    window.history.replaceState({}, "", window.location.pathname);
+    setAuthMode("login");
+    el("auth-error").textContent = "Password changed. Sign in with your new password.";
+  } catch (error) {
+    el("reset-password-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function validateAuthPayload(payload) {
@@ -1720,6 +1826,7 @@ async function authenticate(mode) {
     username: el("username").value.trim(),
     password: el("password").value,
   };
+  if (mode === "register") payload.email = el("auth-email").value.trim() || null;
   const validationError = validateAuthPayload(payload);
   if (validationError) {
     el("auth-error").textContent = validationError;
@@ -4095,13 +4202,17 @@ function profileActivityStatus(item) {
 
 async function loadSettings() {
   return withLoading("Loading settings", async () => {
-    const [settings, tokens, iptvSettings] = await Promise.all([
+    const [settings, tokens, iptvSettings, adminUsers, conversionWorkers] = await Promise.all([
       api("/api/settings"),
       api("/api/tokens"),
       isAdmin() ? api("/api/admin/iptv") : Promise.resolve(null),
+      isAdmin() ? api("/api/admin/users") : Promise.resolve({ items: [] }),
+      isAdmin() ? api("/api/admin/conversion-workers") : Promise.resolve({ items: [] }),
     ]);
     state.settings = settings;
     state.iptvSettings = iptvSettings;
+    state.adminUsers = adminUsers.items || [];
+    state.conversionWorkers = conversionWorkers.items || [];
     window.localStorage.setItem("home_tv_language", normalizeUiLanguage(settings.language));
     state.apiTokens = tokens.items || [];
     renderSettings();
@@ -4116,6 +4227,19 @@ function renderSettings() {
   el("settings-avatar-clear").disabled = !state.settings?.avatar_url;
   el("settings-show-activity").checked = Boolean(state.settings?.show_activity);
   el("settings-show-taste").checked = Boolean(state.settings?.show_taste);
+  el("settings-email").value = state.settings?.email || "";
+  el("settings-email-notifications").checked = Boolean(state.settings?.email_notifications_enabled);
+  el("settings-email-notifications").disabled =
+    !state.settings?.email_verified || !state.settings?.email_delivery_available;
+  el("settings-email-resend").classList.toggle(
+    "hidden",
+    !state.settings?.email || state.settings?.email_verified || !state.settings?.email_delivery_available,
+  );
+  el("settings-email-state").textContent = state.settings?.email_verified
+    ? "Verified for password recovery."
+    : state.settings?.email
+      ? "Verification required before password recovery is available."
+      : "Used for password recovery.";
   renderLanguageOptions();
   el("settings-ai-taste-row").classList.toggle("hidden", !state.settings?.ai_enabled);
   el("settings-movie-taste").value = state.settings?.movie_taste_description || "";
@@ -4125,10 +4249,84 @@ function renderSettings() {
   if (workerScopeOption) workerScopeOption.hidden = !isAdmin();
   if (!isAdmin() && el("api-token-scope")) el("api-token-scope").value = "api";
   renderBrandMark();
+  renderAdminPasswordReset();
+  renderConversionWorkers();
   renderIptvAdminSettings();
   renderMetadataCleanup();
   renderApiTokens();
   icons();
+}
+
+function renderConversionWorkers() {
+  const container = el("conversion-worker-list");
+  if (!container || !isAdmin()) return;
+  const workers = state.conversionWorkers || [];
+  container.innerHTML = workers.map((worker) => {
+    const status = worker.online ? worker.status || "idle" : "offline";
+    const details = [
+      status,
+      `v${worker.app_version || "unknown"}`,
+      `${Number(worker.active_jobs || 0)}/${Number(worker.concurrency || 1)} active`,
+      worker.last_seen_at ? `seen ${formatDateTime(worker.last_seen_at)}` : "never seen",
+    ].join(" · ");
+    return `
+      <article class="social-row">
+        <span class="social-icon"><i data-lucide="cpu"></i></span>
+        <span><strong>${escapeHtml(worker.display_name || worker.worker_id)}</strong><small>${escapeHtml(details)}</small></span>
+      </article>
+    `;
+  }).join("");
+  el("conversion-worker-empty").classList.toggle("hidden", workers.length > 0);
+}
+
+function renderAdminPasswordReset() {
+  const select = el("admin-password-user");
+  if (!select || !isAdmin()) return;
+  const selected = select.value;
+  select.innerHTML = state.adminUsers.map((user) => (
+    `<option value="${Number(user.id)}">${escapeHtml(user.username)} · ${escapeHtml(user.role)}</option>`
+  )).join("");
+  if (state.adminUsers.some((user) => String(user.id) === selected)) select.value = selected;
+  el("admin-password-submit").disabled = state.adminUsers.length === 0;
+}
+
+async function resetUserPassword(event) {
+  event.preventDefault();
+  if (!isAdmin()) return;
+  const userId = Number(el("admin-password-user").value);
+  const password = el("admin-password-new").value;
+  const confirmation = el("admin-password-confirm").value;
+  const status = el("admin-password-status");
+  if (!userId) {
+    status.textContent = "Choose a user.";
+    return;
+  }
+  if (password.length < 8) {
+    status.textContent = "Password must be at least 8 characters.";
+    return;
+  }
+  if (password !== confirmation) {
+    status.textContent = "Passwords do not match.";
+    return;
+  }
+  const button = el("admin-password-submit");
+  button.disabled = true;
+  status.textContent = "Resetting password...";
+  try {
+    const result = await api(`/api/admin/users/${userId}/password`, {
+      method: "PUT",
+      body: JSON.stringify({ password }),
+    });
+    el("admin-password-new").value = "";
+    el("admin-password-confirm").value = "";
+    status.textContent = `Password reset for ${result.user.username}.`;
+    showToast("Password reset", `${result.user.username} can now sign in with the new password.`);
+  } catch (error) {
+    status.textContent = error.message;
+    showToast("Password reset failed", error.message, 8000);
+  } finally {
+    button.disabled = state.adminUsers.length === 0;
+  }
 }
 
 function renderIptvAdminSettings() {
@@ -5517,9 +5715,12 @@ function metricLabel(value) {
 
 async function saveUserSettings(event) {
   const checkbox = event.target;
-  const field = checkbox.id === "settings-show-taste" ? "show_taste" : "show_activity";
-  const enabledText = field === "show_taste" ? "Taste sharing is on." : "Activity sharing is on.";
-  const disabledText = field === "show_taste" ? "Taste sharing is off." : "Activity sharing is off.";
+  const fields = {
+    "settings-show-taste": ["show_taste", "Taste sharing is on.", "Taste sharing is off."],
+    "settings-show-activity": ["show_activity", "Activity sharing is on.", "Activity sharing is off."],
+    "settings-email-notifications": ["email_notifications_enabled", "Email notifications are on.", "Email notifications are off."],
+  };
+  const [field, enabledText, disabledText] = fields[checkbox.id];
   checkbox.disabled = true;
   el("settings-status").textContent = t("Saving...");
   try {
@@ -5535,6 +5736,40 @@ async function saveUserSettings(event) {
     el("settings-status").textContent = error.message;
   } finally {
     checkbox.disabled = false;
+  }
+}
+
+async function saveAccountEmail() {
+  const input = el("settings-email");
+  const button = el("settings-email-save");
+  button.disabled = true;
+  el("settings-status").textContent = "Saving email...";
+  try {
+    state.settings = await api("/api/settings/email", {
+      method: "PUT",
+      body: JSON.stringify({ email: input.value.trim() || null }),
+    });
+    renderSettings();
+    el("settings-status").textContent = state.settings.email
+      ? "Saved. Check your inbox to verify the address."
+      : "Email removed.";
+  } catch (error) {
+    el("settings-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function resendEmailVerification() {
+  const button = el("settings-email-resend");
+  button.disabled = true;
+  try {
+    await api("/api/settings/email/resend", { method: "POST" });
+    el("settings-status").textContent = "Verification email sent.";
+  } catch (error) {
+    el("settings-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 

@@ -7,6 +7,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .worker_protocol import path_is_covered
+
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -77,6 +79,8 @@ def queue_job(
           lease_token_hash = NULL,
           lease_expires_at = NULL,
           staging_id = NULL,
+          finalizing_at = NULL,
+          finalize_expires_at = NULL,
           attempts = CASE
             WHEN playback_conversion_jobs.status IN ('ready', 'error') THEN 0
             ELSE playback_conversion_jobs.attempts
@@ -131,6 +135,8 @@ def requeue_expired_jobs(conn: sqlite3.Connection, *, now: str | None = None) ->
                lease_token_hash = NULL,
                lease_expires_at = NULL,
                staging_id = NULL,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
                progress = NULL,
                error = NULL,
                cancel_requested = 0,
@@ -176,6 +182,8 @@ def recover_running_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                lease_token_hash = NULL,
                lease_expires_at = NULL,
                staging_id = NULL,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
                progress = NULL,
                error = NULL,
                cancel_requested = 0,
@@ -194,6 +202,7 @@ def _claim(
     worker_kind: str,
     worker_id: str,
     lease_seconds: int,
+    eligible_path_prefixes: list[str] | None = None,
 ) -> dict[str, Any] | None:
     if conn.in_transaction:
         conn.commit()
@@ -205,16 +214,37 @@ def _claim(
         if media_id is not None:
             where += " AND media_id = ?"
             params = (int(media_id),)
-        row = conn.execute(
-            f"""
-            SELECT *
-              FROM playback_conversion_jobs
-             WHERE {where}
-             ORDER BY priority, created_at, media_id
-             LIMIT 1
-            """,
-            params,
-        ).fetchone()
+        if eligible_path_prefixes and media_id is None:
+            candidates = conn.execute(
+                f"""
+                SELECT job.*, media.path AS media_path
+                  FROM playback_conversion_jobs job
+                  JOIN media ON media.id = job.media_id
+                 WHERE {where}
+                 ORDER BY priority, created_at, media_id
+                 LIMIT 500
+                """,
+                params,
+            ).fetchall()
+            row = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if path_is_covered(str(candidate["media_path"]), eligible_path_prefixes)
+                ),
+                None,
+            )
+        else:
+            row = conn.execute(
+                f"""
+                SELECT *
+                  FROM playback_conversion_jobs
+                 WHERE {where}
+                 ORDER BY priority, created_at, media_id
+                 LIMIT 1
+                """,
+                params,
+            ).fetchone()
         if not row:
             conn.commit()
             return None
@@ -270,6 +300,7 @@ def claim_next_job(
     worker_kind: str,
     worker_id: str,
     lease_seconds: int,
+    eligible_path_prefixes: list[str] | None = None,
 ) -> dict[str, Any] | None:
     return _claim(
         conn,
@@ -277,6 +308,7 @@ def claim_next_job(
         worker_kind=worker_kind,
         worker_id=worker_id,
         lease_seconds=lease_seconds,
+        eligible_path_prefixes=eligible_path_prefixes,
     )
 
 
@@ -333,6 +365,47 @@ def heartbeat_job(
     return get_job(conn, media_id) if cursor.rowcount == 1 else None
 
 
+def begin_finalization_job(
+    conn: sqlite3.Connection,
+    media_id: int,
+    *,
+    worker_id: str,
+    lease_token: str,
+    finalization_seconds: int = 15 * 60,
+) -> dict[str, Any] | None:
+    now = utcnow()
+    expires = lease_expiry(max(300, int(finalization_seconds)))
+    cursor = conn.execute(
+        """
+        UPDATE playback_conversion_jobs
+           SET finalizing_at = ?,
+               finalize_expires_at = ?,
+               lease_expires_at = ?,
+               progress = ?,
+               updated_at = ?
+         WHERE media_id = ?
+           AND status = 'running'
+           AND worker_kind = 'remote'
+           AND worker_id = ?
+           AND lease_token_hash = ?
+           AND lease_expires_at > ?
+        """,
+        (
+            now,
+            expires,
+            expires,
+            json.dumps({"stage": "validating", "percent": 99.0}, separators=(",", ":")),
+            now,
+            int(media_id),
+            worker_id,
+            lease_token_hash(lease_token),
+            now,
+        ),
+    )
+    conn.commit()
+    return get_job(conn, media_id) if cursor.rowcount == 1 else None
+
+
 def complete_job(
     conn: sqlite3.Connection,
     media_id: int,
@@ -353,6 +426,8 @@ def complete_job(
                error = NULL,
                cancel_requested = 0,
                completed_at = ?,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
                updated_at = ?
          WHERE media_id = ?
            AND status = 'running'
@@ -411,6 +486,8 @@ def fail_job(
                error = ?,
                cancel_requested = 0,
                completed_at = CASE WHEN ? = 'error' THEN ? ELSE NULL END,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
                updated_at = ?
          WHERE media_id = ?
         """,
@@ -418,3 +495,39 @@ def fail_job(
     )
     conn.commit()
     return status
+
+
+def release_job(
+    conn: sqlite3.Connection,
+    media_id: int,
+    *,
+    worker_id: str,
+    lease_token: str,
+    reason: str,
+) -> bool:
+    now = utcnow()
+    cursor = conn.execute(
+        """
+        UPDATE playback_conversion_jobs
+           SET status = 'queued',
+               worker_kind = NULL,
+               worker_id = NULL,
+               lease_token_hash = NULL,
+               lease_expires_at = NULL,
+               staging_id = NULL,
+               attempts = MAX(0, attempts - 1),
+               progress = NULL,
+               error = ?,
+               cancel_requested = 0,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
+               updated_at = ?
+         WHERE media_id = ?
+           AND status = 'running'
+           AND worker_id = ?
+           AND lease_token_hash = ?
+        """,
+        (reason[:4000], now, int(media_id), worker_id, lease_token_hash(lease_token)),
+    )
+    conn.commit()
+    return cursor.rowcount == 1

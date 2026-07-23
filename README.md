@@ -71,6 +71,45 @@ make run
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
 
+## Account recovery and email notifications
+
+Home TV can send email through Resend's HTTPS API or an authenticated SMTP
+server. Password-reset and address-verification links are one-time, expiring
+tokens; reset requests do not reveal whether an account exists. Successful
+password changes revoke that user's sessions and API/worker tokens. Delivery
+uses a SQLite-backed outbox, so queued messages survive restarts and transient
+provider failures.
+
+For a public deployment, use a transactional provider and a sender on a domain
+you control. Resend is the simplest setup:
+
+```dotenv
+HOME_TV_PUBLIC_URL=https://hometv.example.com
+HOME_TV_MAIL_PROVIDER=resend
+HOME_TV_MAIL_FROM='HomeTV <notifications@example.com>'
+RESEND_API_KEY=re_...
+```
+
+For a small private installation, Gmail SMTP also works with an app-specific
+password. A separate Gmail account is optional, but preferable to using a
+personal mailbox because it isolates credentials and sending history:
+
+```dotenv
+HOME_TV_PUBLIC_URL=https://hometv.example.com
+HOME_TV_MAIL_PROVIDER=smtp
+HOME_TV_MAIL_FROM='HomeTV <home-tv-automation@gmail.com>'
+HOME_TV_SMTP_HOST=smtp.gmail.com
+HOME_TV_SMTP_PORT=587
+HOME_TV_SMTP_USERNAME=home-tv-automation@gmail.com
+HOME_TV_SMTP_PASSWORD=app-specific-password
+HOME_TV_SMTP_STARTTLS=true
+HOME_TV_SMTP_SSL=false
+```
+
+Do not commit provider keys or SMTP passwords. After deployment, add and verify
+an address in Settings, then enable notification email. `console` is available
+as a development-only provider; it records delivery without sending mail.
+
 ## Live TV and IPTV
 
 Live TV is off by default. An administrator can enable it in **Settings → Live
@@ -137,7 +176,9 @@ On the server, sign in as an admin and create a **Conversion worker** token in
 Settings → API access. On the Mac, mount the fast share at `/Volumes/fast`
 (`Movies`, `TV`, `Music`, and `home-tv` beneath it) and the bulk share at
 `/Volumes/bulk1` (`downloads` and the bulk-backed `home-tv/transcodes` beneath
-it), then run from this checkout:
+it). To use only remote workers on the server, set
+`HOME_TV_PLAYBACK_CONVERSION_WORKERS=0`; jobs remain durably queued for remote
+claims. For an interactive smoke test, run from this checkout:
 
 ```bash
 export HOME_TV_WORKER_TOKEN='htw_copy-the-token-here'
@@ -149,11 +190,33 @@ python -m hometv.worker \
 The Mac defaults match those mount points. Use repeated
 `--map /server/prefix=/local/path` options for different mounts and
 `--publish-root` for a different shared transcode directory. Add `--insecure`
-only when the Home TV TLS certificate is not trusted by the Mac. `--once` is
-useful for a one-job smoke test. `SIGINT` and `SIGTERM` drain the worker: active
+only for a temporary diagnostic; production should use a trusted certificate or
+`HOME_TV_WORKER_CA_FILE`. `--once` is useful for a one-job smoke test. `SIGINT`
+and `SIGTERM` drain the worker: active
 leases finish packaging and publication, while no new jobs are claimed. The
 worker never opens or modifies
 `home-tv.sqlite` and never writes `current.json`.
+
+For a persistent macOS worker, install the versioned CLI in an isolated virtual
+environment and manage it with launchd:
+
+```bash
+export HOME_TV_WORKER_TOKEN='htw_copy-the-token-here'
+make worker-install
+# Edit ~/.config/home-tv/worker.env for server URL, mounts, concurrency, and disks.
+make worker-doctor
+make worker-restart
+make worker-status
+```
+
+`make worker-up`, `worker-down`, `worker-logs`, and `worker-uninstall` provide
+the remaining lifecycle operations. The installer keeps the token and stable
+worker identity in mode-restricted files under `~/.config/home-tv`; uninstall
+preserves them unless the uninstall script is called with `--purge`. Before
+claiming work, the worker validates FFmpeg/FFprobe, server protocol, every path
+mapping, scratch free space, TLS, credentials, and the shared publication
+volume identity. Registered workers, versions, capabilities, last contact, and
+active jobs are visible to admins in Settings → Conversion workers.
 
 Set `HOME_TV_TRANSCODE_DIR` on the server when immutable HLS packages should
 live on a different volume from the database and artwork. Remote workers must
@@ -263,6 +326,11 @@ metadata/artwork.
 ## Useful environment
 
 - `HOME_TV_SECRET_KEY`: required in production.
+- `HOME_TV_PUBLIC_URL`: externally reachable HTTPS origin used in action links.
+- `HOME_TV_MAIL_PROVIDER`: `resend`, `smtp`, `console`, or `disabled` (default).
+  Resend requires `HOME_TV_MAIL_FROM` and `RESEND_API_KEY`; SMTP requires
+  `HOME_TV_MAIL_FROM`, `HOME_TV_SMTP_HOST`, `HOME_TV_SMTP_PORT`,
+  `HOME_TV_SMTP_USERNAME`, and `HOME_TV_SMTP_PASSWORD`.
 - `HOME_TV_ADMIN_USERS`: optional comma-separated usernames that should be
   promoted to admin on startup/login/registration. The first registered user is
   still admin by default. Direct imports, metadata cleanup, metrics, feedback
@@ -277,7 +345,8 @@ metadata/artwork.
 - `HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS`: queue missing or stale HLS packages
   after scans and recover unfinished work at startup; defaults to `true`.
 - `HOME_TV_PLAYBACK_CONVERSION_WORKERS`: concurrent title packages; defaults to
-  `1` to avoid saturating a small server.
+  `1` to avoid saturating a small server. Set it to `0` for remote-only
+  processing without starting local conversion threads.
 - `HOME_TV_PLAYBACK_FFMPEG_THREADS`: FFmpeg threads per video encode; defaults to
   up to `4` host cores.
 - `HOME_TV_WORKER_LEASE_SECONDS`, `HOME_TV_WORKER_HEARTBEAT_SECONDS`: remote
