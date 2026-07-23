@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+INSTALL_DIR="${HOME_TV_WORKER_INSTALL_DIR:-$HOME/Library/Application Support/HomeTV Worker}"
+CONFIG_DIR="${HOME_TV_WORKER_CONFIG_DIR:-$HOME/.config/home-tv}"
+CONFIG_FILE="${HOME_TV_WORKER_CONFIG_FILE:-$CONFIG_DIR/worker.env}"
+TOKEN_FILE="${HOME_TV_WORKER_TOKEN_FILE:-$CONFIG_DIR/worker-token}"
+
+if [ ! -r "$CONFIG_FILE" ]; then
+  echo "Worker configuration is not readable: $CONFIG_FILE" >&2
+  exit 2
+fi
+if [ ! -r "$TOKEN_FILE" ]; then
+  echo "Worker token is not readable: $TOKEN_FILE" >&2
+  exit 2
+fi
+
+set -a
+# This is a user-owned, mode-0600 shell environment file created by the installer.
+. "$CONFIG_FILE"
+set +a
+
+exec "$INSTALL_DIR/venv/bin/home-tv-worker" \
+  --token-file "$TOKEN_FILE" \
+  --worker-id-file "$CONFIG_DIR/worker-id"

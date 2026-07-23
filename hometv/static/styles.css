@@ -215,9 +215,31 @@ label {
   background: #1e332a;
 }
 
-#auth-form {
+#auth-form,
+#forgot-password-form,
+#reset-password-form {
   display: grid;
   gap: 16px;
+}
+
+.link-button {
+  min-height: 0;
+  padding: 2px;
+  border: 0;
+  color: var(--accent);
+  background: transparent;
+  justify-self: start;
+}
+
+.settings-email-block {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-email-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .error {
@@ -2089,6 +2111,28 @@ nav {
 .settings-panel {
   min-width: 0;
   max-width: none;
+}
+
+.admin-password-form {
+  display: grid;
+  gap: 10px;
+}
+
+.admin-password-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.admin-password-form input,
+.admin-password-form select {
+  min-height: 44px;
+}
+
+.admin-password-form button {
+  justify-self: start;
 }
 
 .iptv-settings-panel {

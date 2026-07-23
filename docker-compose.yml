@@ -13,6 +13,16 @@ services:
       HOME_TV_SUBTITLES_DIR: "/subtitles"
       HOME_TV_PROBE_ON_SCAN: "true"
       HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS: "true"
+      HOME_TV_PUBLIC_URL: "${HOME_TV_PUBLIC_URL:-http://localhost:8099}"
+      HOME_TV_MAIL_PROVIDER: "${HOME_TV_MAIL_PROVIDER:-disabled}"
+      HOME_TV_MAIL_FROM: "${HOME_TV_MAIL_FROM:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      HOME_TV_SMTP_HOST: "${HOME_TV_SMTP_HOST:-smtp.gmail.com}"
+      HOME_TV_SMTP_PORT: "${HOME_TV_SMTP_PORT:-587}"
+      HOME_TV_SMTP_USERNAME: "${HOME_TV_SMTP_USERNAME:-}"
+      HOME_TV_SMTP_PASSWORD: "${HOME_TV_SMTP_PASSWORD:-}"
+      HOME_TV_SMTP_STARTTLS: "${HOME_TV_SMTP_STARTTLS:-true}"
+      HOME_TV_SMTP_SSL: "${HOME_TV_SMTP_SSL:-false}"
     volumes:
       - ./data:/data
       - ./sample/movies:/data/movies:ro

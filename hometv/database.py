@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
+  email TEXT,
+  email_verified_at TEXT,
+  session_version INTEGER NOT NULL DEFAULT 0,
   role TEXT NOT NULL DEFAULT 'user',
   created_at TEXT NOT NULL
 );
@@ -29,6 +32,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
   avatar_path TEXT,
   movie_taste_description TEXT,
   music_taste_description TEXT,
+  email_notifications_enabled INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -179,6 +183,8 @@ CREATE TABLE IF NOT EXISTS playback_conversion_jobs (
   updated_at TEXT NOT NULL,
   started_at TEXT,
   completed_at TEXT,
+  finalizing_at TEXT,
+  finalize_expires_at TEXT,
   CHECK (status IN ('queued', 'running', 'ready', 'error'))
 );
 
@@ -187,6 +193,27 @@ CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_claim
 
 CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_lease
   ON playback_conversion_jobs(status, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS conversion_workers (
+  worker_id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  protocol_version TEXT NOT NULL,
+  app_version TEXT NOT NULL,
+  ffmpeg_version TEXT,
+  ffprobe_version TEXT,
+  path_prefixes TEXT NOT NULL,
+  concurrency INTEGER NOT NULL DEFAULT 1,
+  ffmpeg_threads INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'idle',
+  active_jobs INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  CHECK (status IN ('idle', 'working', 'draining', 'offline', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversion_workers_seen
+  ON conversion_workers(last_seen_at DESC);
 
 CREATE TABLE IF NOT EXISTS user_media_progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -232,6 +259,56 @@ CREATE TABLE IF NOT EXISTS user_notifications (
 
 CREATE INDEX IF NOT EXISTS idx_user_notifications_user_recent
   ON user_notifications(user_id, read_at, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS account_action_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  email TEXT,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL,
+  CHECK (purpose IN ('verify_email', 'password_reset'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_account_action_tokens_user
+  ON account_action_tokens(user_id, purpose, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS auth_request_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_type TEXT NOT NULL,
+  identifier_hash TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_request_log_recent
+  ON auth_request_log(request_type, created_at);
+
+CREATE TABLE IF NOT EXISTS email_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  text_body TEXT NOT NULL,
+  html_body TEXT,
+  dedupe_key TEXT UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  provider_id TEXT,
+  last_error TEXT,
+  locked_at TEXT,
+  sent_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (status IN ('pending', 'sending', 'sent', 'failed'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_outbox_delivery
+  ON email_outbox(status, next_attempt_at, created_at);
 
 CREATE TABLE IF NOT EXISTS user_feedback (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -514,6 +591,7 @@ USER_SETTINGS_COLUMN_DEFINITIONS = {
     "avatar_path": "TEXT",
     "movie_taste_description": "TEXT",
     "music_taste_description": "TEXT",
+    "email_notifications_enabled": "INTEGER NOT NULL DEFAULT 0",
 }
 
 USER_MEDIA_PROGRESS_COLUMN_DEFINITIONS = {
@@ -527,6 +605,17 @@ USER_LIST_COLUMN_DEFINITIONS = {
 
 USER_API_TOKEN_COLUMN_DEFINITIONS = {
     "scope": "TEXT NOT NULL DEFAULT 'api'",
+}
+
+USER_COLUMN_DEFINITIONS = {
+    "email": "TEXT",
+    "email_verified_at": "TEXT",
+    "session_version": "INTEGER NOT NULL DEFAULT 0",
+}
+
+PLAYBACK_CONVERSION_JOB_COLUMN_DEFINITIONS = {
+    "finalizing_at": "TEXT",
+    "finalize_expires_at": "TEXT",
 }
 
 
@@ -797,6 +886,8 @@ def init_db(settings: Settings) -> None:
     settings.ensure_dirs()
     with connect(settings.db_path) as conn:
         conn.executescript(SCHEMA)
+        ensure_user_columns(conn)
+        ensure_playback_conversion_job_columns(conn)
         ensure_media_columns(conn)
         ensure_album_schema(conn)
         ensure_catalog_indexes(conn)
@@ -807,6 +898,26 @@ def init_db(settings: Settings) -> None:
         ensure_user_settings_columns(conn)
         ensure_user_media_progress_columns(conn)
         ensure_user_list_columns(conn)
+
+
+def ensure_user_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    for column, definition in USER_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique "
+        "ON users(lower(email)) WHERE email IS NOT NULL AND email != ''"
+    )
+
+
+def ensure_playback_conversion_job_columns(conn: sqlite3.Connection) -> None:
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(playback_conversion_jobs)").fetchall()
+    }
+    for column, definition in PLAYBACK_CONVERSION_JOB_COLUMN_DEFINITIONS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE playback_conversion_jobs ADD COLUMN {column} {definition}")
 
 
 def ensure_media_columns(conn: sqlite3.Connection) -> None:

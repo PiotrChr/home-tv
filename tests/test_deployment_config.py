@@ -1,3 +1,5 @@
+import plistlib
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -17,6 +19,46 @@ def test_standalone_nomad_template_keeps_transcodes_on_dedicated_volume() -> Non
     assert 'HOME_TV_TRANSCODE_DIR           = "/transcodes"' in template
     assert '${HOME_TV_VOLUME_TRANSCODES:=home_tv_transcodes}' in renderer
     assert 'export HOME_TV_VOLUME_TRANSCODES' in renderer
+
+
+def test_email_configuration_is_wired_into_deployment_templates() -> None:
+    template = (ROOT / "deploy/nomad/home-tv.nomad.hcl.tpl").read_text()
+    renderer = (ROOT / "scripts/render_nomad.sh").read_text()
+    compose = (ROOT / "docker-compose.yml").read_text()
+
+    for name in (
+        "HOME_TV_PUBLIC_URL",
+        "HOME_TV_MAIL_PROVIDER",
+        "HOME_TV_MAIL_FROM",
+        "RESEND_API_KEY",
+        "HOME_TV_SMTP_USERNAME",
+        "HOME_TV_SMTP_PASSWORD",
+    ):
+        assert name in template
+        assert f"export {name}" in renderer
+        assert name in compose
+
+
+def test_macos_worker_distribution_has_valid_lifecycle_assets() -> None:
+    plist_path = ROOT / "deploy/worker/macos/com.hometv.conversion-worker.plist.tpl"
+    plist = plistlib.loads(plist_path.read_bytes())
+    makefile = (ROOT / "Makefile").read_text()
+
+    assert plist["Label"] == "com.hometv.conversion-worker"
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] is True
+    assert plist["ExitTimeOut"] >= 300
+    for target in ("worker-install", "worker-up", "worker-down", "worker-restart", "worker-doctor"):
+        assert target in makefile
+    for path in (
+        ROOT / "scripts/home-tv-worker-run",
+        ROOT / "scripts/install_worker_macos.sh",
+        ROOT / "scripts/worker_ctl_macos.sh",
+        ROOT / "scripts/uninstall_worker_macos.sh",
+        ROOT / "deploy/worker/worker.env.example",
+        ROOT / ".env.example",
+    ):
+        subprocess.run(["bash", "-n", str(path)], check=True)
 
 
 def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:

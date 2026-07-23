@@ -5,6 +5,7 @@ import shutil
 import signal
 import sqlite3
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,13 @@ from hometv import app as app_module
 from hometv import worker as worker_module
 from hometv.config import Settings
 from hometv.conversion_jobs import (
+    begin_finalization_job,
     claim_next_job,
     fail_job,
     get_job,
     heartbeat_job,
     queue_job,
+    release_job,
     requeue_expired_jobs,
 )
 from hometv.database import SCHEMA
@@ -34,7 +37,9 @@ from hometv.worker import (
     map_server_path,
     parse_path_mapping,
     resolve_mapped_file,
+    load_worker_id,
 )
+from hometv.worker_protocol import WORKER_PROTOCOL_VERSION, ensure_volume_identity
 from tests.playback_harness import make_problem_video
 
 
@@ -528,6 +533,114 @@ def test_retryable_failure_stops_after_the_attempt_limit(tmp_path: Path) -> None
     conn.close()
 
 
+def test_capability_filtered_claim_and_graceful_release_do_not_consume_attempt(tmp_path: Path) -> None:
+    conn = memory_db()
+    first_root = tmp_path / "movies"
+    second_root = tmp_path / "downloads"
+    first_root.mkdir()
+    second_root.mkdir()
+    first_path = first_root / "first.mkv"
+    second_path = second_root / "second.mkv"
+    first_path.write_bytes(b"media")
+    second_path.write_bytes(b"media")
+    first_id = add_media(conn, first_path)
+    second_id = add_media(conn, second_path)
+    queue_job(conn, first_id, priority=5, source="manual")
+    queue_job(conn, second_id, priority=5, source="manual")
+    conn.commit()
+
+    claimed = claim_next_job(
+        conn,
+        worker_kind="remote",
+        worker_id="download-worker",
+        lease_seconds=120,
+        eligible_path_prefixes=[str(second_root)],
+    )
+
+    assert claimed and claimed["media_id"] == second_id
+    assert release_job(
+        conn,
+        second_id,
+        worker_id="download-worker",
+        lease_token=claimed["lease_token"],
+        reason="draining",
+    )
+    released = get_job(conn, second_id)
+    assert released["status"] == "queued"
+    assert released["attempts"] == 0
+    conn.close()
+
+
+def test_finalization_extends_lease_and_protects_job_from_reaper(tmp_path: Path) -> None:
+    conn = memory_db()
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"media")
+    media_id = add_media(conn, source)
+    queue_job(conn, media_id, priority=5, source="manual")
+    conn.commit()
+    claimed = claim_next_job(conn, worker_kind="remote", worker_id="mac", lease_seconds=30)
+    assert claimed
+    original_expiry = datetime.fromisoformat(str(claimed["lease_expires_at"]))
+
+    finalizing = begin_finalization_job(
+        conn,
+        media_id,
+        worker_id="mac",
+        lease_token=claimed["lease_token"],
+        finalization_seconds=900,
+    )
+
+    assert finalizing and finalizing["finalizing_at"]
+    assert finalizing["finalize_expires_at"] == finalizing["lease_expires_at"]
+    assert datetime.fromisoformat(str(finalizing["lease_expires_at"])) > original_expiry
+    assert requeue_expired_jobs(
+        conn,
+        now=(original_expiry + timedelta(seconds=1)).isoformat(),
+    ) == []
+    conn.close()
+
+
+def test_publication_volume_identity_and_worker_identity_are_stable(tmp_path: Path) -> None:
+    publish_root = tmp_path / "transcodes"
+    volume_id = ensure_volume_identity(publish_root)
+    assert ensure_volume_identity(publish_root) == volume_id
+
+    worker = object.__new__(RemoteConversionWorker)
+    worker.publish_root = publish_root
+    worker.expected_volume_id = volume_id
+    worker._validate_publication_volume()
+    worker.expected_volume_id = "different-volume"
+    with pytest.raises(RuntimeError, match="identity does not match"):
+        worker._validate_publication_volume()
+
+    identity_file = tmp_path / "config" / "worker-id"
+    worker_id = load_worker_id(None, identity_file)
+    assert load_worker_id(None, identity_file) == worker_id
+    assert identity_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_server_can_queue_for_remote_workers_without_starting_local_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    conn = memory_db()
+    source = tmp_path / "remote-only.mkv"
+    source.write_bytes(b"media")
+    media_id = add_media(conn, source)
+    remote_only = Settings(data_dir=tmp_path / "data", playback_conversion_workers=0)
+    monkeypatch.setattr(app_module, "settings", remote_only)
+    app_module.PLAYBACK_CONVERSION_WORKERS.clear()
+    app_module.PLAYBACK_CONVERSION_JOBS.clear()
+    app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS.clear()
+    app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES.clear()
+    row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+
+    assert app_module.queue_playback_conversion_rows([row], source="manual", conn=conn) == 1
+    assert get_job(conn, media_id)["status"] == "queued"
+    assert app_module.PLAYBACK_CONVERSION_WORKERS == []
+    assert app_module.PLAYBACK_CONVERSION_QUEUE.empty()
+    conn.close()
+
+
 def test_worker_path_mapping_and_canonical_plan_are_mount_independent(tmp_path: Path) -> None:
     mapping = parse_path_mapping(f"/downloads={tmp_path}")
     local_source = map_server_path("/downloads/show/episode.mkv", [mapping])
@@ -747,14 +860,42 @@ def test_worker_token_is_scoped_and_completed_package_is_published(
         headers = {"Authorization": f"Bearer {token}"}
         assert worker.get("/api/me", headers=headers).status_code == 403
 
+        incompatible = worker.post(
+            "/api/workers/conversions/claim",
+            headers=headers,
+            json={
+                "worker_id": "old-mac",
+                "protocol_version": "unsupported",
+                "app_version": "old",
+                "path_prefixes": ["/"],
+                "concurrency": 1,
+                "ffmpeg_threads": 1,
+            },
+        )
+        assert incompatible.status_code == 409
+
         claim = worker.post(
             "/api/workers/conversions/claim",
             headers=headers,
-            json={"worker_id": "test-mac"},
+            json={
+                "worker_id": "test-mac",
+                "protocol_version": WORKER_PROTOCOL_VERSION,
+                "app_version": "test",
+                "path_prefixes": ["/"],
+                "concurrency": 1,
+                "ffmpeg_threads": 1,
+            },
         )
         assert claim.status_code == 200
         job = claim.json()["job"]
         assert job["media_id"] == media_id
+        registry = browser.get("/api/admin/conversion-workers")
+        assert registry.status_code == 200
+        registered = registry.json()["items"]
+        assert len(registered) == 1
+        assert registered[0]["worker_id"] == "test-mac"
+        assert registered[0]["protocol_version"] == WORKER_PROTOCOL_VERSION
+        assert registered[0]["online"] is True
         claimed_media = conn.execute(
             "SELECT hls_status, hls_error FROM media WHERE id = ?", (media_id,)
         ).fetchone()

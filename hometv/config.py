@@ -81,6 +81,18 @@ class Settings:
     ai_api_key: str = os.getenv("AI_API_KEY", "")
     ai_api_model: str = os.getenv("AI_API_MODEL", "")
     ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
+    public_url: str = os.getenv("HOME_TV_PUBLIC_URL", "").rstrip("/")
+    mail_provider: str = os.getenv("HOME_TV_MAIL_PROVIDER", "disabled").strip().lower()
+    mail_from: str = os.getenv("HOME_TV_MAIL_FROM", "")
+    resend_api_key: str = os.getenv("RESEND_API_KEY", "")
+    smtp_host: str = os.getenv("HOME_TV_SMTP_HOST", "smtp.gmail.com")
+    smtp_port: int = _int_env("HOME_TV_SMTP_PORT", 587)
+    smtp_username: str = os.getenv("HOME_TV_SMTP_USERNAME", "")
+    smtp_password: str = os.getenv("HOME_TV_SMTP_PASSWORD", "")
+    smtp_starttls: bool = _bool_env("HOME_TV_SMTP_STARTTLS", True)
+    smtp_ssl: bool = _bool_env("HOME_TV_SMTP_SSL", False)
+    mail_poll_seconds: int = _int_env("HOME_TV_MAIL_POLL_SECONDS", 5)
+    mail_max_attempts: int = _int_env("HOME_TV_MAIL_MAX_ATTEMPTS", 6)
     playback_conversion_workers: int = _int_env("HOME_TV_PLAYBACK_CONVERSION_WORKERS", 1)
     playback_ffmpeg_threads: int = _int_env("HOME_TV_PLAYBACK_FFMPEG_THREADS", _default_ffmpeg_threads())
     auto_queue_playback_conversions: bool = _bool_env("HOME_TV_AUTO_QUEUE_PLAYBACK_CONVERSIONS", True)
@@ -142,6 +154,16 @@ class Settings:
     @property
     def ai_enabled(self) -> bool:
         return bool(self.ai_api_url.strip() and self.ai_api_key.strip() and self.ai_api_model.strip())
+
+    @property
+    def mail_enabled(self) -> bool:
+        if not self.public_url or not self.mail_from.strip():
+            return False
+        if self.mail_provider == "resend":
+            return bool(self.resend_api_key.strip())
+        if self.mail_provider == "smtp":
+            return bool(self.smtp_host.strip() and self.smtp_username.strip() and self.smtp_password.strip())
+        return self.mail_provider == "console"
 
     def ensure_dirs(self) -> None:
         for path in [

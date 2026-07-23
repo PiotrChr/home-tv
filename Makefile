@@ -1,4 +1,4 @@
-.PHONY: test playback-e2e run build push render-nomad deploy-nomad remote-build nas-deploy deploy
+.PHONY: test playback-e2e run build push render-nomad deploy-nomad remote-build nas-deploy deploy worker-install worker-up worker-down worker-restart worker-status worker-logs worker-doctor worker-uninstall
 
 NAS_SERVER_DIR ?= ../nas-server
 NAS_ENV_FILE ?= $(NAS_SERVER_DIR)/.env
@@ -61,3 +61,12 @@ nas-deploy:
 	@$(MAKE) -C "$(NAS_SERVER_DIR)" run-home-tv
 
 deploy: nas-deploy
+
+worker-install:
+	@scripts/install_worker_macos.sh
+
+worker-up worker-down worker-restart worker-status worker-logs worker-doctor:
+	@scripts/worker_ctl_macos.sh "$(patsubst worker-%,%,$@)"
+
+worker-uninstall:
+	@scripts/uninstall_worker_macos.sh

@@ -5,10 +5,12 @@ import copy
 import json
 import os
 import re
+import ssl
 import shutil
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,7 +23,9 @@ from typing import Any
 import httpx
 
 from .config import Settings
+from . import __version__ as APP_VERSION
 from .transcode import HlsManager
+from .worker_protocol import WORKER_PROTOCOL_VERSION, read_volume_identity
 
 
 class LeaseLost(RuntimeError):
@@ -37,20 +41,49 @@ REMOTE_STAGING_ID = re.compile(r"[0-9a-f]{40}")
 
 
 class DrainSignalHandler:
-    def __init__(self, stop: threading.Event) -> None:
+    def __init__(
+        self,
+        stop: threading.Event,
+        *,
+        force: threading.Event | None = None,
+        on_force: Any = None,
+        drain_timeout: float = 0,
+    ) -> None:
         self.stop = stop
+        self.force = force
+        self.on_force = on_force
+        self.drain_timeout = max(0.0, float(drain_timeout))
         self.received_signal: int | None = None
+        self.timer: threading.Timer | None = None
 
     def __call__(self, signum: int, _frame: Any) -> None:
         if self.received_signal is None:
             self.received_signal = signum
-        self.stop.set()
+            self.stop.set()
+            if self.drain_timeout and self.on_force:
+                self.timer = threading.Timer(self.drain_timeout, self.on_force)
+                self.timer.daemon = True
+                self.timer.start()
+            return
+        if self.force:
+            self.force.set()
+        if self.on_force:
+            self.on_force()
 
 
 def install_drain_signal_handlers(
     stop: threading.Event,
+    *,
+    force: threading.Event | None = None,
+    on_force: Any = None,
+    drain_timeout: float = 0,
 ) -> tuple[DrainSignalHandler, dict[signal.Signals, Any]]:
-    handler = DrainSignalHandler(stop)
+    handler = DrainSignalHandler(
+        stop,
+        force=force,
+        on_force=on_force,
+        drain_timeout=drain_timeout,
+    )
     previous: dict[signal.Signals, Any] = {}
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous[signum] = signal.signal(signum, handler)
@@ -91,6 +124,13 @@ def default_path_mappings() -> list[tuple[str, Path]]:
         ("/downloads", Path("/Volumes/bulk1/downloads")),
         ("/subtitles", Path("/Volumes/fast/home-tv/subtitles")),
     ]
+
+
+def environment_path_mappings() -> list[tuple[str, Path]]:
+    raw = os.getenv("HOME_TV_WORKER_MAPS", "").strip()
+    if not raw:
+        return []
+    return [parse_path_mapping(value) for value in raw.split(";") if value.strip()]
 
 
 def _identity_values(identity: dict[str, Any] | None) -> tuple[int, int] | None:
@@ -251,6 +291,50 @@ def canonicalize_probe(probe: dict[str, Any], server_source: str) -> dict[str, A
     return canonical
 
 
+def media_tool_version(tool: str) -> str:
+    try:
+        result = subprocess.run(
+            [tool, "-version"],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return (result.stdout or result.stderr or "unknown").splitlines()[0][:300]
+
+
+def load_worker_id(explicit: str | None, identity_file: Path) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    path = identity_file.expanduser()
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        existing = ""
+    if existing:
+        return existing
+    path.parent.mkdir(parents=True, exist_ok=True)
+    identity = f"{socket.gethostname()}-{uuid.uuid4().hex[:16]}"
+    temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
+    temporary.write_text(identity + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return identity
+
+
+def read_worker_token(explicit: str, token_file: Path | None) -> str:
+    if explicit.strip():
+        return explicit.strip()
+    if token_file:
+        try:
+            return token_file.expanduser().read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
 class RemoteConversionWorker:
     def __init__(
         self,
@@ -262,26 +346,52 @@ class RemoteConversionWorker:
         publish_root: Path,
         scratch_root: Path,
         insecure: bool = False,
+        ca_file: Path | None = None,
+        concurrency: int = 1,
+        ffmpeg_threads: int = 1,
+        min_free_gb: float = 5.0,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.worker_id = worker_id
         self.mappings = mappings
         self.publish_root = publish_root.expanduser().resolve()
         self.scratch_root = scratch_root.expanduser().resolve()
+        self.concurrency = max(1, int(concurrency))
+        self.ffmpeg_threads = max(1, int(ffmpeg_threads))
+        self.min_free_bytes = max(0, int(float(min_free_gb) * 1024 * 1024 * 1024))
+        verify: bool | ssl.SSLContext = not insecure
+        if ca_file and not insecure:
+            verify = ssl.create_default_context(cafile=str(ca_file.expanduser()))
         self.client = httpx.Client(
             base_url=self.server_url,
             headers={"Authorization": f"Bearer {token}"},
-            verify=not insecure,
+            verify=verify,
             timeout=httpx.Timeout(900.0, connect=15.0),
         )
         self.stop = threading.Event()
+        self.force = threading.Event()
+        self.expected_volume_id: str | None = None
+        self.retry_after_seconds = 5.0
+        self._active_lock = threading.Lock()
+        self._active_managers: dict[int, HlsManager] = {}
+        self.ffmpeg_version = media_tool_version("ffmpeg")
+        self.ffprobe_version = media_tool_version("ffprobe")
 
     def close(self) -> None:
         self.client.close()
 
+    def mark_draining(self) -> None:
+        try:
+            self.request("POST", "/api/workers/register", json=self.registration_payload(draining=True))
+        except Exception:  # noqa: BLE001
+            # Shutdown must not hang just because the server is unavailable.
+            pass
+
     def request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         response = self.client.request(method, path, **kwargs)
-        if response.status_code == 409:
+        if response.status_code == 409 and re.search(
+            r"/conversions/\d+/(?:heartbeat|complete|fail|release)$", path
+        ):
             raise LeaseLost(response.text)
         response.raise_for_status()
         if not response.content:
@@ -295,10 +405,82 @@ class RemoteConversionWorker:
         payload = self.request(
             "POST",
             "/api/workers/conversions/claim",
-            json={"worker_id": self.worker_id},
+            json=self.registration_payload(),
         )
+        self.retry_after_seconds = max(1.0, float(payload.get("retry_after_seconds") or 5))
         job = payload.get("job")
+        if isinstance(job, dict) and job.get("volume_id"):
+            self.expected_volume_id = str(job["volume_id"])
         return job if isinstance(job, dict) else None
+
+    def registration_payload(self, *, draining: bool = False) -> dict[str, Any]:
+        return {
+            "worker_id": self.worker_id,
+            "display_name": self.worker_id,
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "app_version": APP_VERSION,
+            "path_prefixes": [server for server, _local in self.mappings],
+            "concurrency": self.concurrency,
+            "ffmpeg_threads": self.ffmpeg_threads,
+            "ffmpeg_version": self.ffmpeg_version,
+            "ffprobe_version": self.ffprobe_version,
+            "draining": draining,
+        }
+
+    def _validate_publication_volume(self) -> None:
+        if not self.publish_root.is_dir():
+            raise RuntimeError(f"Publication root is not mounted: {self.publish_root}")
+        actual = read_volume_identity(self.publish_root)
+        if not actual:
+            raise RuntimeError(f"Publication volume sentinel is missing from {self.publish_root}")
+        if getattr(self, "expected_volume_id", None) and actual != self.expected_volume_id:
+            raise RuntimeError("Publication volume identity does not match the HomeTV server")
+
+    def preflight(self) -> dict[str, Any]:
+        info = self.request("GET", "/api/workers/info")
+        protocol = str(info.get("protocol_version") or "")
+        if protocol != WORKER_PROTOCOL_VERSION:
+            raise RuntimeError(
+                f"Worker protocol {WORKER_PROTOCOL_VERSION} is incompatible with server protocol "
+                f"{protocol or 'unknown'}"
+            )
+        self.expected_volume_id = str(info.get("volume_id") or "") or None
+        missing = [f"{server}={local}" for server, local in self.mappings if not local.is_dir()]
+        if missing:
+            raise RuntimeError("Mapped source roots are unavailable: " + ", ".join(missing))
+        self._validate_publication_volume()
+        self.scratch_root.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.scratch_root).free
+        if free < self.min_free_bytes:
+            raise RuntimeError(
+                f"Scratch volume has {free / 1024**3:.1f} GiB free; "
+                f"at least {self.min_free_bytes / 1024**3:.1f} GiB is required"
+            )
+        self.request("POST", "/api/workers/register", json=self.registration_payload())
+        return {
+            **info,
+            "worker_id": self.worker_id,
+            "scratch_free_bytes": free,
+            "path_prefixes": [server for server, _local in self.mappings],
+        }
+
+    def release(self, job: dict[str, Any], reason: str) -> None:
+        self.request(
+            "POST",
+            f"/api/workers/conversions/{int(job['media_id'])}/release",
+            json={
+                "worker_id": self.worker_id,
+                "lease_token": job["lease_token"],
+                "reason": reason[:1000] or "Worker is draining",
+            },
+        )
+
+    def force_stop(self) -> None:
+        self.force.set()
+        with self._active_lock:
+            managers = list(self._active_managers.items())
+        for media_id, manager in managers:
+            manager.request_cancel(media_id)
 
     def heartbeat(self, job: dict[str, Any], progress: dict[str, Any]) -> dict[str, Any]:
         return self.request(
@@ -327,6 +509,8 @@ class RemoteConversionWorker:
         if not REMOTE_STAGING_ID.fullmatch(staging_id):
             raise ValueError("Remote staging identifier must be 40 lowercase hexadecimal characters")
         _validate_package_root(package_root)
+        if hasattr(self, "expected_volume_id"):
+            self._validate_publication_volume()
         remote_root = self.publish_root / ".remote-processing"
         remote_root.mkdir(parents=True, exist_ok=True)
         destination = remote_root / staging_id
@@ -377,11 +561,13 @@ class RemoteConversionWorker:
             worker_settings = Settings(
                 data_dir=scratch,
                 transcode_root=None,
-                playback_ffmpeg_threads=max(1, int(hls_config.get("ffmpeg_threads") or 4)),
+                playback_ffmpeg_threads=max(1, int(getattr(self, "ffmpeg_threads", 0) or hls_config.get("ffmpeg_threads") or 4)),
                 hls_x264_preset=str(hls_config.get("x264_preset") or "veryfast"),
                 hls_x264_crf=int(hls_config.get("x264_crf") or 20),
             )
             manager = HlsManager(worker_settings)
+            with self._active_lock:
+                self._active_managers[media_id] = manager
             progress_lock = threading.Lock()
             progress: dict[str, Any] = {
                 "stage": "probing",
@@ -485,6 +671,8 @@ class RemoteConversionWorker:
             finally:
                 heartbeat_stop.set()
                 heartbeat_thread.join(timeout=5)
+                with self._active_lock:
+                    self._active_managers.pop(media_id, None)
 
     def run_slot(self, *, once: bool, poll_seconds: float) -> int:
         completed = 0
@@ -495,12 +683,12 @@ class RemoteConversionWorker:
                 print(f"claim failed: {exc}", file=sys.stderr, flush=True)
                 if once:
                     return completed
-                self.stop.wait(poll_seconds)
+                self.stop.wait(max(poll_seconds, self.retry_after_seconds))
                 continue
             if not job:
                 if once:
                     return completed
-                self.stop.wait(poll_seconds)
+                self.stop.wait(max(poll_seconds, self.retry_after_seconds))
                 continue
             try:
                 self.process(job)
@@ -510,7 +698,10 @@ class RemoteConversionWorker:
             except Exception as exc:  # noqa: BLE001
                 print(f"conversion failed for {job.get('media_id')}: {exc}", file=sys.stderr, flush=True)
                 try:
-                    self.fail(job, str(exc), retryable=True)
+                    if self.force.is_set():
+                        self.release(job, "Worker stopped before conversion completed")
+                    else:
+                        self.fail(job, str(exc), retryable=True)
                 except (LeaseLost, httpx.HTTPError) as report_error:
                     print(f"failure report was not accepted: {report_error}", file=sys.stderr, flush=True)
             if once:
@@ -523,8 +714,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--server", default=os.getenv("HOME_TV_SERVER_URL", "https://hometv.home"))
     parser.add_argument("--token", default=os.getenv("HOME_TV_WORKER_TOKEN", ""))
     parser.add_argument(
+        "--token-file",
+        type=Path,
+        default=Path(os.environ["HOME_TV_WORKER_TOKEN_FILE"]) if os.getenv("HOME_TV_WORKER_TOKEN_FILE") else None,
+    )
+    parser.add_argument(
         "--worker-id",
-        default=os.getenv("HOME_TV_WORKER_ID", f"{socket.gethostname()}-{os.getpid()}"),
+        default=os.getenv("HOME_TV_WORKER_ID") or None,
+    )
+    parser.add_argument(
+        "--worker-id-file",
+        type=Path,
+        default=Path(os.getenv("HOME_TV_WORKER_ID_FILE", "~/.config/home-tv/worker-id")),
     )
     parser.add_argument("--map", dest="mappings", action="append", type=parse_path_mapping, default=[])
     parser.add_argument(
@@ -537,17 +738,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(os.getenv("HOME_TV_WORKER_SCRATCH_ROOT", tempfile.gettempdir())) / "home-tv-worker",
     )
-    parser.add_argument("--concurrency", type=int, default=2)
-    parser.add_argument("--poll-seconds", type=float, default=5.0)
+    parser.add_argument("--concurrency", type=int, default=int(os.getenv("HOME_TV_WORKER_CONCURRENCY", "2")))
+    parser.add_argument(
+        "--ffmpeg-threads",
+        type=int,
+        default=int(os.getenv("HOME_TV_WORKER_FFMPEG_THREADS", "4")),
+    )
+    parser.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=float(os.getenv("HOME_TV_WORKER_MIN_FREE_GB", "5")),
+    )
+    parser.add_argument("--poll-seconds", type=float, default=float(os.getenv("HOME_TV_WORKER_POLL_SECONDS", "5")))
+    parser.add_argument("--drain-timeout", type=float, default=float(os.getenv("HOME_TV_WORKER_DRAIN_TIMEOUT", "300")))
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--doctor", action="store_true", help="Validate connectivity, credentials, mounts, and tools")
+    parser.add_argument(
+        "--ca-file",
+        type=Path,
+        default=Path(os.environ["HOME_TV_WORKER_CA_FILE"]) if os.getenv("HOME_TV_WORKER_CA_FILE") else None,
+        help="Custom CA certificate for the HomeTV server",
+    )
     parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if not args.token:
-        print("A worker token is required via --token or HOME_TV_WORKER_TOKEN", file=sys.stderr)
+    token = read_worker_token(args.token, args.token_file)
+    if not token:
+        print("A worker token is required via --token, --token-file, or HOME_TV_WORKER_TOKEN", file=sys.stderr)
         return 2
     missing_tools = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
     if missing_tools:
@@ -557,21 +777,41 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    mappings = args.mappings or default_path_mappings()
+    mappings = args.mappings or environment_path_mappings() or default_path_mappings()
+    worker_id = load_worker_id(args.worker_id, args.worker_id_file)
+    concurrency = 1 if args.once else max(1, min(8, int(args.concurrency)))
     worker = RemoteConversionWorker(
         server_url=args.server,
-        token=args.token,
-        worker_id=args.worker_id,
+        token=token,
+        worker_id=worker_id,
         mappings=mappings,
         publish_root=args.publish_root,
         scratch_root=args.scratch_root,
         insecure=args.insecure,
+        ca_file=args.ca_file,
+        concurrency=concurrency,
+        ffmpeg_threads=max(1, int(args.ffmpeg_threads)),
+        min_free_gb=max(0.0, float(args.min_free_gb)),
     )
     # The client has copied the credential into its private Authorization
     # header. Do not let FFmpeg/FFprobe children inherit the worker token.
     os.environ.pop("HOME_TV_WORKER_TOKEN", None)
-    concurrency = 1 if args.once else max(1, min(8, int(args.concurrency)))
-    drain_handler, previous_signal_handlers = install_drain_signal_handlers(worker.stop)
+    try:
+        preflight = worker.preflight() if hasattr(worker, "preflight") else {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"Worker preflight failed: {exc}", file=sys.stderr)
+        worker.close()
+        return 2
+    if args.doctor:
+        print(json.dumps(preflight, indent=2, sort_keys=True))
+        worker.close()
+        return 0
+    drain_handler, previous_signal_handlers = install_drain_signal_handlers(
+        worker.stop,
+        force=getattr(worker, "force", None),
+        on_force=getattr(worker, "force_stop", None),
+        drain_timeout=max(0.0, float(args.drain_timeout)),
+    )
     try:
         with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="home-tv-remote") as executor:
             futures = [
@@ -581,6 +821,8 @@ def main(argv: list[str] | None = None) -> int:
             total = sum(future.result() for future in futures)
     finally:
         try:
+            if drain_handler.received_signal is not None and hasattr(worker, "mark_draining"):
+                worker.mark_draining()
             worker.close()
         finally:
             restore_signal_handlers(previous_signal_handlers)
