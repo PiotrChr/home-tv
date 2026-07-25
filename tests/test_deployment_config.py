@@ -75,6 +75,30 @@ def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
     assert "scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl" not in workflow
 
 
+def test_ci_syncs_non_empty_gitea_secrets_into_the_nomad_task() -> None:
+    workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
+
+    for name in (
+        "HOME_TV_SECRET_KEY",
+        "OPENSUBTITLES_API_KEY",
+        "OPENSUBTITLES_USERNAME",
+        "OPENSUBTITLES_PASSWORD",
+        "SUBDL_API_KEY",
+        "OMDB_API_KEY",
+        "TMDB_API_KEY",
+        "TMDB_READ_ACCESS_TOKEN",
+        "AI_API_KEY",
+        "RESEND_API_KEY",
+        "HOME_TV_SMTP_USERNAME",
+        "HOME_TV_SMTP_PASSWORD",
+    ):
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in workflow
+        assert f'"{name}",' in workflow
+    assert "task.Env ??= {};" in workflow
+    assert "if (value) {" in workflow
+    assert "task.Env[name] = value;" in workflow
+
+
 def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:
     workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
 
