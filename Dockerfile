@@ -32,9 +32,11 @@ COPY hometv ./hometv
 
 FROM app AS test
 COPY pyproject.toml ./
+COPY .env.example ./
+COPY Makefile docker-compose.yml ./
 COPY tests ./tests
 COPY deploy ./deploy
-COPY scripts/render_nomad.sh ./scripts/render_nomad.sh
+COPY scripts ./scripts
 COPY .gitea/workflows/deploy.yml ./.gitea/workflows/deploy.yml
 RUN /opt/venv/bin/pip install -e ".[test]" \
     && /opt/venv/bin/python -m pytest -q
