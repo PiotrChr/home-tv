@@ -90,6 +90,18 @@ jobs:
       - name: Deploy to Nomad
         shell: bash
         env:
+          HOME_TV_SECRET_KEY: ${{ secrets.HOME_TV_SECRET_KEY }}
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
+          OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
+          SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
+          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          HOME_TV_SMTP_USERNAME: ${{ secrets.HOME_TV_SMTP_USERNAME }}
+          HOME_TV_SMTP_PASSWORD: ${{ secrets.HOME_TV_SMTP_PASSWORD }}
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
@@ -140,6 +152,27 @@ jobs:
 
           task.Config.image = process.env.HOME_TV_IMAGE;
           task.Config.force_pull = process.env.HOME_TV_FORCE_PULL === "true";
+          task.Env ??= {};
+          const managedSecrets = [
+            "HOME_TV_SECRET_KEY",
+            "OPENSUBTITLES_API_KEY",
+            "OPENSUBTITLES_USERNAME",
+            "OPENSUBTITLES_PASSWORD",
+            "SUBDL_API_KEY",
+            "OMDB_API_KEY",
+            "TMDB_API_KEY",
+            "TMDB_READ_ACCESS_TOKEN",
+            "AI_API_KEY",
+            "RESEND_API_KEY",
+            "HOME_TV_SMTP_USERNAME",
+            "HOME_TV_SMTP_PASSWORD",
+          ];
+          for (const name of managedSecrets) {
+            const value = process.env[name];
+            if (value) {
+              task.Env[name] = value;
+            }
+          }
           fs.writeFileSync(file, JSON.stringify(document));
           NODE
 
