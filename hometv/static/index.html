@@ -84,6 +84,9 @@
             <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
               <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
             </button>
+            <button class="nav" data-view="health" data-admin-only="true" data-tooltip="System health" title="System health">
+              <i data-lucide="heart-pulse"></i><span>Health</span>
+            </button>
             <button class="nav" data-view="events" data-admin-only="true" data-tooltip="Backend events" title="Backend events">
               <i data-lucide="square-terminal"></i><span>Events</span>
             </button>
@@ -581,6 +584,21 @@
             <div id="metrics-summary" class="catalog-summary"></div>
           </section>
           <div id="metrics-sections" class="metrics-sections"></div>
+        </section>
+
+        <section id="health-view" class="metrics-view hidden">
+          <section class="catalog-header">
+            <div>
+              <p class="eyebrow">Admin</p>
+              <h3>System health</h3>
+              <p id="health-generated" class="section-subtitle">Runtime signals and configuration status. External providers are not actively probed.</p>
+            </div>
+            <div class="health-header-actions">
+              <div id="health-summary" class="catalog-summary health-summary"></div>
+              <button id="health-refresh" type="button"><i data-lucide="refresh-cw"></i><span>Refresh</span></button>
+            </div>
+          </section>
+          <div id="health-sections" class="metrics-sections health-sections"></div>
         </section>
 
         <section id="notifications-view" class="notifications-view hidden">

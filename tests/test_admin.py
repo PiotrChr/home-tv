@@ -34,6 +34,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert client.get("/api/admin/catalog").status_code == 403
         assert client.get("/api/admin/catalog/search", params={"q": "matrix"}).status_code == 403
         assert client.get("/api/admin/metrics").status_code == 403
+        assert client.get("/api/admin/health").status_code == 403
         assert client.get("/api/admin/events").status_code == 403
         assert client.get("/api/admin/events/dates").status_code == 403
         assert client.get("/api/admin/feedback").status_code == 403
@@ -45,6 +46,24 @@ def test_admin_only_routes_reject_regular_users() -> None:
         metrics = client.get("/api/admin/metrics")
         assert metrics.status_code == 200
         assert metrics.json()["users"]["total"] == 2
+        health = client.get("/api/admin/health")
+        assert health.status_code == 200
+        health_body = health.json()
+        assert health_body["overall_status"] in {"healthy", "warning", "error"}
+        assert {section["id"] for section in health_body["sections"]} == {
+            "backend",
+            "workers",
+            "search",
+            "subtitles",
+            "setup",
+        }
+        search_checks = {
+            item["name"]: item for section in health_body["sections"] if section["id"] == "search"
+            for item in section["items"]
+        }
+        assert search_checks["TMDb"]["status"] in {"healthy", "disabled"}
+        assert "api_key" not in str(health_body).lower()
+        assert "read_access_token" not in str(health_body).lower()
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
