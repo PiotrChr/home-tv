@@ -19,6 +19,9 @@ def test_standalone_nomad_template_keeps_transcodes_on_dedicated_volume() -> Non
     assert 'HOME_TV_TRANSCODE_DIR           = "/transcodes"' in template
     assert '${HOME_TV_VOLUME_TRANSCODES:=home_tv_transcodes}' in renderer
     assert 'export HOME_TV_VOLUME_TRANSCODES' in renderer
+    assert 'volume "plex_config"' not in template
+    assert 'destination = "/plex-config"' not in template
+    assert "HOME_TV_VOLUME_PLEX_CONFIG" not in renderer
 
 
 def test_email_configuration_is_wired_into_deployment_templates() -> None:
