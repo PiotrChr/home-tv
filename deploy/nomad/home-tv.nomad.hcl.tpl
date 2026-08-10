@@ -62,12 +62,6 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
       read_only = false
     }
 
-    volume "plex_config" {
-      type      = "host"
-      source    = "${HOME_TV_VOLUME_PLEX_CONFIG}"
-      read_only = true
-    }
-
     task "home-tv" {
       driver = "docker"
 
@@ -120,12 +114,6 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         read_only   = false
       }
 
-      volume_mount {
-        volume      = "plex_config"
-        destination = "/plex-config"
-        read_only   = true
-      }
-
       env {
         HOME_TV_HOST                    = "0.0.0.0"
         HOME_TV_PORT                    = "${HOME_TV_PORT}"
@@ -139,7 +127,6 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         HOME_TV_MUSIC_DIR               = "/data/music"
         HOME_TV_DOWNLOADS_DIR           = "/downloads"
         HOME_TV_SUBTITLES_DIR           = "/subtitles"
-        HOME_TV_PLEX_CONFIG_DIR         = "/plex-config"
         HOME_TV_PROBE_ON_SCAN           = "${HOME_TV_PROBE_ON_SCAN}"
         HOME_TV_GENERATE_ART            = "${HOME_TV_GENERATE_ART}"
         HOME_TV_ENABLE_DIRECT_DOWNLOADS = "${HOME_TV_ENABLE_DIRECT_DOWNLOADS}"
