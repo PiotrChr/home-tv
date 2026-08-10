@@ -1475,6 +1475,8 @@ def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
         "track_current": job.get("track_current"),
         "track_total": job.get("track_total"),
         "percent": job.get("percent"),
+        "overall_percent": job.get("overall_percent"),
+        "stage": job.get("stage"),
         "seconds": job.get("seconds"),
         "eta_seconds": job.get("eta_seconds"),
         "estimated_completion_at": job.get("estimated_completion_at"),
@@ -1553,15 +1555,20 @@ def aggregate_playback_conversion_state(items: list[dict[str, Any]]) -> dict[str
         track_current = state.get("track_current")
         track_total = state.get("track_total")
         percent = state.get("percent")
+        overall_percent = state.get("overall_percent")
         try:
             track_total_number = float(track_total or 0)
             track_current_number = float(track_current or 0)
             percent_number = float(percent or 0)
+            overall_percent_number = float(overall_percent) if overall_percent is not None else None
         except (TypeError, ValueError):
             track_total_number = 0
             track_current_number = 0
             percent_number = 0
-        if track_total_number > 0:
+            overall_percent_number = None
+        if overall_percent_number is not None:
+            progress_units += max(0.0, min(1.0, overall_percent_number / 100.0))
+        elif track_total_number > 0:
             completed_tracks = max(0.0, track_current_number - 1)
             progress_units += max(0.0, min(1.0, (completed_tracks + (percent_number / 100.0)) / track_total_number))
         try:
@@ -6790,7 +6797,14 @@ def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3
          ORDER BY added_at DESC, id DESC
         """
     ).fetchall()
-    return [row for row in rows if not playback_conversion_ready(row)]
+    # A previously published package that becomes incompatible is rebuilt on
+    # demand when playback starts. Auto-queueing it here turns a format change
+    # into an unbounded whole-library migration after every restart or scan.
+    return [
+        row
+        for row in rows
+        if str(row["hls_status"] or "") != "ready" and not playback_conversion_ready(row)
+    ]
 
 
 def playback_conversion_queue_priority(source: str) -> int:
@@ -6983,6 +6997,8 @@ def queue_playback_conversion_rows(
             track_current=None,
             track_total=len(audio_tracks),
             percent=None,
+            overall_percent=None,
+            stage=None,
             seconds=None,
             eta_seconds=None,
             estimated_completion_at=None,
@@ -9080,6 +9096,8 @@ def heartbeat_worker_conversion(
         current=payload.current,
         total=payload.total,
         percent=payload.percent,
+        overall_percent=payload.percent,
+        stage=payload.stage,
         error="",
     )
     touch_conversion_worker(conn, payload.worker_id, status="working")
@@ -9560,6 +9578,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             track_current=None,
             track_total=None,
             percent=0.0,
+            overall_percent=0.0,
+            stage="probing",
             seconds=None,
             eta_seconds=None,
             estimated_completion_at=None,
@@ -9626,22 +9646,79 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             height=video.get("height"),
         )
 
-        def report(stage: str, current: int, total: int) -> None:
-            percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
-            label = {
-                "processing": "Building HLS package.",
-                "video": "Video rendition packaged.",
-                "audio": "Audio rendition packaged.",
-                "subtitles": "Subtitle rendition packaged.",
-                "ready": "Validating and publishing HLS package.",
-            }.get(stage, "Building HLS package.")
+        active_stage: tuple[str, int] | None = None
+        stage_started_at = 0.0
+
+        def report(
+            stage: str,
+            current: int,
+            total: int,
+            seconds: float | None = None,
+            expected_duration: float | None = None,
+        ) -> None:
+            nonlocal active_stage, stage_started_at
+            partial = seconds is not None and expected_duration is not None and expected_duration > 0
+            overall_percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
+            track_current: int | None = None
+            track_total: int | None = None
+            eta_seconds: float | None = None
+            if partial:
+                stage_key = (stage, current)
+                now = time.monotonic()
+                if active_stage != stage_key:
+                    active_stage = stage_key
+                    stage_started_at = now
+                stage_fraction = max(0.0, min(1.0, float(seconds) / float(expected_duration)))
+                percent = stage_fraction * 100.0
+                overall_percent = (
+                    max(0.0, min(100.0, (current + stage_fraction) / total * 100.0))
+                    if total > 0
+                    else percent
+                )
+                track_current = min(total, current + 1) if total > 0 else current + 1
+                track_total = total if total > 0 else 1
+                eta_seconds = playback_conversion_eta_seconds(
+                    track_started_at=stage_started_at,
+                    now=now,
+                    expected_duration_seconds=expected_duration,
+                    converted_seconds=seconds,
+                    track_number=1,
+                    track_total=1,
+                )
+                stage_label = {
+                    "video": "Encoding video rendition.",
+                    "audio": "Encoding audio rendition.",
+                }.get(stage, "Encoding HLS rendition.")
+                eta_label = playback_conversion_eta_label(eta_seconds)
+                detail = f"{stage_label} Step {track_current}/{track_total} · {percent:.0f}%"
+                if eta_label:
+                    detail += f" · ETA {eta_label}"
+            else:
+                active_stage = None
+                stage_started_at = 0.0
+                percent = overall_percent
+                detail = {
+                    "processing": "Building HLS package.",
+                    "video": "Video rendition packaged.",
+                    "audio": "Audio rendition packaged.",
+                    "subtitles": "Subtitle rendition packaged.",
+                    "ready": "Validating and publishing HLS package.",
+                }.get(stage, "Building HLS package.")
+                detail = f"{detail} {current}/{total}"
             playback_conversion_job_update(
                 media_id,
                 status="running",
-                detail=f"{label} {current}/{total}",
+                stage=stage,
+                detail=detail,
                 current=current,
                 total=total,
+                track_current=track_current,
+                track_total=track_total,
                 percent=percent,
+                overall_percent=overall_percent,
+                seconds=seconds,
+                eta_seconds=eta_seconds,
+                estimated_completion_at=playback_conversion_estimated_completion_at(eta_seconds),
                 error="",
             )
 
@@ -9844,6 +9921,8 @@ def get_media_playback_conversion(media_id: int, user: User, conn: Db) -> dict[s
         "track_current": None,
         "track_total": None,
         "percent": None,
+        "overall_percent": None,
+        "stage": None,
         "seconds": None,
         "eta_seconds": None,
         "estimated_completion_at": None,

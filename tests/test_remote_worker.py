@@ -26,7 +26,7 @@ from hometv.conversion_jobs import (
 )
 from hometv.database import SCHEMA
 from hometv.media import upsert_media
-from hometv.transcode import HlsManager
+from hometv.transcode import HLS_PACKAGE_FORMAT_VERSION, HlsManager
 from hometv.worker import (
     DrainSignalHandler,
     RemoteConversionWorker,
@@ -146,7 +146,10 @@ segment.m4s
     )
     (root / "init.mp4").write_bytes(b"init")
     (root / "segment.m4s").write_bytes(b"segment")
-    (root / "package.json").write_text(f'{{"version":"{version}"}}\n', encoding="utf-8")
+    (root / "package.json").write_text(
+        f'{{"version":"{version}","package_format_version":{HLS_PACKAGE_FORMAT_VERSION}}}\n',
+        encoding="utf-8",
+    )
 
 
 def test_conversion_jobs_are_exclusive_and_expired_leases_requeue(tmp_path: Path) -> None:

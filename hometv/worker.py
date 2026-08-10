@@ -622,15 +622,34 @@ class RemoteConversionWorker:
                     "plan": canonical_plan,
                 }
 
-                def report(stage: str, current: int, total: int) -> None:
+                def report(
+                    stage: str,
+                    current: int,
+                    total: int,
+                    seconds: float | None = None,
+                    expected_duration: float | None = None,
+                ) -> None:
+                    stage_fraction = (
+                        max(0.0, min(1.0, seconds / expected_duration))
+                        if seconds is not None and expected_duration is not None and expected_duration > 0
+                        else None
+                    )
+                    percent = (
+                        100.0
+                        if total <= 0
+                        else (current + (stage_fraction or 0.0)) / total * 100.0
+                    )
+                    detail = f"Remote worker: {stage} {current}/{total}"
+                    if stage_fraction is not None:
+                        detail = f"Remote worker: {stage} {current + 1}/{total} · {stage_fraction * 100.0:.0f}%"
                     with progress_lock:
                         progress.update(
                             {
                                 "stage": stage,
-                                "detail": f"Remote worker: {stage} {current}/{total}",
+                                "detail": detail,
                                 "current": current,
                                 "total": total,
-                                "percent": 100.0 if total <= 0 else current / total * 100.0,
+                                "percent": percent,
                             }
                         )
 

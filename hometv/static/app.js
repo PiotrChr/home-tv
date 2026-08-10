@@ -6403,6 +6403,8 @@ function updateMediaDetailPlaybackConversionBadge(mediaId, conversion) {
 }
 
 function conversionToastPercent(conversion) {
+  const overallPercent = conversion?.overall_percent == null ? Number.NaN : Number(conversion.overall_percent);
+  if (Number.isFinite(overallPercent)) return overallPercent;
   const percent = Number(conversion?.percent);
   if (Number.isFinite(percent)) return percent;
   if (conversion?.status === "ready") return 100;

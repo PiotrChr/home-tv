@@ -273,7 +273,7 @@ def test_hls_start_returns_one_master_for_every_audio_language(monkeypatch) -> N
         conn.close()
 
 
-def test_hls_candidates_include_music_and_skip_ready_or_duplicate(monkeypatch) -> None:
+def test_hls_candidates_include_new_media_and_skip_published_or_duplicate(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -299,6 +299,7 @@ def test_hls_candidates_include_music_and_skip_ready_or_duplicate(monkeypatch) -
     movie_id = add("/movies/pending.mkv", "movie")
     music_id = add("/music/pending.flac", "music")
     ready_id = add("/movies/ready.mkv", "movie", "v0123456789abcdef")
+    stale_ready_id = add("/movies/stale-ready.mkv", "movie", "v1111111111111111")
     duplicate_id = add("/movies/duplicate.mkv", "movie")
     conn.execute("UPDATE media SET duplicate_of_id = ? WHERE id = ?", (movie_id, duplicate_id))
     conn.commit()
@@ -307,6 +308,7 @@ def test_hls_candidates_include_music_and_skip_ready_or_duplicate(monkeypatch) -
     candidates = app_module.playback_conversion_candidate_rows(conn)
 
     assert {int(row["id"]) for row in candidates} == {movie_id, music_id}
+    assert stale_ready_id not in {int(row["id"]) for row in candidates}
     conn.close()
 
 
@@ -617,12 +619,15 @@ def test_background_packager_builds_all_languages_in_one_package(monkeypatch) ->
         "warnings": [],
     }
     package_calls: list[dict] = []
+    partial_states: list[dict] = []
     persisted: list[dict] = []
     monkeypatch.setattr(app_module.hls, "probe_source", lambda _source, **_kwargs: probe)
     monkeypatch.setattr(app_module.hls, "build_plan", lambda *_args, **_kwargs: plan)
 
     def fake_package(*args, **kwargs):
         package_calls.append(kwargs)
+        kwargs["progress"]("video", 0, 3, 30.0, 120.0)
+        partial_states.append(app_module.playback_conversion_job_for(media_id) or {})
         kwargs["progress"]("audio", 2, 3)
         return {"version": "v0123456789abcdef", "status": "ready"}
 
@@ -634,6 +639,13 @@ def test_background_packager_builds_all_languages_in_one_package(monkeypatch) ->
 
     assert len(package_calls) == 1
     assert package_calls[0]["plan"]["hls"]["audio"][1]["language"] == "pol"
+    assert partial_states[0]["stage"] == "video"
+    assert partial_states[0]["track_current"] == 1
+    assert partial_states[0]["track_total"] == 3
+    assert partial_states[0]["percent"] == 25.0
+    assert partial_states[0]["overall_percent"] == pytest.approx(8.333333, rel=0.001)
+    assert partial_states[0]["seconds"] == 30.0
+    assert "Encoding video rendition" in partial_states[0]["detail"]
     assert any(update.get("hls_status") == "ready" for update in persisted)
     assert app_module.playback_conversion_job_for(media_id)["status"] == "ready"
     conn.close()
@@ -678,6 +690,26 @@ def test_series_playback_conversion_aggregate_includes_progress_and_eta() -> Non
     assert state["percent"] == pytest.approx(41.666666, rel=0.001)
     assert state["eta_seconds"] == 120.0
     assert "1/3" in state["detail"]
+
+
+def test_series_playback_conversion_aggregate_prefers_overall_ffmpeg_progress() -> None:
+    state = app_module.aggregate_playback_conversion_state(
+        [
+            {"playback_conversion": {"status": "ready"}},
+            {
+                "playback_conversion": {
+                    "status": "running",
+                    "track_current": 2,
+                    "track_total": 2,
+                    "percent": 50.0,
+                    "overall_percent": 75.0,
+                }
+            },
+        ]
+    )
+
+    assert state is not None
+    assert state["percent"] == pytest.approx(87.5)
 
 
 def test_current_playback_survives_pause_and_clears_on_stop() -> None:

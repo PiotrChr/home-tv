@@ -21,6 +21,7 @@ from .config import Settings
 
 HLS_SEGMENT_SECONDS = 4
 HLS_VERSION = 7
+HLS_PACKAGE_FORMAT_VERSION = 3
 HLS_VIDEO_CODEC = "h264"
 HLS_AUDIO_CODEC = "aac"
 HLS_SAFE_VIDEO_PIXEL_FORMATS = {"yuv420p", "yuvj420p"}
@@ -36,7 +37,8 @@ MOJIBAKE_UTF8_BOM_SIGNATURE = "ď»ż".encode("utf-8")
 SRT_FALLBACK_ENCODINGS = ("cp1250", "cp1251", "cp1252", "iso8859_1", "iso8859_2", "koi8_r")
 FFPROBE_TIMEOUT_SECONDS = 60
 FFPROBE_TIMEOUT_ATTEMPTS = 2
-ProgressCallback = Callable[[str, int, int], None]
+ProgressCallback = Callable[[str, int, int, float | None, float | None], None]
+FfmpegProgressCallback = Callable[[float], None]
 
 
 def _number(value: Any) -> float | None:
@@ -138,6 +140,7 @@ def _audio_can_copy(stream: dict[str, Any]) -> tuple[bool, str | None]:
     codec = str(stream.get("codec_name") or "").lower()
     profile = str(stream.get("profile") or "").lower()
     channels = _integer(stream.get("channels")) or 0
+    channel_layout = str(stream.get("channel_layout") or "").lower()
     sample_rate = _integer(stream.get("sample_rate")) or 0
     if codec != HLS_AUDIO_CODEC:
         return False, f"{codec or 'unknown'} audio requires AAC"
@@ -145,6 +148,8 @@ def _audio_can_copy(stream: dict[str, Any]) -> tuple[bool, str | None]:
         return False, f"AAC profile {stream.get('profile')} is not AAC-LC"
     if channels > 6:
         return False, f"{channels}-channel AAC requires a browser-safe 5.1 rendition"
+    if channels == 6 and channel_layout != "5.1":
+        return False, f"AAC {channel_layout or 'unknown'} channel layout requires browser-safe 5.1 normalization"
     if sample_rate and sample_rate not in {32000, 44100, 48000}:
         return False, f"{sample_rate} Hz AAC requires normalization"
     return True, None
@@ -255,6 +260,13 @@ class HlsManager:
     def package_ready(self, media_id: int, version: str | None = None) -> bool:
         root = self.published_root(media_id, version)
         if not root:
+            return False
+        try:
+            metadata = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        package_format_version = _integer(metadata.get("package_format_version"))
+        if package_format_version and package_format_version > HLS_PACKAGE_FORMAT_VERSION:
             return False
         try:
             self.validate_package(root, probe_streams=False)
@@ -601,7 +613,13 @@ class HlsManager:
         version_plan = context.get("plan") if isinstance(context.get("plan"), dict) else plan
         digest = hashlib.sha256(
             json.dumps(
-                {"source": source_name, "identity": source_identity, "sidecars": sidecar_identity, "plan": version_plan},
+                {
+                    "package_format_version": HLS_PACKAGE_FORMAT_VERSION,
+                    "source": source_name,
+                    "identity": source_identity,
+                    "sidecars": sidecar_identity,
+                    "plan": version_plan,
+                },
                 sort_keys=True,
                 separators=(",", ":"),
                 default=str,
@@ -618,12 +636,30 @@ class HlsManager:
     ) -> str:
         return self._package_version(source, plan, version_context)
 
-    def _run_ffmpeg(self, media_id: int, command: list[str], log_path: Path) -> None:
+    def _run_ffmpeg(
+        self,
+        media_id: int,
+        command: list[str],
+        log_path: Path,
+        *,
+        progress: FfmpegProgressCallback | None = None,
+    ) -> None:
         self._raise_if_cancelled(media_id)
         key = (int(media_id), 0, 0, "package")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+            if progress:
+                process = subprocess.Popen(
+                    [command[0], "-progress", "pipe:1", "-nostats", *command[1:]],
+                    stdout=subprocess.PIPE,
+                    stderr=log,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            else:
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
             with self._process_lock:
                 self.processes[key] = process
             try:
@@ -631,6 +667,19 @@ class HlsManager:
             except RuntimeError:
                 self._stop_process(key)
                 raise
+            if progress and process.stdout:
+                for raw_line in process.stdout:
+                    field, separator, raw_value = raw_line.strip().partition("=")
+                    if not separator or field != "out_time_us":
+                        continue
+                    microseconds = _number(raw_value)
+                    if microseconds is None:
+                        continue
+                    try:
+                        progress(max(0.0, microseconds / 1_000_000))
+                    except Exception:
+                        # Progress reporting must never interrupt an otherwise healthy transcode.
+                        continue
             return_code = process.wait()
             with self._process_lock:
                 if self.processes.get(key) is process:
@@ -661,7 +710,15 @@ class HlsManager:
             str(output_dir / "index.m3u8"),
         ]
 
-    def _package_video(self, media_id: int, source: Path, root: Path, plan: dict[str, Any]) -> None:
+    def _package_video(
+        self,
+        media_id: int,
+        source: Path,
+        root: Path,
+        plan: dict[str, Any],
+        *,
+        progress: FfmpegProgressCallback | None = None,
+    ) -> None:
         output_dir = root / "video" / "source"
         output_dir.mkdir(parents=True, exist_ok=True)
         threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
@@ -703,7 +760,10 @@ class HlsManager:
             str(threads),
             *self._hls_output_args(output_dir),
         ]
-        self._run_ffmpeg(media_id, command, root / "logs" / "video.log")
+        if progress:
+            self._run_ffmpeg(media_id, command, root / "logs" / "video.log", progress=progress)
+        else:
+            self._run_ffmpeg(media_id, command, root / "logs" / "video.log")
 
     @staticmethod
     def _audio_bitrate(channels: int | None) -> str:
@@ -713,7 +773,15 @@ class HlsManager:
             return "320k"
         return "192k"
 
-    def _package_audio(self, media_id: int, source: Path, root: Path, plan: dict[str, Any]) -> str:
+    def _package_audio(
+        self,
+        media_id: int,
+        source: Path,
+        root: Path,
+        plan: dict[str, Any],
+        *,
+        progress: FfmpegProgressCallback | None = None,
+    ) -> str:
         name = f"{_safe_component(plan.get('language'), 'und')}-{int(plan['index'])}"
         output_dir = root / "audio" / name
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -733,7 +801,12 @@ class HlsManager:
             ]
         )
         source_channels = _integer(plan.get("channels"))
-        if plan["action"] != "copy" and output_channels and output_channels != source_channels:
+        if plan["action"] != "copy" and output_channels == 6:
+            # FFmpeg preserves 5.1(side) by emitting an AAC Program Config Element.
+            # Chromium rejects that PCE in fragmented MP4, so remap to the standard
+            # MPEG-4 5.1 channel configuration carried directly by AudioSpecificConfig.
+            audio_args.extend(["-ac", "6", "-channel_layout", "5.1"])
+        elif plan["action"] != "copy" and output_channels and output_channels != source_channels:
             audio_args.extend(["-ac", str(output_channels)])
         command = [
             "ffmpeg",
@@ -749,7 +822,15 @@ class HlsManager:
             *audio_args,
             *self._hls_output_args(output_dir),
         ]
-        self._run_ffmpeg(media_id, command, root / "logs" / f"audio-{name}.log")
+        if progress:
+            self._run_ffmpeg(
+                media_id,
+                command,
+                root / "logs" / f"audio-{name}.log",
+                progress=progress,
+            )
+        else:
+            self._run_ffmpeg(media_id, command, root / "logs" / f"audio-{name}.log")
         return name
 
     def _write_subtitle_playlist(self, output_dir: Path, duration_seconds: float) -> None:
@@ -873,14 +954,20 @@ class HlsManager:
         return average, peak
 
     @staticmethod
-    def _h264_codec_attribute(plan: dict[str, Any]) -> str:
-        if plan.get("action") == "transcode":
-            return "avc1.640028"
-        profile = str(plan.get("profile") or "").lower()
-        profile_idc = "64" if "high" in profile else "4d" if "main" in profile else "42"
-        level = _integer(plan.get("level")) or 40
-        level = max(0, min(255, level))
-        return f"avc1.{profile_idc}00{level:02x}"
+    def _h264_codec_attribute(init_path: Path) -> str:
+        """Return the exact RFC 6381 codec string carried by an AVC init segment."""
+        try:
+            payload = init_path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("HLS video init segment could not be read") from exc
+        marker = payload.find(b"avcC")
+        if marker < 4 or marker + 8 > len(payload):
+            raise RuntimeError("HLS video init segment has no AVC decoder configuration")
+        box_size = int.from_bytes(payload[marker - 4 : marker], "big")
+        if box_size < 12 or marker - 4 + box_size > len(payload) or payload[marker + 4] != 1:
+            raise RuntimeError("HLS video init segment has an invalid AVC decoder configuration")
+        profile, compatibility, level = payload[marker + 5 : marker + 8]
+        return f"avc1.{profile:02x}{compatibility:02x}{level:02x}"
 
     def _write_master(
         self,
@@ -942,7 +1029,7 @@ class HlsManager:
             video_average, video_peak = self._playlist_media_stats(root / "video" / "source" / "index.m3u8")
             average_bandwidth = max(1, video_average + audio_average)
             bandwidth = max(average_bandwidth, int((video_peak + audio_peak) * 1.1))
-            codecs = [self._h264_codec_attribute(video)]
+            codecs = [self._h264_codec_attribute(root / "video" / "source" / "init.mp4")]
             if audio_names:
                 codecs.append("mp4a.40.2")
             attributes = [f"BANDWIDTH={bandwidth}", f"AVERAGE-BANDWIDTH={average_bandwidth}", f'CODECS="{",".join(codecs)}"']
@@ -992,17 +1079,40 @@ class HlsManager:
         master_text = master.read_text(encoding="utf-8")
         if "#EXT-X-STREAM-INF:" not in master_text:
             raise RuntimeError("HLS master playlist has no playable variant")
-        audio_channel_attributes = re.finditer(
+        video_init = root / "video" / "source" / "init.mp4"
+        if video_init.is_file():
+            exact_video_codec = self._h264_codec_attribute(video_init)
+            declared_codecs = [
+                codec.strip().lower()
+                for value in re.findall(r'^#EXT-X-STREAM-INF:[^\n]*CODECS="([^"]+)"', master_text, re.MULTILINE)
+                for codec in value.split(",")
+            ]
+            if exact_video_codec.lower() not in declared_codecs:
+                raise RuntimeError(
+                    f"HLS master declares the wrong H.264 codec; expected {exact_video_codec}"
+                )
+        audio_channels = [
+            int(match.group(1))
+            for match in re.finditer(
             r'^#EXT-X-MEDIA:TYPE=AUDIO,[^\n]*CHANNELS="(\d+)(?:/[^\"]*)?"',
             master_text,
             re.MULTILINE,
-        )
-        for match in audio_channel_attributes:
-            channels = int(match.group(1))
+            )
+        ]
+        for channels in audio_channels:
             if channels > 6:
                 raise RuntimeError(
                     f"HLS audio rendition declares {channels} channels; browser-safe playback supports at most 5.1"
                 )
+        if 6 in audio_channels:
+            for init_path in sorted((root / "audio").glob("*/init.mp4")) if (root / "audio").exists() else []:
+                stream = self._probe_first_stream(init_path, "a:0")
+                channels = _integer(stream.get("channels")) or 0
+                channel_layout = str(stream.get("channel_layout") or "").lower()
+                if channels == 6 and channel_layout != "5.1":
+                    raise RuntimeError(
+                        "HLS audio init segment uses a nonstandard 5.1 channel configuration that Chromium rejects"
+                    )
         playlists = [master]
         visited: set[Path] = set()
         while playlists:
@@ -1046,6 +1156,33 @@ class HlsManager:
                     raise RuntimeError(f"HLS audio playlist does not contain AAC: {codecs}")
                 probed[str(playlist.relative_to(root))] = codecs
         return {"playlists": len(media_playlists) + 1, "streams": probed}
+
+    @staticmethod
+    def _probe_first_stream(path: Path, selector: str) -> dict[str, Any]:
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    selector,
+                    "-show_entries",
+                    "stream=codec_name,channels,channel_layout",
+                    "-of",
+                    "json",
+                    str(path),
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            payload = json.loads(result.stdout or "{}") if result.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            payload = {}
+        streams = payload.get("streams", [])
+        return streams[0] if streams and isinstance(streams[0], dict) else {}
 
     @staticmethod
     def _probe_playlist_codecs(playlist: Path) -> list[str]:
@@ -1095,6 +1232,8 @@ class HlsManager:
                 raise RuntimeError("Staged HLS package has invalid package metadata") from exc
             if str(metadata.get("version") or "") != version:
                 raise RuntimeError("Staged HLS package version does not match the lease")
+            if _integer(metadata.get("package_format_version")) != HLS_PACKAGE_FORMAT_VERSION:
+                raise RuntimeError("Staged HLS package format is not supported by this server")
             validation = self.validate_package(staged_root)
             final_root = self.version_dir(media_id, version)
             final_root.parent.mkdir(parents=True, exist_ok=True)
@@ -1147,25 +1286,49 @@ class HlsManager:
             work_items = (1 if hls_plan.get("video") else 0) + len(hls_plan.get("audio", [])) + len(
                 [item for item in hls_plan.get("subtitles", []) if item.get("kind") == "text" and item.get("action") != "unsupported"]
             )
+            duration = float(processing_plan["source"].get("duration_seconds") or 0)
             completed = 0
+
+            def ffmpeg_progress(stage: str, completed_items: int) -> FfmpegProgressCallback | None:
+                if not progress or duration <= 0:
+                    return None
+
+                def report_seconds(seconds: float) -> None:
+                    progress(stage, completed_items, work_items, seconds, duration)
+
+                return report_seconds
+
             try:
                 if progress:
-                    progress("processing", completed, max(1, work_items))
+                    progress("processing", completed, max(1, work_items), None, None)
                 if hls_plan.get("video"):
                     self._raise_if_cancelled(media_id)
-                    self._package_video(media_id, source, temporary_root, hls_plan["video"])
+                    self._package_video(
+                        media_id,
+                        source,
+                        temporary_root,
+                        hls_plan["video"],
+                        progress=ffmpeg_progress("video", completed),
+                    )
                     completed += 1
                     if progress:
-                        progress("video", completed, work_items)
+                        progress("video", completed, work_items, None, None)
                 audio_names: list[str] = []
                 for audio in hls_plan.get("audio", []):
                     self._raise_if_cancelled(media_id)
-                    audio_names.append(self._package_audio(media_id, source, temporary_root, audio))
+                    audio_names.append(
+                        self._package_audio(
+                            media_id,
+                            source,
+                            temporary_root,
+                            audio,
+                            progress=ffmpeg_progress("audio", completed),
+                        )
+                    )
                     completed += 1
                     if progress:
-                        progress("audio", completed, work_items)
+                        progress("audio", completed, work_items, None, None)
                 subtitle_names: list[str] = []
-                duration = float(processing_plan["source"].get("duration_seconds") or 0)
                 for subtitle in hls_plan.get("subtitles", []):
                     if subtitle.get("kind") != "text" or subtitle.get("action") == "unsupported":
                         continue
@@ -1173,7 +1336,7 @@ class HlsManager:
                     subtitle_names.append(self._package_subtitle(media_id, source, temporary_root, subtitle, duration))
                     completed += 1
                     if progress:
-                        progress("subtitles", completed, work_items)
+                        progress("subtitles", completed, work_items, None, None)
                 self._write_master(temporary_root, processing_plan, audio_names, subtitle_names)
                 (temporary_root / "probe.json").write_text(
                     json.dumps(source_probe, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
@@ -1183,7 +1346,16 @@ class HlsManager:
                 )
                 validation = self.validate_package(temporary_root)
                 (temporary_root / "package.json").write_text(
-                    json.dumps({"version": version, "validation": validation}, indent=2, sort_keys=True) + "\n",
+                    json.dumps(
+                        {
+                            "version": version,
+                            "package_format_version": HLS_PACKAGE_FORMAT_VERSION,
+                            "validation": validation,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
                     encoding="utf-8",
                 )
                 final_root.parent.mkdir(parents=True, exist_ok=True)
@@ -1193,7 +1365,7 @@ class HlsManager:
                     os.replace(temporary_root, final_root)
                 self._publish_current(media_id, version)
                 if progress:
-                    progress("ready", work_items, work_items)
+                    progress("ready", work_items, work_items, None, None)
                 return {
                     "status": "ready",
                     "mode": "remux" if (hls_plan.get("video") or {}).get("action") == "copy" else "transcode",
