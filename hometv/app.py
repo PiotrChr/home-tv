@@ -1475,6 +1475,8 @@ def playback_conversion_state_from_job(job: dict[str, Any]) -> dict[str, Any]:
         "track_current": job.get("track_current"),
         "track_total": job.get("track_total"),
         "percent": job.get("percent"),
+        "overall_percent": job.get("overall_percent"),
+        "stage": job.get("stage"),
         "seconds": job.get("seconds"),
         "eta_seconds": job.get("eta_seconds"),
         "estimated_completion_at": job.get("estimated_completion_at"),
@@ -1553,15 +1555,20 @@ def aggregate_playback_conversion_state(items: list[dict[str, Any]]) -> dict[str
         track_current = state.get("track_current")
         track_total = state.get("track_total")
         percent = state.get("percent")
+        overall_percent = state.get("overall_percent")
         try:
             track_total_number = float(track_total or 0)
             track_current_number = float(track_current or 0)
             percent_number = float(percent or 0)
+            overall_percent_number = float(overall_percent) if overall_percent is not None else None
         except (TypeError, ValueError):
             track_total_number = 0
             track_current_number = 0
             percent_number = 0
-        if track_total_number > 0:
+            overall_percent_number = None
+        if overall_percent_number is not None:
+            progress_units += max(0.0, min(1.0, overall_percent_number / 100.0))
+        elif track_total_number > 0:
             completed_tracks = max(0.0, track_current_number - 1)
             progress_units += max(0.0, min(1.0, (completed_tracks + (percent_number / 100.0)) / track_total_number))
         try:
@@ -6183,6 +6190,317 @@ def metric_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     return [row_to_dict(row) or {} for row in rows]
 
 
+def conversion_worker_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=max(30, int(settings.worker_heartbeat_seconds) * 3)
+    )
+    items: list[dict[str, Any]] = []
+    for row in conn.execute("SELECT * FROM conversion_workers ORDER BY lower(display_name), worker_id").fetchall():
+        item = row_to_dict(row) or {}
+        try:
+            item["path_prefixes"] = json.loads(str(item.get("path_prefixes") or "[]"))
+        except json.JSONDecodeError:
+            item["path_prefixes"] = []
+        try:
+            last_seen = datetime.fromisoformat(str(item.get("last_seen_at") or ""))
+            online = last_seen >= cutoff
+        except ValueError:
+            online = False
+        item["online"] = online
+        if not online:
+            item["status"] = "offline"
+        items.append(item)
+    jobs = conn.execute(
+        """
+        SELECT media_id, worker_id, progress, lease_expires_at, finalizing_at, updated_at
+          FROM playback_conversion_jobs
+         WHERE status = 'running' AND worker_kind = 'remote'
+         ORDER BY updated_at DESC
+        """
+    ).fetchall()
+    return {"items": items, "active_jobs": rows_to_dicts(jobs)}
+
+
+def health_check(name: str, status: str, detail: str, label: str | None = None) -> dict[str, str]:
+    default_labels = {
+        "healthy": "Healthy",
+        "warning": "Attention",
+        "error": "Unavailable",
+        "disabled": "Not configured",
+    }
+    return {
+        "name": name,
+        "status": status,
+        "label": label or default_labels.get(status, status.title()),
+        "detail": detail,
+    }
+
+
+def app_health_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    generated_at = datetime.now(timezone.utc)
+    conn.execute("SELECT 1").fetchone()
+    database_size = settings.db_path.stat().st_size if settings.db_path.exists() else 0
+
+    backend_items = [
+        health_check("Backend API", "healthy", f"Home TV {APP_VERSION} is responding."),
+        health_check("Database", "healthy", f"SQLite is responding · {database_size} bytes on disk."),
+    ]
+    for name, path in (("Data directory", settings.data_dir), ("Transcode directory", settings.transcode_dir)):
+        exists = path.exists()
+        writable = exists and os.access(path, os.W_OK)
+        backend_items.append(
+            health_check(
+                name,
+                "healthy" if writable else "error",
+                f"{path} · {'writable' if writable else 'missing or not writable'}",
+                "Writable" if writable else "Unavailable",
+            )
+        )
+    for name, _kind, path in settings.libraries:
+        backend_items.append(
+            health_check(
+                f"{name} library",
+                "healthy" if path.exists() else "warning",
+                str(path),
+                "Mounted" if path.exists() else "Missing",
+            )
+        )
+
+    desired_local_workers = max(0, int(settings.playback_conversion_workers))
+    with PLAYBACK_CONVERSION_WORKER_LOCK:
+        alive_local_workers = sum(worker.is_alive() for worker in PLAYBACK_CONVERSION_WORKERS)
+    if desired_local_workers == 0:
+        local_worker_check = health_check(
+            "Local conversion workers",
+            "disabled",
+            "Local conversion is disabled; queued work requires a remote worker.",
+            "Remote only",
+        )
+    elif alive_local_workers == 0:
+        local_worker_check = health_check(
+            "Local conversion workers",
+            "healthy",
+            (
+                f"{desired_local_workers} worker"
+                f"{'' if desired_local_workers == 1 else 's'} configured; "
+                "threads start when conversion work is queued."
+            ),
+            "Ready on demand",
+        )
+    else:
+        local_worker_check = health_check(
+            "Local conversion workers",
+            "healthy" if alive_local_workers >= desired_local_workers else "warning",
+            f"{alive_local_workers} of {desired_local_workers} configured workers are running.",
+            f"{alive_local_workers}/{desired_local_workers} online",
+        )
+
+    remote_snapshot = conversion_worker_snapshot(conn)
+    remote_workers = remote_snapshot["items"]
+    online_remote_workers = [worker for worker in remote_workers if worker.get("online")]
+    errored_remote_workers = [
+        worker for worker in remote_workers if worker.get("last_error") or worker.get("status") == "error"
+    ]
+    if not remote_workers:
+        remote_worker_check = health_check(
+            "Remote conversion workers",
+            "disabled",
+            "No remote conversion workers have registered.",
+            "None registered",
+        )
+    else:
+        remote_status = "healthy"
+        if errored_remote_workers or len(online_remote_workers) < len(remote_workers):
+            remote_status = "warning"
+        remote_worker_check = health_check(
+            "Remote conversion workers",
+            remote_status,
+            (
+                f"{len(online_remote_workers)} online of {len(remote_workers)} registered"
+                f" · {len(remote_snapshot['active_jobs'])} active jobs."
+            ),
+            f"{len(online_remote_workers)}/{len(remote_workers)} online",
+        )
+
+    conversion_counts = group_count_rows(
+        conn.execute(
+            "SELECT status AS name, COUNT(*) AS count FROM playback_conversion_jobs GROUP BY status"
+        ).fetchall()
+    )
+    failed_conversions = int(conversion_counts.get("error", 0))
+    conversion_queue_check = health_check(
+        "Conversion queue",
+        "warning" if failed_conversions else "healthy",
+        (
+            f"{conversion_counts.get('queued', 0)} queued · "
+            f"{conversion_counts.get('running', 0)} running · "
+            f"{failed_conversions} failed."
+        ),
+        "Failures present" if failed_conversions else "Operational",
+    )
+    worker_items = [local_worker_check, remote_worker_check, conversion_queue_check]
+    worker_items.extend(
+        health_check(
+            str(worker.get("display_name") or worker.get("worker_id") or "Remote worker"),
+            "healthy" if worker.get("online") and not worker.get("last_error") else "warning",
+            (
+                f"{worker.get('status') or 'unknown'} · "
+                f"{worker.get('active_jobs') or 0}/{worker.get('concurrency') or 1} active · "
+                f"last seen {worker.get('last_seen_at') or 'never'}"
+                + (f" · {worker.get('last_error')}" if worker.get("last_error") else "")
+            ),
+            "Online" if worker.get("online") else "Offline",
+        )
+        for worker in remote_workers
+    )
+
+    tmdb_configured = bool(settings.tmdb_api_key.strip() or settings.tmdb_read_access_token.strip())
+    omdb_configured = bool(settings.omdb_api_key.strip())
+    if tmdb_configured:
+        movie_discovery_detail = "TMDb is the primary movie and series discovery provider."
+        movie_discovery_status = "healthy"
+        movie_discovery_label = "TMDb"
+    elif omdb_configured:
+        movie_discovery_detail = "OMDb provides movie results; TVMaze provides series results."
+        movie_discovery_status = "healthy"
+        movie_discovery_label = "OMDb + TVMaze"
+    else:
+        movie_discovery_detail = "Using credential-free iTunes fallback for movies; results may be limited by region."
+        movie_discovery_status = "warning"
+        movie_discovery_label = "Fallback only"
+    search_items = [
+        health_check(
+            "Movie and series discovery",
+            movie_discovery_status,
+            movie_discovery_detail,
+            movie_discovery_label,
+        ),
+        health_check(
+            "TMDb",
+            "healthy" if tmdb_configured else "disabled",
+            "Primary movie and series search, artwork, and metadata.",
+            "Configured" if tmdb_configured else "Not configured",
+        ),
+        health_check(
+            "OMDb",
+            "healthy" if omdb_configured else "disabled",
+            "Movie search fallback and ratings metadata.",
+            "Configured" if omdb_configured else "Not configured",
+        ),
+        health_check(
+            "TVMaze",
+            "healthy" if settings.tvmaze_enabled else "disabled",
+            "Series discovery and episode metadata matching.",
+            "Enabled" if settings.tvmaze_enabled else "Disabled",
+        ),
+        health_check(
+            "MusicBrainz",
+            "healthy" if settings.musicbrainz_enabled else "disabled",
+            "Public album discovery.",
+            "Enabled" if settings.musicbrainz_enabled else "iTunes fallback",
+        ),
+    ]
+
+    subtitle_status = subtitle_providers.status()
+    configured_subtitles = [provider for provider in subtitle_status if provider["configured"]]
+    subtitle_items = [
+        health_check(
+            "Subtitle search",
+            "healthy" if configured_subtitles else "warning",
+            (
+                f"{len(configured_subtitles)} provider"
+                f"{'' if len(configured_subtitles) == 1 else 's'} configured · "
+                f"languages: {', '.join(settings.subtitle_language_list) or 'none'}."
+            ),
+            "Ready" if configured_subtitles else "Setup required",
+        )
+    ]
+    subtitle_items.extend(
+        health_check(
+            str(provider["label"]),
+            "healthy" if provider["configured"] else "disabled",
+            "Subtitle search and download provider.",
+            "Configured" if provider["configured"] else "Not configured",
+        )
+        for provider in subtitle_status
+    )
+
+    iptv_config = serialize_iptv_config(ensure_iptv_config(conn))
+    secret_key_secure = (
+        len(settings.secret_key) >= 32
+        and settings.secret_key not in {"dev-insecure-change-me", "change-me-generate-a-long-random-value"}
+    )
+    if settings.mail_provider == "disabled":
+        mail_status = "disabled"
+        mail_label = "Disabled"
+    elif settings.mail_enabled:
+        mail_status = "healthy"
+        mail_label = settings.mail_provider.title()
+    else:
+        mail_status = "warning"
+        mail_label = "Incomplete"
+    setup_items = [
+        health_check(
+            "Session signing key",
+            "healthy" if secret_key_secure else "error",
+            "Protects authenticated browser sessions.",
+            "Secure" if secret_key_secure else "Default or too short",
+        ),
+        health_check(
+            "AI recommendations",
+            "healthy" if settings.ai_enabled else "disabled",
+            "Requires API URL, API key, and model.",
+            "Configured" if settings.ai_enabled else "Not configured",
+        ),
+        health_check(
+            "Email delivery",
+            mail_status,
+            "Account recovery and important notification delivery.",
+            mail_label,
+        ),
+        health_check(
+            "Direct imports",
+            "healthy" if settings.enable_direct_downloads else "disabled",
+            f"Maximum direct import size: {settings.max_direct_download_gb} GB.",
+            "Enabled" if settings.enable_direct_downloads else "Disabled",
+        ),
+        health_check(
+            "Live TV",
+            "healthy" if iptv_config["enabled"] else "disabled",
+            (
+                f"{len(iptv_source_rows(conn, enabled_only=True))} enabled sources · "
+                f"{cached_iptv_channel_count(conn) if iptv_config['enabled'] else 0} cached channels."
+            ),
+            "Enabled" if iptv_config["enabled"] else "Disabled",
+        ),
+    ]
+
+    sections = [
+        {"id": "backend", "title": "Backend", "icon": "server", "items": backend_items},
+        {"id": "workers", "title": "Conversion workers", "icon": "cpu", "items": worker_items},
+        {"id": "search", "title": "Search integrations", "icon": "search", "items": search_items},
+        {"id": "subtitles", "title": "Subtitle integrations", "icon": "captions", "items": subtitle_items},
+        {"id": "setup", "title": "Setup", "icon": "settings-2", "items": setup_items},
+    ]
+    counts = {"healthy": 0, "warning": 0, "error": 0, "disabled": 0}
+    for section in sections:
+        for item in section["items"]:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+    overall_status = "error" if counts["error"] else "warning" if counts["warning"] else "healthy"
+    return {
+        "generated_at": generated_at.isoformat(),
+        "overall_status": overall_status,
+        "counts": counts,
+        "sections": sections,
+    }
+
+
+@app.get("/api/admin/health")
+def app_health(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    return app_health_snapshot(conn)
+
+
 @app.get("/api/admin/metrics")
 def app_metrics(user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)
@@ -6479,7 +6797,14 @@ def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3
          ORDER BY added_at DESC, id DESC
         """
     ).fetchall()
-    return [row for row in rows if not playback_conversion_ready(row)]
+    # A previously published package that becomes incompatible is rebuilt on
+    # demand when playback starts. Auto-queueing it here turns a format change
+    # into an unbounded whole-library migration after every restart or scan.
+    return [
+        row
+        for row in rows
+        if str(row["hls_status"] or "") != "ready" and not playback_conversion_ready(row)
+    ]
 
 
 def playback_conversion_queue_priority(source: str) -> int:
@@ -6672,6 +6997,8 @@ def queue_playback_conversion_rows(
             track_current=None,
             track_total=len(audio_tracks),
             percent=None,
+            overall_percent=None,
+            stage=None,
             seconds=None,
             eta_seconds=None,
             estimated_completion_at=None,
@@ -8643,34 +8970,7 @@ def register_worker(payload: WorkerRegistrationRequest, user: User, conn: Db) ->
 @app.get("/api/admin/conversion-workers")
 def admin_conversion_workers(user: User, conn: Db) -> dict[str, Any]:
     require_admin(user)
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        seconds=max(30, int(settings.worker_heartbeat_seconds) * 3)
-    )
-    items: list[dict[str, Any]] = []
-    for row in conn.execute("SELECT * FROM conversion_workers ORDER BY lower(display_name), worker_id").fetchall():
-        item = row_to_dict(row) or {}
-        try:
-            item["path_prefixes"] = json.loads(str(item.get("path_prefixes") or "[]"))
-        except json.JSONDecodeError:
-            item["path_prefixes"] = []
-        try:
-            last_seen = datetime.fromisoformat(str(item.get("last_seen_at") or ""))
-            online = last_seen >= cutoff
-        except ValueError:
-            online = False
-        item["online"] = online
-        if not online:
-            item["status"] = "offline"
-        items.append(item)
-    jobs = conn.execute(
-        """
-        SELECT media_id, worker_id, progress, lease_expires_at, finalizing_at, updated_at
-          FROM playback_conversion_jobs
-         WHERE status = 'running' AND worker_kind = 'remote'
-         ORDER BY updated_at DESC
-        """
-    ).fetchall()
-    return {"items": items, "active_jobs": rows_to_dicts(jobs)}
+    return conversion_worker_snapshot(conn)
 
 
 @app.post("/api/workers/conversions/claim")
@@ -8796,6 +9096,8 @@ def heartbeat_worker_conversion(
         current=payload.current,
         total=payload.total,
         percent=payload.percent,
+        overall_percent=payload.percent,
+        stage=payload.stage,
         error="",
     )
     touch_conversion_worker(conn, payload.worker_id, status="working")
@@ -9276,6 +9578,8 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             track_current=None,
             track_total=None,
             percent=0.0,
+            overall_percent=0.0,
+            stage="probing",
             seconds=None,
             eta_seconds=None,
             estimated_completion_at=None,
@@ -9342,22 +9646,79 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             height=video.get("height"),
         )
 
-        def report(stage: str, current: int, total: int) -> None:
-            percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
-            label = {
-                "processing": "Building HLS package.",
-                "video": "Video rendition packaged.",
-                "audio": "Audio rendition packaged.",
-                "subtitles": "Subtitle rendition packaged.",
-                "ready": "Validating and publishing HLS package.",
-            }.get(stage, "Building HLS package.")
+        active_stage: tuple[str, int] | None = None
+        stage_started_at = 0.0
+
+        def report(
+            stage: str,
+            current: int,
+            total: int,
+            seconds: float | None = None,
+            expected_duration: float | None = None,
+        ) -> None:
+            nonlocal active_stage, stage_started_at
+            partial = seconds is not None and expected_duration is not None and expected_duration > 0
+            overall_percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
+            track_current: int | None = None
+            track_total: int | None = None
+            eta_seconds: float | None = None
+            if partial:
+                stage_key = (stage, current)
+                now = time.monotonic()
+                if active_stage != stage_key:
+                    active_stage = stage_key
+                    stage_started_at = now
+                stage_fraction = max(0.0, min(1.0, float(seconds) / float(expected_duration)))
+                percent = stage_fraction * 100.0
+                overall_percent = (
+                    max(0.0, min(100.0, (current + stage_fraction) / total * 100.0))
+                    if total > 0
+                    else percent
+                )
+                track_current = min(total, current + 1) if total > 0 else current + 1
+                track_total = total if total > 0 else 1
+                eta_seconds = playback_conversion_eta_seconds(
+                    track_started_at=stage_started_at,
+                    now=now,
+                    expected_duration_seconds=expected_duration,
+                    converted_seconds=seconds,
+                    track_number=1,
+                    track_total=1,
+                )
+                stage_label = {
+                    "video": "Encoding video rendition.",
+                    "audio": "Encoding audio rendition.",
+                }.get(stage, "Encoding HLS rendition.")
+                eta_label = playback_conversion_eta_label(eta_seconds)
+                detail = f"{stage_label} Step {track_current}/{track_total} · {percent:.0f}%"
+                if eta_label:
+                    detail += f" · ETA {eta_label}"
+            else:
+                active_stage = None
+                stage_started_at = 0.0
+                percent = overall_percent
+                detail = {
+                    "processing": "Building HLS package.",
+                    "video": "Video rendition packaged.",
+                    "audio": "Audio rendition packaged.",
+                    "subtitles": "Subtitle rendition packaged.",
+                    "ready": "Validating and publishing HLS package.",
+                }.get(stage, "Building HLS package.")
+                detail = f"{detail} {current}/{total}"
             playback_conversion_job_update(
                 media_id,
                 status="running",
-                detail=f"{label} {current}/{total}",
+                stage=stage,
+                detail=detail,
                 current=current,
                 total=total,
+                track_current=track_current,
+                track_total=track_total,
                 percent=percent,
+                overall_percent=overall_percent,
+                seconds=seconds,
+                eta_seconds=eta_seconds,
+                estimated_completion_at=playback_conversion_estimated_completion_at(eta_seconds),
                 error="",
             )
 
@@ -9560,6 +9921,8 @@ def get_media_playback_conversion(media_id: int, user: User, conn: Db) -> dict[s
         "track_current": None,
         "track_total": None,
         "percent": None,
+        "overall_percent": None,
+        "stage": None,
         "seconds": None,
         "eta_seconds": None,
         "estimated_completion_at": None,

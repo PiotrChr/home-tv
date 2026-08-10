@@ -1096,6 +1096,13 @@ def clear_tv_identity(item: dict[str, Any]) -> dict[str, Any]:
 
 def media_duplicate_key(item: dict[str, Any]) -> tuple[Any, ...]:
     kind = item.get("kind")
+    if kind == "tv":
+        show_title = str(item.get("show_title") or "").strip().casefold()
+        season_number = item.get("season_number")
+        episode_number = item.get("episode_number")
+        if show_title and season_number is not None and episode_number is not None:
+            return ("tv-episode", show_title, int(season_number), int(episode_number))
+        return ("media", item.get("id"))
     if kind not in MOVIE_LIKE_KINDS:
         return ("media", item.get("id"))
     title = str(item.get("sort_title") or item.get("title") or "").strip().lower()
@@ -1144,7 +1151,7 @@ def dedupe_media_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def mark_duplicate_media(conn: sqlite3.Connection) -> int:
-    rows = conn.execute("SELECT * FROM media WHERE kind IN ('movie', 'video')").fetchall()
+    rows = conn.execute("SELECT * FROM media WHERE kind IN ('movie', 'video', 'tv')").fetchall()
     items = media_rows_to_dicts(rows)
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for item in items:

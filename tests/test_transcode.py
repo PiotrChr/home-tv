@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
@@ -26,6 +27,79 @@ def require_ffmpeg() -> None:
 
 def run(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, check=True, text=True, capture_output=True)
+
+
+def test_run_ffmpeg_reports_machine_readable_output_time(tmp_path: Path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    popen_calls: list[tuple[list[str], dict]] = []
+
+    class FakeProcess:
+        stdout = io.StringIO(
+            "\n".join(
+                [
+                    "frame=12",
+                    "out_time_us=1500000",
+                    "progress=continue",
+                    "out_time_us=N/A",
+                    "out_time_us=3250000",
+                    "progress=end",
+                    "",
+                ]
+            )
+        )
+
+        @staticmethod
+        def wait() -> int:
+            return 0
+
+    def fake_popen(command, **kwargs):
+        popen_calls.append((command, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", fake_popen)
+    reported_seconds: list[float] = []
+
+    manager._run_ffmpeg(
+        7,
+        ["ffmpeg", "-hide_banner", "-i", "/media/movie.mkv", "/tmp/output.m3u8"],
+        tmp_path / "video.log",
+        progress=reported_seconds.append,
+    )
+
+    command, kwargs = popen_calls[0]
+    assert command[:5] == ["ffmpeg", "-progress", "pipe:1", "-nostats", "-hide_banner"]
+    assert kwargs["stdout"] is subprocess.PIPE
+    assert kwargs["text"] is True
+    assert reported_seconds == [1.5, 3.25]
+    assert not manager.processes
+
+
+def test_run_ffmpeg_reports_real_partial_progress(tmp_path: Path) -> None:
+    require_ffmpeg()
+    manager = HlsManager(DummySettings(tmp_path))  # type: ignore[arg-type]
+    reported_seconds: list[float] = []
+
+    manager._run_ffmpeg(
+        8,
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=24:duration=1",
+            "-f",
+            "null",
+            "-",
+        ],
+        tmp_path / "ffmpeg.log",
+        progress=reported_seconds.append,
+    )
+
+    assert reported_seconds
+    assert max(reported_seconds) >= 1.0
 
 
 def test_probe_source_retries_a_transient_timeout(tmp_path: Path, monkeypatch) -> None:
@@ -108,6 +182,7 @@ def make_source(
     profile: str = "high",
     gop: int = 96,
     audio_codecs: tuple[str, ...] = ("aac", "ac3"),
+    audio_channel_layout: str | None = None,
 ) -> Path:
     require_ffmpeg()
     command = [
@@ -122,7 +197,12 @@ def make_source(
         f"testsrc2=size=320x180:rate=24:duration={duration}",
     ]
     for index in range(len(audio_codecs)):
-        command.extend(["-f", "lavfi", "-i", f"sine=frequency={440 + index * 440}:sample_rate=48000:duration={duration}"])
+        audio_source = (
+            f"anullsrc=channel_layout={audio_channel_layout}:sample_rate=48000:duration={duration}"
+            if audio_channel_layout
+            else f"sine=frequency={440 + index * 440}:sample_rate=48000:duration={duration}"
+        )
+        command.extend(["-f", "lavfi", "-i", audio_source])
     command.extend(["-map", "0:v:0"])
     for index in range(len(audio_codecs)):
         command.extend(["-map", f"{index + 1}:a:0"])
@@ -154,6 +234,13 @@ def make_source(
 def probe_codecs(path: Path) -> list[str]:
     result = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "json", str(path)])
     return [stream["codec_name"] for stream in json.loads(result.stdout)["streams"]]
+
+
+def avc_codec_from_init(path: Path) -> str:
+    payload = path.read_bytes()
+    marker = payload.index(b"avcC")
+    profile, compatibility, level = payload[marker + 5 : marker + 8]
+    return f"avc1.{profile:02x}{compatibility:02x}{level:02x}"
 
 
 def combined_first_segment(playlist: Path) -> Path:
@@ -252,6 +339,7 @@ def test_seven_channel_aac_is_downmixed_to_browser_safe_5_1(tmp_path, monkeypatc
     command = commands[0]
     assert command[command.index("-c:a") + 1] == "aac"
     assert command[command.index("-ac") + 1] == "6"
+    assert command[command.index("-channel_layout") + 1] == "5.1"
 
     playlist = root / "audio" / "eng-0" / "index.m3u8"
     playlist.write_text("#EXTM3U\n#EXTINF:4.0,\nsegment_00000.m4s\n#EXT-X-ENDLIST\n", encoding="utf-8")
@@ -261,6 +349,32 @@ def test_seven_channel_aac_is_downmixed_to_browser_safe_5_1(tmp_path, monkeypatc
     master = (root / "master.m3u8").read_text(encoding="utf-8")
     assert 'CHANNELS="6"' in master
     assert 'CHANNELS="7"' not in master
+
+
+def test_aac_5_1_side_is_normalized_instead_of_copied(tmp_path) -> None:
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    probe = {
+        "format": {"duration": "120", "format_name": "matroska"},
+        "streams": [
+            {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "profile": "LC",
+                "sample_rate": "48000",
+                "channels": 6,
+                "channel_layout": "5.1(side)",
+                "tags": {"language": "eng"},
+                "disposition": {"default": 1},
+            }
+        ],
+    }
+
+    audio = manager.build_plan(Path("/media/movie.mkv"), probe)["hls"]["audio"][0]
+
+    assert audio["action"] == "transcode"
+    assert audio["output_channels"] == 6
+    assert "browser-safe 5.1 normalization" in audio["reason"]
 
 
 def test_processing_plan_ignores_attached_cover_art_video_stream(tmp_path) -> None:
@@ -395,6 +509,110 @@ def test_package_builds_shared_video_alternate_audio_master_and_atomic_version(t
     assert all(probe_codecs(playlist) == ["aac"] for playlist in audio_playlists)
     assert probe_codecs(root / "video" / "source" / "index.m3u8") == ["h264"]
     assert manager.validate_package(root)["playlists"] == 4
+
+
+def test_copied_main_profile_video_declares_exact_avc_decoder_configuration(tmp_path: Path) -> None:
+    source = make_source(
+        tmp_path / "main-eac3.mkv",
+        duration=5,
+        profile="main",
+        gop=48,
+        audio_codecs=("eac3",),
+        audio_channel_layout="5.1(side)",
+    )
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+
+    result = manager.package(17, source)
+
+    assert result["plan"]["hls"]["video"]["action"] == "copy"
+    assert result["plan"]["hls"]["audio"][0]["action"] == "transcode"
+    root = manager.published_root(17)
+    assert root is not None
+    expected_codec = avc_codec_from_init(root / "video" / "source" / "init.mp4")
+    master = root / "master.m3u8"
+    assert f'CODECS="{expected_codec},mp4a.40.2"' in master.read_text(encoding="utf-8")
+    package_metadata = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    assert package_metadata["package_format_version"] == 3
+    assert manager.package_ready(17) is True
+
+    (root / "package.json").write_text(
+        json.dumps({**package_metadata, "package_format_version": 2}),
+        encoding="utf-8",
+    )
+    assert manager.package_ready(17) is True
+    (root / "package.json").write_text(json.dumps(package_metadata), encoding="utf-8")
+
+    audio_init = next((root / "audio").glob("*/init.mp4"))
+    audio_stream = json.loads(
+        run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=channels,channel_layout,extradata_size",
+                "-of",
+                "json",
+                str(audio_init),
+            ]
+        ).stdout
+    )["streams"][0]
+    assert audio_stream["channels"] == 6
+    assert audio_stream["channel_layout"] == "5.1"
+    assert audio_stream["extradata_size"] < 10
+
+    wrong_codec = "avc1.4d0028" if expected_codec != "avc1.4d0028" else "avc1.4d4028"
+    master.write_text(
+        master.read_text(encoding="utf-8").replace(expected_codec, wrong_codec),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="wrong H.264 codec"):
+        manager.validate_package(root, probe_streams=False)
+    assert manager.package_ready(17) is False
+
+
+def test_package_ready_rejects_legacy_aac_5_1_program_config_element(tmp_path: Path) -> None:
+    source = make_source(
+        tmp_path / "side-layout.mkv",
+        duration=2,
+        audio_codecs=("eac3",),
+        audio_channel_layout="5.1(side)",
+    )
+    manager = HlsManager(DummySettings(tmp_path / "hls"))  # type: ignore[arg-type]
+    manager.package(18, source)
+    root = manager.published_root(18)
+    assert root is not None
+    audio_dir = next((root / "audio").iterdir())
+
+    run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            str(source),
+            "-map",
+            "0:1",
+            "-vn",
+            "-sn",
+            "-c:a",
+            "aac",
+            "-profile:a",
+            "aac_low",
+            "-b:a",
+            "512k",
+            "-ar",
+            "48000",
+            *manager._hls_output_args(audio_dir),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="Chromium rejects"):
+        manager.validate_package(root, probe_streams=False)
+    assert manager.package_ready(18) is False
 
 
 def test_package_transcodes_high10_video_and_ac3_audio_to_h264_aac(tmp_path) -> None:

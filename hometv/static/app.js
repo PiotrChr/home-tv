@@ -204,6 +204,7 @@ const UI_TRANSLATIONS = {
   "Metrics": { pl: "Metryki", de: "Metriken", fr: "Métriques", it: "Metriche", es: "Métricas", zh: "指标", ja: "指標" },
   "Feedback": { pl: "Opinie", de: "Feedback", fr: "Retours", it: "Feedback", es: "Comentarios", zh: "反馈", ja: "フィードバック" },
   "Requests": { pl: "Prośby", de: "Anfragen", fr: "Demandes", it: "Richieste", es: "Solicitudes", zh: "请求", ja: "リクエスト" },
+  "Health": { pl: "Stan", de: "Status", fr: "Santé", it: "Stato", es: "Estado", zh: "运行状况", ja: "稼働状況" },
   "Imports": { pl: "Importy", de: "Importe", fr: "Imports", it: "Importazioni", es: "Importaciones", zh: "导入", ja: "インポート" },
   "Resume": { pl: "Wznów", de: "Fortsetzen", fr: "Reprendre", it: "Riprendi", es: "Reanudar", zh: "继续", ja: "再開" },
   "Movies": { pl: "Filmy", de: "Filme", fr: "Films", it: "Film", es: "Películas", zh: "电影", ja: "映画" },
@@ -225,6 +226,7 @@ const UI_TRANSLATIONS = {
   "Dashboard overview": { pl: "Przegląd panelu", de: "Übersicht des Dashboards", fr: "Vue du tableau de bord", it: "Panoramica dashboard", es: "Vista del panel", zh: "仪表盘概览", ja: "ダッシュボード概要" },
   "User preferences": { pl: "Preferencje użytkownika", de: "Benutzereinstellungen", fr: "Préférences utilisateur", it: "Preferenze utente", es: "Preferencias de usuario", zh: "用户偏好", ja: "ユーザー設定" },
   "App metrics": { pl: "Metryki aplikacji", de: "App-Metriken", fr: "Métriques de l'application", it: "Metriche app", es: "Métricas de la app", zh: "应用指标", ja: "アプリ指標" },
+  "System health": { pl: "Stan systemu", de: "Systemstatus", fr: "Santé du système", it: "Stato del sistema", es: "Estado del sistema", zh: "系统运行状况", ja: "システム稼働状況" },
   "User feedback": { pl: "Opinie użytkowników", de: "Benutzerfeedback", fr: "Retours utilisateurs", it: "Feedback utenti", es: "Comentarios de usuarios", zh: "用户反馈", ja: "ユーザーフィードバック" },
   "Movie requests": { pl: "Prośby o filmy", de: "Filmanfragen", fr: "Demandes de films", it: "Richieste film", es: "Solicitudes de películas", zh: "电影请求", ja: "映画リクエスト" },
   "Direct URL imports": { pl: "Importy z URL", de: "Direkte URL-Importe", fr: "Imports URL directs", it: "Import URL diretti", es: "Importaciones por URL", zh: "直接 URL 导入", ja: "直接 URL インポート" },
@@ -244,6 +246,7 @@ const UI_TRANSLATIONS = {
   "Admin access required": { pl: "Wymagany dostęp admina", de: "Adminzugriff erforderlich", fr: "Accès admin requis", it: "Accesso admin richiesto", es: "Se requiere acceso admin", zh: "需要管理员权限", ja: "管理者権限が必要です" },
   "Imports are only available to admins.": { pl: "Importy są dostępne tylko dla adminów.", de: "Importe sind nur für Admins verfügbar.", fr: "Les imports sont réservés aux admins.", it: "Le importazioni sono disponibili solo agli admin.", es: "Las importaciones solo están disponibles para admins.", zh: "导入仅管理员可用。", ja: "インポートは管理者のみ利用できます。" },
   "Metrics are only available to admins.": { pl: "Metryki są dostępne tylko dla adminów.", de: "Metriken sind nur für Admins verfügbar.", fr: "Les métriques sont réservées aux admins.", it: "Le metriche sono disponibili solo agli admin.", es: "Las métricas solo están disponibles para admins.", zh: "指标仅管理员可用。", ja: "指標は管理者のみ利用できます。" },
+  "Health is only available to admins.": { pl: "Stan systemu jest dostępny tylko dla adminów.", de: "Der Systemstatus ist nur für Admins verfügbar.", fr: "La santé du système est réservée aux admins.", it: "Lo stato del sistema è disponibile solo agli admin.", es: "El estado del sistema solo está disponible para admins.", zh: "系统运行状况仅管理员可用。", ja: "システム稼働状況は管理者のみ利用できます。" },
   "Feedback is only available to admins.": { pl: "Opinie są dostępne tylko dla adminów.", de: "Feedback ist nur für Admins verfügbar.", fr: "Les retours sont réservés aux admins.", it: "Il feedback è disponibile solo agli admin.", es: "Los comentarios solo están disponibles para admins.", zh: "反馈仅管理员可用。", ja: "フィードバックは管理者のみ利用できます。" },
   "Movie requests are only available to admins.": { pl: "Prośby o filmy są dostępne tylko dla adminów.", de: "Filmanfragen sind nur für Admins verfügbar.", fr: "Les demandes de films sont réservées aux admins.", it: "Le richieste film sono disponibili solo agli admin.", es: "Las solicitudes de películas solo están disponibles para admins.", zh: "电影请求仅管理员可用。", ja: "映画リクエストは管理者のみ利用できます。" },
   "Scan complete": { pl: "Skanowanie zakończone", de: "Scan abgeschlossen", fr: "Analyse terminée", it: "Scansione completata", es: "Escaneo completo", zh: "扫描完成", ja: "スキャン完了" },
@@ -693,6 +696,7 @@ function parseAppRoute(pathname = window.location.pathname) {
   if (section === "feedback") return { ...route, view: "feedback", title: "Feedback" };
   if (section === "requests") return { ...route, view: "movie-requests", title: "Requests" };
   if (section === "metrics") return { ...route, view: "metrics", title: "Metrics" };
+  if (section === "health") return { ...route, view: "health", title: "Health" };
   if (section === "imports" || section === "downloads") return { ...route, view: "downloads", title: "Imports" };
   return route;
 }
@@ -734,6 +738,7 @@ function routeForState() {
   if (state.view === "feedback") return "/feedback";
   if (state.view === "movie-requests") return "/requests";
   if (state.view === "metrics") return "/metrics";
+  if (state.view === "health") return "/health";
   if (state.view === "downloads") return "/imports";
   return "/";
 }
@@ -1562,6 +1567,9 @@ function bindEvents() {
   });
   el("events-refresh").addEventListener("click", () => loadBackendEvents({ reset: true }).catch((error) => {
     showToast("Events refresh failed", error.message, 8000);
+  }));
+  el("health-refresh").addEventListener("click", () => loadAppHealth().catch((error) => {
+    showToast("Health refresh failed", error.message, 8000);
   }));
   el("events-latest").addEventListener("click", () => loadBackendEvents({ latest: true }).catch((error) => {
     showToast("Events refresh failed", error.message, 8000);
@@ -2548,6 +2556,22 @@ async function loadCurrentView() {
     await loadAppMetrics();
     return;
   }
+  if (state.view === "health") {
+    if (!isAdmin()) {
+      showToast("Admin access required", "Health is only available to admins.");
+      state.view = "dashboard";
+      state.kind = "all";
+      state.filters = {};
+      el("view-title").textContent = "Dashboard";
+      updateRoute({ replace: true });
+      el("dashboard-view").classList.remove("hidden");
+      await loadDashboard();
+      return;
+    }
+    el("health-view").classList.remove("hidden");
+    await loadAppHealth();
+    return;
+  }
   if (state.view === "events") {
     if (!isAdmin()) {
       showToast("Admin access required", "Backend events are only available to admins.");
@@ -2665,6 +2689,7 @@ function hideViews() {
     "feedback-view",
     "movie-requests-view",
     "metrics-view",
+    "health-view",
     "notifications-view",
   ].forEach((id) => {
     el(id).classList.add("hidden");
@@ -5573,6 +5598,87 @@ function closeAdminDetailDialog() {
   updateOverlayScrollLock();
 }
 
+async function loadAppHealth() {
+  return withLoading("Loading system health", async () => {
+    const health = await api("/api/admin/health");
+    renderAppHealth(health);
+  });
+}
+
+function renderAppHealth(health) {
+  const status = healthStatusName(health.overall_status);
+  const statusLabel = {
+    healthy: "Healthy",
+    warning: "Needs attention",
+    error: "Issues detected",
+  }[status] || "Unknown";
+  el("health-generated").textContent = health.generated_at
+    ? `Updated ${formatDateTime(health.generated_at)} · External providers are not actively probed.`
+    : "External providers are not actively probed.";
+  el("health-summary").innerHTML = `
+    ${healthSummaryCard("Overall", statusLabel, "Runtime and configuration", status)}
+    ${healthSummaryCard("Healthy", health.counts?.healthy || 0, "Operational checks", "healthy")}
+    ${healthSummaryCard("Attention", health.counts?.warning || 0, "Review recommended", "warning")}
+    ${healthSummaryCard("Unavailable", health.counts?.error || 0, "Action required", "error")}
+  `;
+  const sections = el("health-sections");
+  sections.innerHTML = "";
+  for (const section of health.sections || []) {
+    sections.appendChild(healthPanel(section));
+  }
+  icons();
+}
+
+function healthStatusName(status) {
+  return ["healthy", "warning", "error", "disabled"].includes(status) ? status : "disabled";
+}
+
+function healthSummaryCard(label, value, detail, status) {
+  const normalized = healthStatusName(status);
+  return `
+    <div class="metric health-metric health-metric-${normalized}">
+      <strong>${escapeHtml(value)}</strong>
+      <span>${escapeHtml(label)}</span>
+      <small>${escapeHtml(detail)}</small>
+    </div>
+  `;
+}
+
+function healthPanel(section) {
+  const panel = document.createElement("section");
+  panel.className = "metrics-panel health-panel";
+  panel.innerHTML = `
+    <div class="catalog-section-heading">
+      <span><i data-lucide="${escapeHtml(section.icon || "activity")}"></i></span>
+      <div><h3>${escapeHtml(section.title || "Health")}</h3></div>
+    </div>
+    <div class="health-list">
+      ${(section.items || []).map(healthRowMarkup).join("") || '<div class="muted-row">No checks available.</div>'}
+    </div>
+  `;
+  return panel;
+}
+
+function healthRowMarkup(item) {
+  const status = healthStatusName(item.status);
+  const icon = {
+    healthy: "circle-check",
+    warning: "triangle-alert",
+    error: "circle-x",
+    disabled: "circle-minus",
+  }[status];
+  return `
+    <div class="health-row health-row-${status}">
+      <span class="health-row-icon"><i data-lucide="${icon}"></i></span>
+      <span class="health-row-copy">
+        <strong>${escapeHtml(item.name || "Check")}</strong>
+        <small>${escapeHtml(item.detail || "")}</small>
+      </span>
+      <span class="health-status health-status-${status}">${escapeHtml(item.label || status)}</span>
+    </div>
+  `;
+}
+
 async function loadAppMetrics() {
   return withLoading("Loading app metrics", async () => {
     const metrics = await api("/api/admin/metrics");
@@ -6297,6 +6403,8 @@ function updateMediaDetailPlaybackConversionBadge(mediaId, conversion) {
 }
 
 function conversionToastPercent(conversion) {
+  const overallPercent = conversion?.overall_percent == null ? Number.NaN : Number(conversion.overall_percent);
+  if (Number.isFinite(overallPercent)) return overallPercent;
   const percent = Number(conversion?.percent);
   if (Number.isFinite(percent)) return percent;
   if (conversion?.status === "ready") return 100;

@@ -858,6 +858,51 @@ def test_mark_duplicate_media_flags_movie_card_duplicates() -> None:
     assert {row["duplicate_of_id"] for row in hidden} == {keep_id}
 
 
+def test_mark_duplicate_media_flags_duplicate_tv_episodes() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    keep_id = upsert_media(
+        conn,
+        {
+            "path": "/data/tv/1670/Season 03/1670.S03E01.h264.mkv",
+            "title": "Matura Sarmacka",
+            "sort_title": "matura sarmacka",
+            "kind": "tv",
+            "library": "TV",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 1_700_000_000,
+            "show_title": "1670",
+            "season_number": 3,
+            "episode_number": 1,
+            "source": "filesystem",
+        },
+    )
+    duplicate_id = upsert_media(
+        conn,
+        {
+            "path": "/downloads/1670/S03/1670.S03E01.h265.mkv",
+            "title": "Matura Sarmacka",
+            "sort_title": "matura sarmacka",
+            "kind": "tv",
+            "library": "Downloads",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 800_000_000,
+            "show_title": "1670",
+            "season_number": 3,
+            "episode_number": 1,
+            "source": "filesystem",
+        },
+    )
+
+    assert mark_duplicate_media(conn) == 1
+    assert conn.execute(
+        "SELECT duplicate_of_id FROM media WHERE id = ?", (duplicate_id,)
+    ).fetchone()["duplicate_of_id"] == keep_id
+
+
 def test_scan_upsert_preserves_plex_identity() -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
