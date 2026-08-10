@@ -99,7 +99,10 @@ def test_run_ffmpeg_reports_real_partial_progress(tmp_path: Path) -> None:
     )
 
     assert reported_seconds
-    assert max(reported_seconds) >= 1.0
+    # FFmpeg reports the timestamp of the last emitted frame rather than the
+    # requested source duration. At 24 fps, a one-second source can therefore
+    # finish at 23/24s (0.958333) on some FFmpeg builds.
+    assert max(reported_seconds) >= 0.9
 
 
 def test_probe_source_retries_a_transient_timeout(tmp_path: Path, monkeypatch) -> None:
