@@ -4648,6 +4648,7 @@ def run_ai_label_cleanup_batch(
         cleanup_log.append(entry)
     if apply_updates:
         album_repairs = repair_music_album_index(conn)
+        mark_duplicate_media(conn)
         if commit:
             conn.commit()
     items, _ = media_items_by_ids(conn, found_ids)
@@ -4803,6 +4804,7 @@ def run_ai_label_cleanup(
                 min(batch_index * AI_LABEL_BATCH_SIZE, len(candidates)),
                 len(candidates),
             )
+    mark_duplicate_media(conn)
     if commit:
         conn.commit()
     result = summary()
@@ -6774,6 +6776,47 @@ def media_paths(conn: sqlite3.Connection) -> set[str]:
     return {str(row["path"]) for row in conn.execute("SELECT path FROM media").fetchall()}
 
 
+def rebind_moved_stage_media(
+    live_conn: sqlite3.Connection,
+    media_rows: list[sqlite3.Row],
+    pruned_paths: set[str],
+) -> set[str]:
+    """Preserve media IDs when a staged scan proves an exact file moved.
+
+    ``upsert_media`` reuses the staged row by source fingerprint. Mirror that
+    path change in the live database before pruning so HLS packages, progress,
+    lists, and watch history keep their stable media ID across mount changes.
+    """
+    rebound: set[str] = set()
+    now = utcnow()
+    for row in media_rows:
+        stage_id = int(row["id"])
+        stage_path = str(row["path"])
+        stage_fingerprint = str(row["source_fingerprint"] or "")
+        if not stage_fingerprint:
+            continue
+        live_row = live_conn.execute(
+            "SELECT id, path, source_fingerprint FROM media WHERE id = ?",
+            (stage_id,),
+        ).fetchone()
+        if not live_row:
+            continue
+        old_path = str(live_row["path"])
+        if old_path == stage_path or old_path not in pruned_paths:
+            continue
+        if str(live_row["source_fingerprint"] or "") != stage_fingerprint:
+            continue
+        path_owner = live_conn.execute("SELECT id FROM media WHERE path = ?", (stage_path,)).fetchone()
+        if path_owner and int(path_owner["id"]) != stage_id:
+            continue
+        live_conn.execute(
+            "UPDATE media SET path = ?, library = ?, updated_at = ?, last_seen_at = ? WHERE id = ?",
+            (stage_path, row["library"], now, now, stage_id),
+        )
+        rebound.add(old_path)
+    return rebound
+
+
 def publish_staged_catalog(
     stage_path: Path,
     pruned_paths: set[str],
@@ -6796,7 +6839,8 @@ def publish_staged_catalog(
             progress("publishing", "Publishing updated catalog", current, total)
         live_conn.execute("BEGIN IMMEDIATE")
         try:
-            for path in pruned_paths:
+            moved_paths = rebind_moved_stage_media(live_conn, media_rows, pruned_paths)
+            for path in pruned_paths - moved_paths:
                 live_conn.execute("DELETE FROM media WHERE path = ?", (path,))
             stage_to_live_media_ids: dict[int, int] = {}
             path_to_live_media_ids: dict[str, int] = {}

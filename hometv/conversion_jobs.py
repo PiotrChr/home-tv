@@ -209,10 +209,10 @@ def _claim(
     conn.execute("BEGIN IMMEDIATE")
     try:
         params: tuple[Any, ...]
-        where = "status = 'queued'"
+        where = "job.status = 'queued' AND media.duplicate_of_id IS NULL"
         params = ()
         if media_id is not None:
-            where += " AND media_id = ?"
+            where += " AND job.media_id = ?"
             params = (int(media_id),)
         if eligible_path_prefixes and media_id is None:
             candidates = conn.execute(
@@ -221,7 +221,7 @@ def _claim(
                   FROM playback_conversion_jobs job
                   JOIN media ON media.id = job.media_id
                  WHERE {where}
-                 ORDER BY priority, created_at, media_id
+                 ORDER BY job.priority, job.created_at, job.media_id
                  LIMIT 500
                 """,
                 params,
@@ -237,10 +237,11 @@ def _claim(
         else:
             row = conn.execute(
                 f"""
-                SELECT *
-                  FROM playback_conversion_jobs
+                SELECT job.*
+                  FROM playback_conversion_jobs job
+                  JOIN media ON media.id = job.media_id
                  WHERE {where}
-                 ORDER BY priority, created_at, media_id
+                 ORDER BY job.priority, job.created_at, job.media_id
                  LIMIT 1
                 """,
                 params,
