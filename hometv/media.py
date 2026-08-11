@@ -1383,7 +1383,13 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
         preserve_plex_identity = source == "scan" and (
             existing["source"] == "plex" or existing["metadata_source"] == "plex"
         )
-        preserve_clean_labels = source == "scan" and int(existing["label_dirty"] or 0) == 0
+        # A non-null cleanup timestamp is a durable curation marker. A label
+        # can be queued for another AI pass without giving a later filesystem
+        # scan permission to replace the last accepted metadata with a release
+        # filename again.
+        preserve_clean_labels = source == "scan" and (
+            int(existing["label_dirty"] or 0) == 0 or bool(existing["label_cleaned_at"])
+        )
         assignments: list[str] = []
         values: list[Any] = []
         for column in MEDIA_REQUIRED_COLUMNS:

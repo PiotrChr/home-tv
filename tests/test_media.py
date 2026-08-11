@@ -399,6 +399,39 @@ def test_rescan_preserves_ai_cleaned_labels() -> None:
     assert media["label_cleaned_at"] == "2026-06-18T00:00:00+00:00"
 
 
+def test_rescan_preserves_curated_labels_queued_for_recheck() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    path = "/movies/Apocalypse.Now.1979.Redux.1080p.BluRay.x265-RARBG.mkv"
+    cleaned_at = "2026-06-18T00:00:00+00:00"
+    upsert_media(
+        conn,
+        {
+            "path": path,
+            "title": "Apocalypse Now: Redux",
+            "sort_title": "apocalypse now redux",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "year": 1979,
+            "label_dirty": 1,
+            "label_cleaned_at": cleaned_at,
+            "source": "scan",
+        },
+    )
+
+    upsert_media(conn, parse_media_file(Path(path), "Movies", "movie"))
+
+    media = conn.execute("SELECT * FROM media").fetchone()
+    assert media["title"] == "Apocalypse Now: Redux"
+    assert media["sort_title"] == "apocalypse now redux"
+    assert media["label_dirty"] == 1
+    assert media["label_cleaned_at"] == cleaned_at
+
+
 def test_parse_media_file_uses_album_folder_above_disc_folder() -> None:
     item = parse_media_file(
         Path("/downloads/Guns N' Roses - Discography 1987-2008 [FLAC]/1999 - Live Era '87-'93 (Japan)/CD1/01 - Nightrain.flac"),
