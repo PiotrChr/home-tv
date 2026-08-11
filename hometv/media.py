@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -901,6 +902,18 @@ def normalize_sort_title(title: str) -> str:
     return re.sub(r"^(the|a|an)\s+", "", lowered)
 
 
+def normalized_media_identity_title(value: str | None) -> str:
+    """Return a punctuation- and accent-insensitive title identity.
+
+    Display titles deliberately preserve punctuation. Catalog identity must not:
+    ``L.A. Confidential`` and ``L A Confidential`` are the same movie, and a
+    mount move must not create a second logical card merely because one scan
+    obtained a slightly different spelling from its metadata provider.
+    """
+    normalized = unicodedata.normalize("NFKD", str(value or "").casefold())
+    return "".join(character for character in normalized if character.isalnum())
+
+
 def media_part_number(path: str | None) -> int | None:
     if not path:
         return None
@@ -1105,7 +1118,7 @@ def media_duplicate_key(item: dict[str, Any]) -> tuple[Any, ...]:
         return ("media", item.get("id"))
     if kind not in MOVIE_LIKE_KINDS:
         return ("media", item.get("id"))
-    title = str(item.get("sort_title") or item.get("title") or "").strip().lower()
+    title = normalized_media_identity_title(str(item.get("sort_title") or item.get("title") or ""))
     year = item.get("year")
     if title and year:
         return ("title-year", title, int(year))
@@ -1117,22 +1130,126 @@ def media_duplicate_key(item: dict[str, Any]) -> tuple[Any, ...]:
 
 def media_preference(item: dict[str, Any]) -> tuple[Any, ...]:
     part_number = media_part_number(item.get("path"))
+    path = str(item.get("path") or "")
+    path_rank = 0 if path and Path(path).is_file() else 1
+    ready_rank = 0 if item.get("hls_status") == "ready" and item.get("hls_version") else 1
     library_rank = {"Movies": 0, "TV": 1, "Downloads": 2}.get(str(item.get("library") or ""), 3)
     source_rank = 0 if item.get("source") == "plex" else 1
     size = int(item.get("size_bytes") or 0)
-    path = str(item.get("path") or "")
     try:
         item_id = int(item.get("id") or 0)
     except (TypeError, ValueError):
         item_id = 0
     return (
         part_number if part_number is not None else 0,
+        path_rank,
+        ready_rank,
         library_rank,
         source_rank,
         -size,
         path.count("/"),
         path.lower(),
         item_id,
+    )
+
+
+DUPLICATE_SHARED_METADATA_FIELDS = (
+    "summary",
+    "content_rating",
+    "rating",
+    "audience_rating",
+    "external_ratings",
+    "originally_available_at",
+    "tagline",
+    "studio",
+    "genres",
+    "tags",
+    "collections",
+    "countries",
+    "directors",
+    "writers",
+    "actors",
+    "plex_guid",
+    "plex_rating_key",
+)
+
+
+def duplicate_metadata_value_present(value: Any) -> bool:
+    return value is not None and value != "" and value != [] and value != {}
+
+
+def duplicate_metadata_preference(item: dict[str, Any]) -> tuple[Any, ...]:
+    metadata_rank = {"plex": 0, "tmdb": 1}.get(str(item.get("metadata_source") or "").lower(), 2)
+    art_source = str(item.get("art_source") or "").strip().lower()
+    art_path = str(item.get("art_path") or "").strip()
+    generated_art = art_source == "generated" or (not art_source and "-thumb." in Path(art_path).name.lower())
+    proper_art_rank = 0 if art_path and Path(art_path).is_file() and not generated_art else 1
+    curated_rank = 0 if item.get("label_cleaned_at") else 1
+    populated = sum(1 for field in DUPLICATE_SHARED_METADATA_FIELDS if duplicate_metadata_value_present(item.get(field)))
+    return (metadata_rank, proper_art_rank, curated_rank, -populated, int(item.get("id") or 0))
+
+
+def propagate_duplicate_metadata(
+    conn: sqlite3.Connection,
+    keeper: dict[str, Any],
+    group: list[dict[str, Any]],
+) -> None:
+    """Keep playback identity while inheriting the group's best presentation."""
+    now = utcnow()
+    changes: dict[str, Any] = {}
+    identity_donor = min(group, key=duplicate_metadata_preference)
+    if duplicate_metadata_preference(identity_donor) < duplicate_metadata_preference(keeper):
+        for field in ("title", "sort_title", "year", "metadata_source", "label_dirty", "label_cleaned_at"):
+            value = identity_donor.get(field)
+            if value not in {None, ""} and value != keeper.get(field):
+                changes[field] = value
+
+    next_keeper = {**keeper, **changes}
+    for field in DUPLICATE_SHARED_METADATA_FIELDS:
+        if duplicate_metadata_value_present(next_keeper.get(field)):
+            continue
+        donor = next(
+            (
+                item
+                for item in sorted(group, key=duplicate_metadata_preference)
+                if duplicate_metadata_value_present(item.get(field))
+            ),
+            None,
+        )
+        if donor:
+            changes[field] = donor[field]
+            next_keeper[field] = donor[field]
+
+    keeper_art_path = str(next_keeper.get("art_path") or "")
+    keeper_art_source = str(next_keeper.get("art_source") or "").strip().lower()
+    keeper_art_generated = keeper_art_source == "generated" or (
+        not keeper_art_source and "-thumb." in Path(keeper_art_path).name.lower()
+    )
+    art_donor = next(
+        (
+            item
+            for item in sorted(group, key=duplicate_metadata_preference)
+            if item.get("art_path")
+            and Path(str(item["art_path"])).is_file()
+            and str(item.get("art_source") or "").strip().lower() != "generated"
+            and "-thumb." not in Path(str(item["art_path"])).name.lower()
+        ),
+        None,
+    )
+    if art_donor and (not keeper_art_path or not Path(keeper_art_path).is_file() or keeper_art_generated):
+        changes["art_path"] = art_donor["art_path"]
+        changes["art_source"] = art_donor.get("art_source") or "propagated"
+
+    if not changes:
+        return
+    assignments = [f"{field} = ?" for field in changes]
+    values = [
+        encode_media_value(field, value) if field in MEDIA_LIST_FIELDS | MEDIA_JSON_FIELDS else value
+        for field, value in changes.items()
+    ]
+    conn.execute(
+        f"UPDATE media SET {', '.join(assignments)}, updated_at = ? WHERE id = ?",
+        (*values, now, int(keeper["id"])),
     )
 
 
@@ -1164,12 +1281,31 @@ def mark_duplicate_media(conn: sqlite3.Connection) -> int:
             continue
         keeper = min(group, key=media_preference)
         keeper_id = int(keeper["id"])
+        propagate_duplicate_metadata(conn, keeper, group)
         for item in group:
             media_id = int(item["id"])
             if media_id == keeper_id:
                 continue
             conn.execute("UPDATE media SET duplicate_of_id = ?, updated_at = ? WHERE id = ?", (keeper_id, utcnow(), media_id))
             marked += 1
+    # A hidden alternate must not consume conversion capacity. Ready packages
+    # remain durable in case that exact file later becomes canonical again.
+    conn.execute(
+        """
+        DELETE FROM playback_conversion_jobs
+         WHERE status IN ('queued', 'error')
+           AND media_id IN (SELECT id FROM media WHERE duplicate_of_id IS NOT NULL)
+        """
+    )
+    conn.execute(
+        """
+        UPDATE playback_conversion_jobs
+           SET cancel_requested = 1, updated_at = ?
+         WHERE status = 'running'
+           AND media_id IN (SELECT id FROM media WHERE duplicate_of_id IS NOT NULL)
+        """,
+        (utcnow(),),
+    )
     return marked
 
 
@@ -1319,8 +1455,29 @@ def media_rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 
 def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
-    existing = conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
     payload = sanitize_media_item(dict(item))
+    existing = conn.execute("SELECT * FROM media WHERE path = ?", (payload["path"],)).fetchone()
+    fingerprint = str(payload.get("source_fingerprint") or "").strip()
+    if not existing and fingerprint:
+        moved_candidates = conn.execute(
+            """
+            SELECT *
+              FROM media
+             WHERE source_fingerprint = ?
+               AND size_bytes = ?
+               AND kind = ?
+               AND path != ?
+            """,
+            (fingerprint, int(payload.get("size_bytes") or 0), payload.get("kind"), payload["path"]),
+        ).fetchall()
+        missing_candidates = [row for row in moved_candidates if not Path(str(row["path"])).exists()]
+        if len(missing_candidates) == 1:
+            moved = missing_candidates[0]
+            conn.execute(
+                "UPDATE media SET path = ?, library = ?, updated_at = ?, last_seen_at = ? WHERE id = ?",
+                (payload["path"], payload["library"], now, now, int(moved["id"])),
+            )
+            existing = conn.execute("SELECT * FROM media WHERE id = ?", (int(moved["id"]),)).fetchone()
     hls_status_provided = "hls_status" in payload
     apply_playback_optimization_fields(payload)
     clear_fields = set(payload.get("_clear_fields") or [])

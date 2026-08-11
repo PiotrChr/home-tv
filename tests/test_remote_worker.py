@@ -126,6 +126,21 @@ def add_media(conn: sqlite3.Connection, path: Path) -> int:
     return media_id
 
 
+def test_worker_does_not_claim_hidden_duplicate(tmp_path: Path) -> None:
+    conn = memory_db()
+    visible_path = tmp_path / "visible.mkv"
+    hidden_path = tmp_path / "hidden.mkv"
+    visible_path.write_bytes(b"visible")
+    hidden_path.write_bytes(b"hidden")
+    visible_id = add_media(conn, visible_path)
+    hidden_id = add_media(conn, hidden_path)
+    conn.execute("UPDATE media SET duplicate_of_id = ? WHERE id = ?", (visible_id, hidden_id))
+    queue_job(conn, hidden_id, priority=20, source="scan")
+
+    assert claim_next_job(conn, worker_kind="remote", worker_id="mac", lease_seconds=120) is None
+    assert get_job(conn, hidden_id)["status"] == "queued"
+
+
 def write_minimal_package(root: Path, version: str) -> None:
     root.mkdir(parents=True)
     (root / "master.m3u8").write_text(

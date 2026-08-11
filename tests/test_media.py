@@ -891,6 +891,156 @@ def test_mark_duplicate_media_flags_movie_card_duplicates() -> None:
     assert {row["duplicate_of_id"] for row in hidden} == {keep_id}
 
 
+def test_mark_duplicate_media_prefers_playable_copy_and_inherits_proper_metadata(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    ready_path = tmp_path / "L.A.Confidential.generated.mkv"
+    metadata_path = tmp_path / "L.A.Confidential.proper.mkv"
+    generated_art = tmp_path / "ready-thumb.jpg"
+    proper_art = tmp_path / "proper.jpg"
+    for path in (ready_path, metadata_path, generated_art, proper_art):
+        path.write_bytes(b"test")
+
+    ready_id = upsert_media(
+        conn,
+        {
+            "path": str(ready_path),
+            "title": "L A Confidential",
+            "sort_title": "l a confidential",
+            "kind": "video",
+            "library": "Downloads",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 100,
+            "year": 1997,
+            "art_path": str(generated_art),
+            "art_source": "generated",
+            "hls_status": "ready",
+            "hls_version": "v1234567890abcdef",
+            "source": "scan",
+        },
+    )
+    pending_id = upsert_media(
+        conn,
+        {
+            "path": str(metadata_path),
+            "title": "L.A. Confidential",
+            "sort_title": "l.a. confidential",
+            "kind": "video",
+            "library": "Downloads",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 1_000,
+            "year": 1997,
+            "summary": "Authoritative synopsis",
+            "metadata_source": "tmdb",
+            "art_path": str(proper_art),
+            "art_source": "remote",
+            "hls_status": "pending",
+            "source": "scan",
+        },
+    )
+
+    assert mark_duplicate_media(conn) == 1
+    keeper = conn.execute("SELECT * FROM media WHERE id = ?", (ready_id,)).fetchone()
+    duplicate = conn.execute("SELECT duplicate_of_id FROM media WHERE id = ?", (pending_id,)).fetchone()
+    assert keeper["duplicate_of_id"] is None
+    assert keeper["title"] == "L.A. Confidential"
+    assert keeper["summary"] == "Authoritative synopsis"
+    assert keeper["metadata_source"] == "tmdb"
+    assert keeper["art_path"] == str(proper_art)
+    assert keeper["art_source"] == "remote"
+    assert keeper["hls_status"] == "ready"
+    assert duplicate["duplicate_of_id"] == ready_id
+
+
+def test_upsert_media_reuses_identity_and_hls_when_fingerprinted_file_moves(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    old_path = tmp_path / "old-mount" / "Arrival.2016.mkv"
+    new_path = tmp_path / "new-mount" / "Arrival.2016.mkv"
+    old_path.parent.mkdir()
+    new_path.parent.mkdir()
+    old_path.write_bytes(b"same movie bytes")
+    stat = old_path.stat()
+    fingerprint = f"{stat.st_size}:{stat.st_mtime_ns}"
+    base = {
+        "title": "Arrival",
+        "sort_title": "arrival",
+        "kind": "movie",
+        "library": "Movies",
+        "container": "mkv",
+        "mime_type": "video/x-matroska",
+        "size_bytes": stat.st_size,
+        "year": 2016,
+        "source_fingerprint": fingerprint,
+        "source": "scan",
+    }
+    original_id = upsert_media(
+        conn,
+        {
+            **base,
+            "path": str(old_path),
+            "hls_status": "ready",
+            "hls_version": "v1234567890abcdef",
+        },
+    )
+    old_path.rename(new_path)
+
+    moved_id = upsert_media(conn, {**base, "path": str(new_path)})
+
+    assert moved_id == original_id
+    assert conn.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
+    moved = conn.execute("SELECT path, hls_status, hls_version FROM media WHERE id = ?", (moved_id,)).fetchone()
+    assert moved["path"] == str(new_path)
+    assert (moved["hls_status"], moved["hls_version"]) == ("ready", "v1234567890abcdef")
+
+
+def test_staged_publish_rebinds_moved_file_before_pruning() -> None:
+    live = sqlite3.connect(":memory:")
+    stage = sqlite3.connect(":memory:")
+    for conn in (live, stage):
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA)
+        media_id = upsert_media(
+            conn,
+            {
+                "path": "/old-mount/Arrival.2016.mkv",
+                "title": "Arrival",
+                "sort_title": "arrival",
+                "kind": "movie",
+                "library": "Movies",
+                "container": "mkv",
+                "mime_type": "video/x-matroska",
+                "size_bytes": 123,
+                "year": 2016,
+                "source_fingerprint": "123:456",
+                "hls_status": "ready",
+                "hls_version": "v1234567890abcdef",
+                "source": "scan",
+            },
+        )
+    stage.execute(
+        "UPDATE media SET path = '/new-mount/Arrival.2016.mkv' WHERE id = ?",
+        (media_id,),
+    )
+    media_rows = stage.execute("SELECT * FROM media").fetchall()
+
+    rebound = app_module.rebind_moved_stage_media(
+        live,
+        media_rows,
+        {"/old-mount/Arrival.2016.mkv"},
+    )
+
+    assert rebound == {"/old-mount/Arrival.2016.mkv"}
+    row = live.execute("SELECT id, path, hls_status, hls_version FROM media").fetchone()
+    assert row["id"] == media_id
+    assert row["path"] == "/new-mount/Arrival.2016.mkv"
+    assert (row["hls_status"], row["hls_version"]) == ("ready", "v1234567890abcdef")
+
+
 def test_mark_duplicate_media_flags_duplicate_tv_episodes() -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
