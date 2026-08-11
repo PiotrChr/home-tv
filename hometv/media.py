@@ -250,6 +250,8 @@ def auxiliary_media_path(path: Path) -> bool:
         return True
     if re.search(r"\b(sample|trailer|theatrical trailer|featurette|behind the scenes|deleted scenes)\b", stem):
         return True
+    if re.search(r"\b(ncop|nced|creditless opening|creditless ending|clean opening|clean ending)\b", stem):
+        return True
     if any(part in {"samples", "sample", "trailers", "trailer", "extras", "featurettes", "featurette"} for part in normalized_parts):
         return True
     try:
@@ -1742,6 +1744,11 @@ class MediaScanner:
             item = parse_media_file(path, library, default_kind, episode_hint=episode_hints.get(str(path)))
             if self.settings.probe_on_scan:
                 item.update(probe_media(path))
+            duration = item.get("duration_seconds")
+            if item["kind"] != "music" and duration is not None and float(duration) < 60:
+                removed = conn.execute("DELETE FROM media WHERE path = ?", (str(path),)).rowcount
+                pruned += max(0, int(removed or 0))
+                continue
             media_id = upsert_media(conn, item)
             if item["kind"] == "music":
                 current = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()

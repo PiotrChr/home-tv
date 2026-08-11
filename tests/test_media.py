@@ -823,6 +823,7 @@ def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
     make_sparse_file(movies / "The.Tribe.2014.mkv", 30 * 1024 * 1024)
     make_sparse_file(movies / "The.Tribe.2014.TRAILER-Theatrical.Trailer.mov", 30 * 1024 * 1024)
     make_sparse_file(movies / "sample.mkv", 30 * 1024 * 1024)
+    make_sparse_file(movies / "Samurai Champloo - NCOP - Battlecry.mkv", 30 * 1024 * 1024)
     (movies / "tiny-release-logo.mp4").write_bytes(b"tiny")
     settings = Settings(
         data_dir=tmp_path / "data",
@@ -840,6 +841,56 @@ def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
     assert result["media"] == 1
     media = conn.execute("SELECT title FROM media").fetchall()
     assert [row["title"] for row in media] == ["The Tribe"]
+
+
+def test_scanner_prunes_sub_minute_video_promos_after_probe(tmp_path: Path, monkeypatch) -> None:
+    movies = tmp_path / "movies"
+    tv = tmp_path / "tv"
+    music = tmp_path / "music"
+    downloads = tmp_path / "downloads"
+    subtitles = tmp_path / "subtitles"
+    for directory in [movies, tv, music, downloads, subtitles]:
+        directory.mkdir()
+    movie = movies / "Arrival.2016.mkv"
+    promo = downloads / "release-group-message.mkv"
+    make_sparse_file(movie, 30 * 1024 * 1024)
+    make_sparse_file(promo, 30 * 1024 * 1024)
+
+    def fake_probe(path: Path) -> dict:
+        stat = path.stat()
+        return {
+            "duration_seconds": 30.0 if path == promo else 7_000.0,
+            "source_fingerprint": f"{stat.st_size}:{stat.st_mtime_ns}",
+            "hls_status": "pending",
+            "hls_error": None,
+        }
+
+    monkeypatch.setattr("hometv.media.probe_media", fake_probe)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        movies_dir=movies,
+        tv_dir=tv,
+        music_dir=music,
+        downloads_dir=downloads,
+        subtitles_dir=subtitles,
+        probe_on_scan=True,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    upsert_media(
+        conn,
+        {
+            **parse_media_file(promo, "Downloads", "download"),
+            **fake_probe(promo),
+        },
+    )
+
+    result = MediaScanner(settings).scan(conn)
+
+    assert result["media"] == 1
+    assert result["pruned"] == 1
+    assert [row["title"] for row in conn.execute("SELECT title FROM media")] == ["Arrival"]
 
 
 def test_mark_duplicate_media_flags_movie_card_duplicates() -> None:
