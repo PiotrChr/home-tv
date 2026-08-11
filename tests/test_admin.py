@@ -6,6 +6,7 @@ from hometv import app as app_module
 from hometv.config import Settings
 from hometv.database import SCHEMA, connect, init_db
 from hometv.media import upsert_media
+from hometv.transcode import HlsManager
 
 
 def test_admin_only_routes_reject_regular_users() -> None:
@@ -928,6 +929,114 @@ def test_library_scan_can_opt_in_to_auto_queue_playback_conversions(tmp_path, mo
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversion_candidates"] == 1
         assert app_module.SCAN_JOBS["job"]["result"]["playback_conversions_queued"] == 1
         assert [row["path"] for row in queued_rows] == ["/movies/background-arrival.mkv"]
+    finally:
+        with app_module.SCAN_JOB_LOCK:
+            app_module.SCAN_JOBS.clear()
+
+
+def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, monkeypatch) -> None:
+    test_settings = Settings(
+        data_dir=tmp_path / "data",
+        transcode_root=tmp_path / "transcodes",
+        movies_dir=tmp_path / "movies",
+        tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music",
+        downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles",
+        secret_key="test-secret",
+        auto_queue_playback_conversions=True,
+    )
+    init_db(test_settings)
+    version = "v0123456789abcdef"
+    with connect(test_settings.db_path) as conn:
+        media_id = upsert_media(
+            conn,
+            {
+                "path": "/movies/already-converted.mkv",
+                "title": "Already Converted",
+                "sort_title": "already converted",
+                "kind": "movie",
+                "library": "Movies",
+                "container": "mkv",
+                "mime_type": "video/x-matroska",
+                "size_bytes": 100,
+                "source_fingerprint": "100:1",
+                "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng"}],
+                "hls_status": "ready",
+                "hls_version": version,
+                "playback_optimized_at": "2026-08-01T12:00:00+00:00",
+                "source": "scan",
+            },
+        )
+        conn.commit()
+    package = test_settings.transcode_dir / str(media_id) / version
+    package.mkdir(parents=True)
+    (package / "master.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+    (test_settings.transcode_dir / str(media_id) / "current.json").write_text(
+        f'{{"version":"{version}"}}\n',
+        encoding="utf-8",
+    )
+
+    class FakeScanner:
+        def scan(self, scan_conn, progress=None, commit=True):
+            upsert_media(
+                scan_conn,
+                {
+                    "path": "/movies/already-converted.mkv",
+                    "title": "Already Converted",
+                    "sort_title": "already converted",
+                    "kind": "movie",
+                    "library": "Movies",
+                    "container": "mkv",
+                    "mime_type": "video/x-matroska",
+                    "size_bytes": 100,
+                    "source_fingerprint": "100:2",
+                    "audio_tracks": [{"index": 0, "codec": "ac3", "language": "eng"}],
+                    "source": "scan",
+                },
+            )
+            if commit:
+                scan_conn.commit()
+            return {"media": 1, "subtitles": 0, "pruned": 0, "repairs": 0, "episode_titles": 0, "duplicates": 0}
+
+    monkeypatch.setattr(app_module, "settings", test_settings)
+    monkeypatch.setattr(app_module, "scanner", FakeScanner())
+    monkeypatch.setattr(app_module, "hls", HlsManager(test_settings))
+    queued_rows = []
+    monkeypatch.setattr(
+        app_module,
+        "queue_playback_conversion_rows",
+        lambda rows, **_kwargs: queued_rows.extend(rows) or len(rows),
+    )
+    with app_module.SCAN_JOB_LOCK:
+        app_module.SCAN_JOBS.clear()
+        app_module.SCAN_JOBS["job"] = {
+            "id": "job",
+            "status": "queued",
+            "step": "queued",
+            "detail": "Queued library scan",
+            "current": None,
+            "total": None,
+            "created_at": app_module.utcnow(),
+            "updated_at": app_module.utcnow(),
+            "result": None,
+            "error": None,
+        }
+    try:
+        app_module.run_scan_job("job")
+
+        result = app_module.SCAN_JOBS["job"]["result"]
+        assert result["playback_conversions_reconciled"] == 1
+        assert result["playback_conversion_candidates"] == 0
+        assert result["playback_conversions_queued"] == 0
+        assert queued_rows == []
+        with connect(test_settings.db_path) as conn:
+            media = conn.execute(
+                "SELECT hls_status, hls_version, playback_optimized_at FROM media WHERE id = ?",
+                (media_id,),
+            ).fetchone()
+        assert (media["hls_status"], media["hls_version"]) == ("ready", version)
+        assert media["playback_optimized_at"] is not None
     finally:
         with app_module.SCAN_JOB_LOCK:
             app_module.SCAN_JOBS.clear()

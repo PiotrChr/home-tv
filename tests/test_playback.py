@@ -473,6 +473,20 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
             "source": "scan",
         },
     )
+    ready_without_marker_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/ready-without-marker.mkv",
+            "title": "Ready Without Marker",
+            "sort_title": "ready without marker",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "source": "scan",
+        },
+    )
     version = "v0123456789abcdef"
     conn.execute(
         """
@@ -486,6 +500,15 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
     conn.execute(
         "UPDATE media SET hls_status = 'ready', hls_version = 'vffffffffffffffff' WHERE id = ?",
         (stale_id,),
+    )
+    conn.execute(
+        "UPDATE media SET hls_status = 'ready', hls_version = ?, playback_optimized_at = NULL WHERE id = ?",
+        (version, ready_without_marker_id),
+    )
+    queue_job(conn, ready_without_marker_id, priority=20, source="scan")
+    conn.execute(
+        "UPDATE playback_conversion_jobs SET status = 'error', error = 'stale failure' WHERE media_id = ?",
+        (ready_without_marker_id,),
     )
     conn.commit()
     transcode_dir = tmp_path / "transcodes"
@@ -503,18 +526,39 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
         json.dumps({"version": version}) + "\n",
         encoding="utf-8",
     )
+    ready_without_marker_package = transcode_dir / str(ready_without_marker_id) / version
+    ready_without_marker_package.mkdir(parents=True)
+    (ready_without_marker_package / "master.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+    (transcode_dir / str(ready_without_marker_id) / "current.json").write_text(
+        json.dumps({"version": version}) + "\n",
+        encoding="utf-8",
+    )
     manager = HlsManager(DummySettings(transcode_dir))
 
     reconciled = app_module.reconcile_published_playback_conversions(conn, manager)
     conn.commit()
 
-    assert reconciled == 2
-    rows = conn.execute("SELECT id, hls_status, hls_version FROM media ORDER BY id").fetchall()
+    assert reconciled == 3
+    rows = conn.execute(
+        "SELECT id, hls_status, hls_version, playback_optimized_at FROM media ORDER BY id"
+    ).fetchall()
     assert {row["id"]: (row["hls_status"], row["hls_version"]) for row in rows} == {
         media_id: ("ready", version),
         missing_id: ("pending", version),
         stale_id: ("ready", version),
+        ready_without_marker_id: ("ready", version),
     }
+    repaired_markers = {
+        row["id"]: row["playback_optimized_at"]
+        for row in rows
+        if row["id"] in {media_id, stale_id, ready_without_marker_id}
+    }
+    assert all(repaired_markers.values())
+    job = conn.execute(
+        "SELECT status, error FROM playback_conversion_jobs WHERE media_id = ?",
+        (ready_without_marker_id,),
+    ).fetchone()
+    assert tuple(job) == ("ready", None)
     conn.close()
 
 
