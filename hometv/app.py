@@ -3859,7 +3859,7 @@ def mark_noisy_clean_labels_dirty(conn: sqlite3.Connection) -> int:
     ]
     for media_id in dirty_ids:
         conn.execute(
-            "UPDATE media SET label_dirty = 1, label_cleaned_at = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE media SET label_dirty = 1, updated_at = ? WHERE id = ?",
             (now, media_id),
         )
     return len(dirty_ids)
@@ -4295,7 +4295,7 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
         return False
     if not ai_label_update_is_confident(update):
         conn.execute(
-            "UPDATE media SET label_dirty = 1, label_cleaned_at = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE media SET label_dirty = 1, updated_at = ? WHERE id = ?",
             (utcnow(), media_id),
         )
         return False
@@ -4359,7 +4359,10 @@ def apply_ai_label_update(conn: sqlite3.Connection, current: dict[str, Any], upd
     clean = not ai_label_item_has_release_noise(next_item)
     now = utcnow()
     changes["label_dirty"] = 0 if clean else 1
-    changes["label_cleaned_at"] = now if clean else None
+    # A confident cleanup is an accepted metadata revision even when a
+    # conservative noise check asks for a follow-up pass. Keep that revision
+    # durable across scans instead of falling back to the source filename.
+    changes["label_cleaned_at"] = now
     assignments = [f"{column} = ?" for column in changes]
     values = [changes[column] for column in changes]
     assignments.append("updated_at = ?")

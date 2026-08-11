@@ -98,7 +98,9 @@ jobs:
           OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+          AI_API_URL: ${{ vars.AI_API_URL }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_API_MODEL: ${{ vars.AI_API_MODEL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           HOME_TV_SMTP_USERNAME: ${{ secrets.HOME_TV_SMTP_USERNAME }}
           HOME_TV_SMTP_PASSWORD: ${{ secrets.HOME_TV_SMTP_PASSWORD }}
@@ -167,7 +169,17 @@ jobs:
             "HOME_TV_SMTP_USERNAME",
             "HOME_TV_SMTP_PASSWORD",
           ];
+          const managedVariables = [
+            "AI_API_URL",
+            "AI_API_MODEL",
+          ];
           for (const name of managedSecrets) {
+            const value = process.env[name];
+            if (value) {
+              task.Env[name] = value;
+            }
+          }
+          for (const name of managedVariables) {
             const value = process.env[name];
             if (value) {
               task.Env[name] = value;

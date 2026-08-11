@@ -524,6 +524,7 @@ def test_ai_label_cleanup_rechecks_noisy_clean_labels_and_keeps_uncertain_dirty(
         assert cleaned["title"] == "2001: A Space Odyssey"
         assert cleaned["label_dirty"] == 0
         assert uncertain["label_dirty"] == 1
+        assert uncertain["label_cleaned_at"] == "2026-01-01T00:00:00+00:00"
         assert fetched_art == [noisy_clean_id]
     finally:
         restore_ai_settings(original_ai)

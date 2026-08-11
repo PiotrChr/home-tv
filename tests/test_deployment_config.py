@@ -102,6 +102,15 @@ def test_ci_syncs_non_empty_gitea_secrets_into_the_nomad_task() -> None:
     assert "task.Env[name] = value;" in workflow
 
 
+def test_ci_restores_ai_provider_variables_into_the_nomad_task() -> None:
+    workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
+
+    for name in ("AI_API_URL", "AI_API_MODEL"):
+        assert f"{name}: ${{{{ vars.{name} }}}}" in workflow
+        assert f'"{name}",' in workflow
+    assert "const managedVariables = [" in workflow
+
+
 def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:
     workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
 
