@@ -273,6 +273,76 @@ def test_hls_start_returns_one_master_for_every_audio_language(monkeypatch) -> N
         conn.close()
 
 
+def test_hls_start_reconciles_failed_job_when_published_package_is_ready(monkeypatch) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    version = "v0123456789abcdef"
+    media_id = upsert_media(
+        conn,
+        {
+            "path": "/movies/recovered.mkv",
+            "title": "Recovered",
+            "sort_title": "recovered",
+            "kind": "movie",
+            "library": "Movies",
+            "container": "mkv",
+            "mime_type": "video/x-matroska",
+            "size_bytes": 10,
+            "hls_status": "failed",
+            "hls_version": version,
+            "hls_error": "Permission denied",
+            "source": "scan",
+        },
+    )
+    queue_job(conn, media_id, priority=0, source="playback")
+    conn.execute(
+        "UPDATE playback_conversion_jobs SET status = 'error', error = 'Permission denied' WHERE media_id = ?",
+        (media_id,),
+    )
+    conn.commit()
+    monkeypatch.setattr(
+        app_module.hls,
+        "package_ready",
+        lambda media_id_arg, version_arg=None: media_id_arg == media_id and version_arg == version,
+    )
+    with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+        app_module.PLAYBACK_CONVERSION_JOBS[media_id] = {
+            "media_id": media_id,
+            "status": "error",
+            "detail": "HLS packaging failed.",
+            "error": "Permission denied",
+        }
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post("/api/auth/register", json={"username": "hls-recovery", "password": "correct horse battery staple"})
+        response = client.post(f"/api/media/{media_id}/hls/start")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
+        media = conn.execute(
+            "SELECT hls_status, hls_version, hls_error FROM media WHERE id = ?",
+            (media_id,),
+        ).fetchone()
+        assert tuple(media) == ("ready", version, None)
+        job = conn.execute(
+            "SELECT status, error FROM playback_conversion_jobs WHERE media_id = ?",
+            (media_id,),
+        ).fetchone()
+        assert tuple(job) == ("ready", None)
+        assert app_module.playback_conversion_job_for(media_id)["status"] == "ready"
+    finally:
+        with app_module.PLAYBACK_CONVERSION_JOB_LOCK:
+            app_module.PLAYBACK_CONVERSION_JOBS.pop(media_id, None)
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
 def test_hls_candidates_include_new_media_and_skip_published_or_duplicate(monkeypatch) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

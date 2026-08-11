@@ -1414,6 +1414,63 @@ def playback_conversion_job_for(media_id: int | None) -> dict[str, Any] | None:
         return dict(job) if job else None
 
 
+def reconcile_failed_playback_conversion_job(
+    conn: sqlite3.Connection,
+    media_id: int,
+    version: str,
+) -> bool:
+    """Mark a failed conversion ready when its published package validates."""
+
+    now = utcnow()
+    cursor = conn.execute(
+        """
+        UPDATE playback_conversion_jobs
+           SET status = 'ready',
+               lease_token_hash = NULL,
+               lease_expires_at = NULL,
+               staging_id = NULL,
+               finalizing_at = NULL,
+               finalize_expires_at = NULL,
+               progress = ?,
+               error = NULL,
+               cancel_requested = 0,
+               completed_at = ?,
+               updated_at = ?
+         WHERE media_id = ?
+           AND status = 'error'
+        """,
+        (json.dumps({"stage": "ready", "percent": 100.0}), now, now, int(media_id)),
+    )
+    conn.commit()
+    cache_changed = False
+    with PLAYBACK_CONVERSION_JOB_LOCK:
+        job = PLAYBACK_CONVERSION_JOBS.get(int(media_id))
+        if job and job.get("status") == "error":
+            job.update(
+                {
+                    "status": "ready",
+                    "detail": "HLS playback is ready.",
+                    "current": 1,
+                    "total": 1,
+                    "track_current": None,
+                    "track_total": None,
+                    "percent": 100.0,
+                    "overall_percent": 100.0,
+                    "stage": "ready",
+                    "eta_seconds": 0.0,
+                    "estimated_completion_at": now,
+                    "error": "",
+                    "version": version,
+                    "manifest": f"{version}/master.m3u8",
+                    "updated_at": now,
+                }
+            )
+            PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(int(media_id), None)
+            PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(int(media_id), None)
+            cache_changed = True
+    return cursor.rowcount == 1 or cache_changed
+
+
 def playback_conversion_title(item: dict[str, Any]) -> str:
     return str(item.get("episode_title") or item.get("title") or item.get("show_title") or f"#{item.get('id')}")
 
@@ -9317,11 +9374,12 @@ def start_hls(
     version = str(item.get("hls_version") or recoverable_pointer or "")
     if version and hls.package_ready(media_id, version):
         if item.get("hls_status") != "ready" or item.get("hls_version") != version:
+            now = utcnow()
             conn.execute(
                 "UPDATE media SET hls_status = 'ready', hls_version = ?, hls_error = NULL, hls_updated_at = ?, updated_at = ? WHERE id = ?",
-                (version, utcnow(), utcnow(), media_id),
+                (version, now, now, media_id),
             )
-            conn.commit()
+        reconcile_failed_playback_conversion_job(conn, media_id, version)
         return {
             "media_id": media_id,
             "audio_track": audio_track,
