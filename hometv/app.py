@@ -694,8 +694,11 @@ def reconcile_published_playback_conversions(
     manager = hls_manager or hls
     rows = conn.execute(
         """
-        SELECT id, hls_version, hls_status
+        SELECT id, hls_version, hls_status, playback_optimized_at
           FROM media
+         WHERE hls_status != 'ready'
+            OR hls_version IS NULL
+            OR playback_optimized_at IS NULL
         """
     ).fetchall()
     now = utcnow()
@@ -718,11 +721,17 @@ def reconcile_published_playback_conversions(
                    hls_version = ?,
                    hls_error = NULL,
                    hls_updated_at = COALESCE(hls_updated_at, playback_optimized_at, ?),
+                   playback_optimized_at = COALESCE(playback_optimized_at, hls_updated_at, ?),
                    updated_at = ?
              WHERE id = ?
-               AND (hls_status != 'ready' OR hls_version IS NULL OR hls_version != ?)
+               AND (
+                    hls_status != 'ready'
+                    OR hls_version IS NULL
+                    OR hls_version != ?
+                    OR playback_optimized_at IS NULL
+               )
             """,
-            (version, now, now, media_id, version),
+            (version, now, now, now, media_id, version),
         )
         changed = max(0, int(cursor.rowcount or 0))
         if changed:
@@ -7143,6 +7152,9 @@ def run_scan_job(job_id: str) -> None:
             final_paths = media_paths(scan_conn)
         publish_result = publish_staged_catalog(stage_path, initial_paths - final_paths, started_at, progress=progress)
         result.update(publish_result)
+        with connect(settings.db_path) as conn:
+            result["playback_conversions_reconciled"] = reconcile_published_playback_conversions(conn)
+            conn.commit()
         result["playback_conversion_candidates"] = playback_conversion_candidate_count()
         result["playback_conversions_queued"] = (
             queue_playback_conversions_after_scan() if settings.auto_queue_playback_conversions else 0
