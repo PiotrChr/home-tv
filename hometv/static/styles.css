@@ -3993,6 +3993,12 @@ nav {
   padding: 0;
   gap: 0;
   grid-template-rows: minmax(0, 1fr);
+}
+
+.player-main:fullscreen.fullscreen-controls-hidden,
+.player-main:fullscreen.fullscreen-controls-hidden *,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden,
+.player-main:-webkit-full-screen.fullscreen-controls-hidden * {
   cursor: none;
 }
 
