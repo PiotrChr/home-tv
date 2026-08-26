@@ -3636,6 +3636,16 @@ nav {
   margin-top: 3px;
 }
 
+.episode-last-watched {
+  display: inline-block;
+  margin-left: 6px;
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .member-actions {
   display: flex;
   align-items: center;

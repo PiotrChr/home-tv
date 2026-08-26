@@ -1392,6 +1392,7 @@ def apply_user_media_state(item: dict[str, Any], row: sqlite3.Row | None) -> dic
     else:
         item.setdefault("user_rating", None)
         item.setdefault("seen_at", None)
+    item["progress_completed"] = int(bool(completed))
     item["user_seen"] = bool(completed)
     return item
 
@@ -8025,7 +8026,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         "new_movies": new_movie_items,
         "lists": user_lists_with_items(conn, user_id),
         "now_playing": now_playing,
-        "resume_items": continue_items,
+        "resume_items": recent_items,
         "current_playback": now_playing,
         "catalog_revision": revision,
     }
@@ -8511,9 +8512,13 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
     ).fetchall()
     if not rows:
         raise HTTPException(status_code=404, detail="Series not found")
-    items = media_rows_to_dicts(rows)
-    for item in items:
-        apply_playback_conversion_state(item, validate_package=False)
+    items = annotate_media_items_with_user_state(conn, int(user["id"]), media_rows_to_dicts(rows))
+    watched_items = [item for item in items if item.get("last_watched_at")]
+    last_watched_episode = max(
+        watched_items,
+        key=lambda item: str(item.get("last_watched_at") or ""),
+        default=None,
+    )
     seasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for item in items:
         seasons[int(item.get("season_number") or 0)].append(item)
@@ -8523,6 +8528,7 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
         "season_count": len(seasons),
         "episode_count": len(items),
         "art_media_id": art_media_id,
+        "last_watched_episode_id": last_watched_episode.get("id") if last_watched_episode else None,
         "playback_optimization_candidate": 1 if any(int(item.get("playback_optimization_candidate") or 0) for item in items) else 0,
         "playback_conversion": aggregate_playback_conversion_state(items),
         "seasons": [

@@ -264,6 +264,7 @@ const UI_TRANSLATIONS = {
   "Last 7 days": { pl: "Ostatnie 7 dni", de: "Letzte 7 Tage", fr: "7 derniers jours", it: "Ultimi 7 giorni", es: "Últimos 7 días", zh: "最近 7 天", ja: "過去7日" },
   "No new movies in the last week.": { pl: "Brak nowych filmów w ostatnim tygodniu.", de: "Keine neuen Filme in der letzten Woche.", fr: "Aucun nouveau film cette semaine.", it: "Nessun nuovo film nell'ultima settimana.", es: "No hay películas nuevas en la última semana.", zh: "最近一周没有新电影。", ja: "過去1週間の新着映画はありません。" },
   "Recently watched": { pl: "Ostatnio oglądane", de: "Zuletzt gesehen", fr: "Regardé récemment", it: "Visti di recente", es: "Visto recientemente", zh: "最近观看", ja: "最近視聴" },
+  "Last watched": { pl: "Ostatnio oglądany", de: "Zuletzt gesehen", fr: "Dernier regardé", it: "Ultimo visto", es: "Último visto", zh: "最后观看", ja: "最後に視聴" },
   "No watch history yet.": { pl: "Brak historii oglądania.", de: "Noch kein Verlauf.", fr: "Aucun historique pour l'instant.", it: "Nessuna cronologia.", es: "Aún no hay historial.", zh: "还没有观看历史。", ja: "視聴履歴はまだありません。" },
   "No media found.": { pl: "Nie znaleziono mediów.", de: "Keine Medien gefunden.", fr: "Aucun média trouvé.", it: "Nessun contenuto trovato.", es: "No se encontraron medios.", zh: "未找到媒体。", ja: "メディアが見つかりません。" },
   "Library map": { pl: "Mapa biblioteki", de: "Bibliothekskarte", fr: "Carte de la bibliothèque", it: "Mappa libreria", es: "Mapa de biblioteca", zh: "媒体库地图", ja: "ライブラリマップ" },
@@ -2708,9 +2709,13 @@ async function loadDashboard() {
       <div class="metric"><strong>${mediaStats.music || 0}</strong><span>Tracks</span><small>${formatBytes(storageStats.music || 0)} stored</small></div>
       <div class="metric"><strong>${dashboard.stats.completed || 0}</strong><span>Completed</span></div>
     `;
-    renderMediaList("continue-grid", "continue-empty", dashboard.resume_items || dashboard.continue_watching || []);
+    renderMediaList(
+      "continue-grid",
+      "continue-empty",
+      dashboard.resume_items || dashboard.recently_watched || dashboard.continue_watching || [],
+      { aiRecommend: false, watchHistory: true },
+    );
     renderMediaList("new-movies-grid", "new-movies-empty", dashboard.new_movies || []);
-    renderMediaList("recent-grid", "recent-empty", dashboard.recently_watched || []);
     state.lists = dashboard.lists || [];
     renderDashboardLists(state.lists);
     state.currentPlayback = dashboard.now_playing || dashboard.current_playback || null;
@@ -6180,11 +6185,13 @@ function renderActiveFilters() {
   icons();
 }
 
-function renderMediaList(gridId, emptyId, items) {
+function renderMediaList(gridId, emptyId, items, options = {}) {
   const grid = el(gridId);
   grid.innerHTML = "";
-  grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
-  appendMediaList(gridId, emptyId, items, items.length);
+  if (options.aiRecommend !== false) {
+    grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
+  }
+  appendMediaList(gridId, emptyId, items, items.length, options);
 }
 
 function prepareLibraryGrid(mode) {
@@ -6203,11 +6210,11 @@ function renderAlbumList(gridId, emptyId, albums) {
   appendAlbumList(gridId, emptyId, albums, albums.length);
 }
 
-function appendMediaList(gridId, emptyId, items, loadedCount = items.length) {
+function appendMediaList(gridId, emptyId, items, loadedCount = items.length, options = {}) {
   const grid = el(gridId);
   el(emptyId).classList.toggle("hidden", loadedCount > 0);
   for (const item of items) {
-    grid.appendChild(mediaCard(item, () => openMediaItem(item)));
+    grid.appendChild(mediaCard(item, () => openMediaItem(item), options));
   }
   icons();
 }
@@ -6334,7 +6341,7 @@ async function createMusicPlaylist(event) {
   }
 }
 
-function mediaCard(item, onClick) {
+function mediaCard(item, onClick, options = {}) {
   const card = interactiveCard(onClick);
   card.innerHTML = `
     <div class="poster">
@@ -6349,7 +6356,7 @@ function mediaCard(item, onClick) {
     ${mediaActionMenuMarkup("card-cleanup-menu", item)}
     <div class="card-copy">
       <strong>${escapeHtml(displayTitle(item))}</strong>
-      <span>${escapeHtml(metaLine(item))}</span>
+      <span>${escapeHtml(options.watchHistory ? watchHistoryMetaLine(item) : metaLine(item))}</span>
     </div>
   `;
   bindActionMenu(card, {
@@ -6363,6 +6370,12 @@ function mediaCard(item, onClick) {
     openRecommendDialog(mediaRecommendationPayload(item));
   });
   return card;
+}
+
+function watchHistoryMetaLine(item) {
+  const watched = item.last_watched_at ? `Watched ${formatDate(item.last_watched_at)}` : "";
+  const details = metaLine({ ...item, last_watched_at: null });
+  return [watched, details].filter(Boolean).join(" · ");
 }
 
 async function refreshMediaCard(card, mediaId) {
@@ -7361,7 +7374,13 @@ async function openSeries(showTitle, options = {}) {
       list.className = "member-list episode-list";
       for (const episode of season.episodes) {
         const queueIndex = episodeQueue.findIndex((item) => Number(item.id) === Number(episode.id));
-        list.appendChild(episodeRow(episode, episodeQueue, queueIndex, data.show_title || showTitle));
+        list.appendChild(episodeRow(
+          episode,
+          episodeQueue,
+          queueIndex,
+          data.show_title || showTitle,
+          Number(episode.id) === Number(data.last_watched_episode_id),
+        ));
       }
       section.appendChild(list);
       detail.appendChild(section);
@@ -7423,7 +7442,7 @@ async function downloadSeries(series) {
   }
 }
 
-function episodeRow(episode, queueItems = [], queueIndex = -1, queueSource = "") {
+function episodeRow(episode, queueItems = [], queueIndex = -1, queueSource = "", isLastWatched = false) {
   const row = document.createElement("div");
   row.className = "member-row episode-row";
   row.tabIndex = 0;
@@ -7438,7 +7457,10 @@ function episodeRow(episode, queueItems = [], queueIndex = -1, queueSource = "")
     <span class="member-index">${escapeHtml(formatEpisodeCode(episode))}</span>
     <span class="member-copy">
       <strong>${escapeHtml(title)}</strong>
-      <small>${escapeHtml(metaLine(episode))}</small>
+      <small>
+        ${escapeHtml(metaLine(episode))}
+        ${isLastWatched ? '<span class="episode-last-watched">Last watched</span>' : ""}
+      </small>
     </span>
     <span class="member-actions">
       <button type="button" class="icon-button" data-action="list" title="Add episode to list" aria-label="Add ${escapeHtml(title)} to list">

@@ -895,6 +895,73 @@ def test_current_playback_survives_pause_and_clears_on_stop() -> None:
         stored = client.get(f"/api/media/{media_id}/progress").json()
         assert stored["position_seconds"] == 45
         assert stored["completed"] == 0
+
+        ended = client.put(
+            f"/api/media/{media_id}/progress",
+            json={"position_seconds": 120, "duration_seconds": 120, "event": "ended"},
+        )
+        assert ended.status_code == 200
+
+        completed_dashboard = client.get("/api/dashboard").json()
+        assert completed_dashboard["continue_watching"] == []
+        assert completed_dashboard["resume_items"][0]["id"] == media_id
+        assert completed_dashboard["resume_items"][0]["progress_completed"] == 1
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()
+
+
+def test_series_detail_identifies_the_last_watched_episode() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    episode_ids = []
+    for episode_number in (1, 2):
+        episode_ids.append(
+            upsert_media(
+                conn,
+                {
+                    "path": f"/tv/example/S01E{episode_number:02d}.mkv",
+                    "title": f"Example Episode {episode_number}",
+                    "sort_title": f"example episode {episode_number}",
+                    "kind": "tv",
+                    "library": "TV",
+                    "container": "mkv",
+                    "mime_type": "video/x-matroska",
+                    "size_bytes": 10,
+                    "show_title": "Example Series",
+                    "season_number": 1,
+                    "episode_number": episode_number,
+                    "episode_title": f"Episode {episode_number}",
+                    "source": "scan",
+                },
+            )
+        )
+    conn.commit()
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    try:
+        client = TestClient(app_module.app)
+        client.post(
+            "/api/auth/register",
+            json={"username": "series-progress-user", "password": "correct horse battery staple"},
+        )
+        for media_id, position in zip(episode_ids, (120, 35), strict=True):
+            response = client.put(
+                f"/api/media/{media_id}/progress",
+                json={"position_seconds": position, "duration_seconds": 120, "event": "pause"},
+            )
+            assert response.status_code == 200
+
+        detail = client.get("/api/series/Example%20Series").json()
+        episodes = detail["seasons"][0]["episodes"]
+        assert detail["last_watched_episode_id"] == episode_ids[1]
+        assert episodes[0]["progress_completed"] == 1
+        assert episodes[1]["progress_seconds"] == 35
+        assert episodes[1]["last_watched_at"] is not None
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()
