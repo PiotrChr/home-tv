@@ -7958,7 +7958,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
                     ELSE 1
                   END,
                   p.last_watched_at DESC
-         LIMIT 16
+         LIMIT 10
         """,
         (user_id, now_playing.get("id") if now_playing else None, now_playing.get("id") if now_playing else None),
     ).fetchall()
@@ -7975,7 +7975,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
          WHERE p.user_id = ?
            AND m.duplicate_of_id IS NULL
          ORDER BY p.last_watched_at DESC
-         LIMIT 16
+         LIMIT 10
         """,
         (user_id,),
     ).fetchall()
@@ -7987,7 +7987,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
              WHERE kind IN ('movie', 'video') AND added_at >= ?
                AND duplicate_of_id IS NULL
              ORDER BY added_at DESC, sort_title COLLATE NOCASE
-             LIMIT 24
+             LIMIT 10
             """,
             (cutoff,),
         ).fetchall()
