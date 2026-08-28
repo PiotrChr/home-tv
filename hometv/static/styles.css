@@ -265,6 +265,8 @@ label {
   display: grid;
   align-content: start;
   gap: 20px;
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .brand {
@@ -386,11 +388,13 @@ label {
 nav {
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 
 .nav-section {
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 
 .nav-section + .nav-section {
@@ -412,6 +416,9 @@ nav {
   justify-content: flex-start;
   padding: 0 12px;
   position: relative;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .nav.active {
@@ -2031,7 +2038,8 @@ nav {
 
   .sidebar {
     min-height: 0;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .content {
