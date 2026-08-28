@@ -1795,17 +1795,27 @@ nav {
   min-width: 0;
 }
 
+.dashboard-lists-section .list-heading {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dashboard-lists-section .inline-create {
+  min-width: 0;
+  flex: 1 1 140px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
 .dashboard-lists-section .list-summary-grid {
-  display: flex;
-  gap: 10px;
-  overflow-x: auto;
-  padding-bottom: 2px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  align-content: start;
 }
 
 .dashboard-lists-section .list-summary {
-  flex: 1 0 210px;
   min-height: 0;
-  max-height: 168px;
+  max-height: 176px;
   padding: 10px;
   gap: 8px;
 }
@@ -1827,7 +1837,7 @@ nav {
 
 .dashboard-rails {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(260px, 1.1fr);
   gap: 16px;
   min-width: 0;
   min-height: 0;
@@ -5765,13 +5775,14 @@ video {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .dashboard-lists-section .list-summary {
-    flex-basis: 200px;
-  }
-
   .dashboard-rails {
     grid-template-columns: 1fr;
     gap: 16px;
+  }
+
+  .dashboard-lists-section .list-heading {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .dashboard-rail {

@@ -183,17 +183,6 @@
             </div>
             <div id="resume-card"></div>
           </section>
-          <section class="dashboard-section dashboard-lists-section">
-            <div class="section-heading list-heading">
-              <h3>My lists</h3>
-              <form id="dashboard-list-form" class="inline-create">
-                <input id="dashboard-list-name" placeholder="New list" maxlength="80" aria-label="New list name" />
-                <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
-              </form>
-            </div>
-            <div id="dashboard-lists" class="list-summary-grid"></div>
-            <div id="dashboard-lists-empty" class="empty compact-empty hidden">No lists yet.</div>
-          </section>
           <div class="dashboard-rails">
             <section class="dashboard-section dashboard-rail">
               <div class="section-heading">
@@ -212,6 +201,19 @@
               <div class="dashboard-rail-body">
                 <div id="new-movies-grid" class="media-rail"></div>
                 <div id="new-movies-empty" class="empty compact-empty hidden">No new movies in the last week.</div>
+              </div>
+            </section>
+            <section class="dashboard-section dashboard-rail dashboard-lists-section">
+              <div class="section-heading list-heading">
+                <h3>My lists</h3>
+                <form id="dashboard-list-form" class="inline-create">
+                  <input id="dashboard-list-name" placeholder="New list" maxlength="80" aria-label="New list name" />
+                  <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
+                </form>
+              </div>
+              <div class="dashboard-rail-body">
+                <div id="dashboard-lists" class="list-summary-grid"></div>
+                <div id="dashboard-lists-empty" class="empty compact-empty hidden">No lists yet.</div>
               </div>
             </section>
           </div>
