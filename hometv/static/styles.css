@@ -1818,6 +1818,15 @@ nav {
   max-height: 176px;
   padding: 10px;
   gap: 8px;
+  overflow: visible;
+}
+
+.dashboard-lists-section .list-summary:has(.action-menu[open]) {
+  z-index: 6;
+}
+
+.dashboard-lists-section .list-summary-heading {
+  align-items: flex-start;
 }
 
 .dashboard-lists-section .list-summary-heading h4 {
@@ -1855,6 +1864,24 @@ nav {
   min-height: 0;
   flex: 1 1 auto;
   overflow: auto;
+}
+
+.media-rail-body {
+  overflow: hidden;
+}
+
+.dashboard-lists-section .list-summary-menu {
+  position: relative;
+  top: auto;
+  right: auto;
+  flex: 0 0 auto;
+}
+
+.dashboard-lists-section .list-summary-menu summary {
+  width: 28px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0;
 }
 
 .dashboard-rail .section-heading h3 {
@@ -5791,6 +5818,11 @@ video {
 
   .dashboard-rail-body {
     max-height: min(42dvh, 360px);
+  }
+
+  .media-rail-body {
+    max-height: none;
+    overflow: hidden;
   }
 
   .topbar {

@@ -2712,10 +2712,10 @@ async function loadDashboard() {
     renderMediaList(
       "continue-grid",
       "continue-empty",
-      dashboard.resume_items || dashboard.recently_watched || dashboard.continue_watching || [],
+      (dashboard.resume_items || dashboard.recently_watched || dashboard.continue_watching || []).slice(0, 10),
       { aiRecommend: false, watchHistory: true, variant: "row" },
     );
-    renderMediaList("new-movies-grid", "new-movies-empty", dashboard.new_movies || [], {
+    renderMediaList("new-movies-grid", "new-movies-empty", (dashboard.new_movies || []).slice(0, 10), {
       aiRecommend: false,
       variant: "row",
     });
@@ -2839,13 +2839,14 @@ function renderDashboardLists(lists) {
     section.className = "list-summary";
     section.tabIndex = 0;
     section.setAttribute("role", "button");
+    const actions = [{ name: "delete", icon: "trash-2", label: "Remove list" }];
     section.innerHTML = `
       <div class="list-summary-heading">
         <div>
           <h4>${escapeHtml(list.name)}</h4>
           <small>${list.item_count || 0} ${Number(list.item_count) === 1 ? "item" : "items"}</small>
         </div>
-        <i data-lucide="${listIcon(list)}"></i>
+        ${actionMenuMarkup(actions, "list-summary-menu")}
       </div>
       <div class="list-preview"></div>
     `;
@@ -2856,12 +2857,16 @@ function renderDashboardLists(lists) {
     if (!(list.items || []).length) {
       preview.innerHTML = '<span class="muted">No items yet</span>';
     }
+    bindActionMenu(section, {
+      delete: () => deleteList(list),
+    });
     section.addEventListener("click", (event) => {
-      if (event.target instanceof Element && event.target.closest(".list-preview-item")) return;
+      if (event.target instanceof Element && event.target.closest(".list-preview-item, .action-menu")) return;
       showListsPage(list.id);
     });
     section.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target instanceof Element && event.target.closest(".action-menu")) return;
       event.preventDefault();
       showListsPage(list.id);
     });
@@ -3478,7 +3483,11 @@ async function removeListItem(listId, itemId) {
 }
 
 async function deleteList(list) {
-  if (!list || isDefaultList(list)) return;
+  if (!list) return;
+  if (isDefaultList(list)) {
+    showToast("Can't remove this list", "Default lists cannot be deleted");
+    return;
+  }
   const confirmed = window.confirm(`Delete "${list.name}"? Items are removed from this list only.`);
   if (!confirmed) return;
   await api(`/api/lists/${list.id}`, { method: "DELETE" });
@@ -6191,6 +6200,9 @@ function renderActiveFilters() {
 function renderMediaList(gridId, emptyId, items, options = {}) {
   const grid = el(gridId);
   grid.innerHTML = "";
+  if (gridId === "continue-grid" || gridId === "new-movies-grid") {
+    items = (items || []).slice(0, 10);
+  }
   if (options.aiRecommend !== false && options.variant !== "row") {
     grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
   }
