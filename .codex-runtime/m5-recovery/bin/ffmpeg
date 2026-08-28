@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+
+real_ffmpeg=${HOME_TV_REAL_FFMPEG:-/opt/homebrew/bin/ffmpeg}
+args=()
+temp_files=()
+child_pid=
+
+cleanup() {
+  local file
+  for file in "${temp_files[@]}"; do
+    rm -f -- "$file"
+  done
+}
+
+forward_signal() {
+  if [[ -n "$child_pid" ]]; then
+    kill -TERM "$child_pid" 2>/dev/null || true
+  fi
+}
+
+trap forward_signal TERM INT
+trap cleanup EXIT
+
+while (($#)); do
+  if [[ "$1" == "-i" && $# -ge 2 && "$2" == *.srt ]]; then
+    subtitle_input=$2
+    signature=$(od -An -tx1 -N6 "$subtitle_input" | tr -d ' \n')
+
+    if [[ "$signature" == "c48fc2bbc5bc" ]]; then
+      normalized_subtitle=$(mktemp "${TMPDIR:-/tmp}/home-tv-recovery-srt.XXXXXX")
+      temp_files+=("$normalized_subtitle")
+      if ! iconv -f UTF-8 -t CP1250 "$subtitle_input" > "$normalized_subtitle" 2>/dev/null; then
+        # A few catalog sidecars contain replacement characters where a byte of
+        # mojibaked UTF-8 was lost. Reconstruct only the exact observed Polish
+        # words in a temporary byte stream, then validate the result as UTF-8.
+        # Originals remain untouched.
+        if ! python3 - "$subtitle_input" "$normalized_subtitle" <<'PY'
+import hashlib
+import sys
+
+source, target = sys.argv[1:]
+source_bytes = open(source, "rb").read()
+source_hash = hashlib.sha256(source_bytes).hexdigest()
+text = source_bytes.decode("utf-8")
+marker_z = "\ue000"
+marker_l = "\ue001"
+marker_e = "\ue002"
+
+if text.count("\ufffd") == 1 and text.count("\u0139\ufffdadny") == 1:
+    text = text.replace("\u0139\ufffdadny", marker_z + "adny")
+elif (
+    text.count("\ufffd") == 2
+    and text.count("\u0139\ufffdatwo") == 1
+    and text.count("\u0139\ufffdatwe") == 1
+):
+    text = text.replace("\u0139\ufffdatwo", marker_l + "atwo")
+    text = text.replace("\u0139\ufffdatwe", marker_l + "atwe")
+elif (
+    source_hash == "7e8f4d50b4641fb8bda8a2109b456a2affd63dc85f26301b54518cc9a3736419"
+    and text.count("\ufffd") == 4
+    and text.count("\u0139\ufffd") == 4
+    and text.count("-->") == 746
+):
+    text = text.replace("\u0139\ufffd", marker_l)
+elif (
+    source_hash == "0dfa7b1d6b7d34fe5470129e5644c47993676d0e0809299c4b638e4651103213"
+    and text.count("\ufffd") == 2
+    and text.count("\u0139\ufffdaski") == 2
+    and text.count("-->") == 469
+):
+    text = text.replace("\u0139\ufffdaski", marker_l + "aski")
+elif (
+    source_hash == "535eba3d6936c93a18a2afbd44c4760c83b5c6d6aabbc6576d146b8724069df2"
+    and text.count("\ufffd") == 6
+    and text.count("\u00c4\ufffd") == 4
+    and text.count("\u0139\ufffd") == 2
+    and text.count("-->") == 456
+):
+    text = text.replace("\u00c4\ufffd", marker_e)
+    text = text.replace("\u0139\ufffd", marker_l)
+else:
+    raise SystemExit(1)
+
+normalized = bytearray()
+for character in text:
+    if character == marker_z:
+        normalized.extend(b"\xc5\xbb")
+    elif character == marker_l:
+        normalized.extend(b"\xc5\x81")
+    elif character == marker_e:
+        normalized.extend(b"\xc4\x98")
+    else:
+        normalized.extend(character.encode("cp1250"))
+
+decoded = bytes(normalized).decode("utf-8-sig")
+if "\ufffd" in decoded or decoded.count("-->") != text.count("-->"):
+    raise SystemExit(1)
+with open(target, "wb") as output:
+    output.write(normalized)
+PY
+        then
+          exit 66
+        fi
+      fi
+      subtitle_input=$normalized_subtitle
+    elif ! iconv -f UTF-8 -t UTF-8 "$subtitle_input" >/dev/null 2>&1; then
+      detected_encoding=$(file --brief --mime-encoding -- "$subtitle_input" 2>/dev/null || true)
+      source_encoding=CP1250
+      if [[ "$detected_encoding" == "iso-8859-1" ]]; then
+        source_encoding=ISO-8859-1
+      fi
+      normalized_subtitle=$(mktemp "${TMPDIR:-/tmp}/home-tv-recovery-srt.XXXXXX")
+      temp_files+=("$normalized_subtitle")
+      if ! iconv -f "$source_encoding" -t UTF-8 "$subtitle_input" > "$normalized_subtitle"; then
+        exit 66
+      fi
+      subtitle_input=$normalized_subtitle
+    fi
+
+    args+=("-f" "srt" "-i" "$subtitle_input")
+    shift 2
+    continue
+  fi
+  args+=("$1")
+  shift
+done
+
+"$real_ffmpeg" "${args[@]}" &
+child_pid=$!
+wait "$child_pid"
+exit_code=$?
+child_pid=
+exit "$exit_code"

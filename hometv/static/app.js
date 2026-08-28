@@ -2713,9 +2713,12 @@ async function loadDashboard() {
       "continue-grid",
       "continue-empty",
       dashboard.resume_items || dashboard.recently_watched || dashboard.continue_watching || [],
-      { aiRecommend: false, watchHistory: true },
+      { aiRecommend: false, watchHistory: true, variant: "row" },
     );
-    renderMediaList("new-movies-grid", "new-movies-empty", dashboard.new_movies || []);
+    renderMediaList("new-movies-grid", "new-movies-empty", dashboard.new_movies || [], {
+      aiRecommend: false,
+      variant: "row",
+    });
     state.lists = dashboard.lists || [];
     renderDashboardLists(state.lists);
     state.currentPlayback = dashboard.now_playing || dashboard.current_playback || null;
@@ -6188,7 +6191,7 @@ function renderActiveFilters() {
 function renderMediaList(gridId, emptyId, items, options = {}) {
   const grid = el(gridId);
   grid.innerHTML = "";
-  if (options.aiRecommend !== false) {
+  if (options.aiRecommend !== false && options.variant !== "row") {
     grid.appendChild(aiRecommendTile({ mediaKind: state.kind === "music" ? "music" : "movie" }));
   }
   appendMediaList(gridId, emptyId, items, items.length, options);
@@ -6214,7 +6217,10 @@ function appendMediaList(gridId, emptyId, items, loadedCount = items.length, opt
   const grid = el(gridId);
   el(emptyId).classList.toggle("hidden", loadedCount > 0);
   for (const item of items) {
-    grid.appendChild(mediaCard(item, () => openMediaItem(item), options));
+    const node = options.variant === "row"
+      ? mediaRow(item, () => openMediaItem(item), options)
+      : mediaCard(item, () => openMediaItem(item), options);
+    grid.appendChild(node);
   }
   icons();
 }
@@ -6341,6 +6347,40 @@ async function createMusicPlaylist(event) {
   }
 }
 
+function mediaRow(item, onClick, options = {}) {
+  const card = interactiveCard(onClick);
+  card.className = "media-row";
+  if (options.watchHistory) card.dataset.watchHistory = "true";
+  card.innerHTML = `
+    <span class="media-row-art">
+      ${posterMarkup(item)}
+      ${progressMarkup(item)}
+    </span>
+    <span class="media-row-copy">
+      <strong>${escapeHtml(displayTitle(item))}</strong>
+      <small>${escapeHtml(options.watchHistory ? watchHistoryMetaLine(item) : metaLine(item))}</small>
+      ${playbackConversionBadgeMarkup(item, "conversion-inline")}
+    </span>
+    <span class="media-row-actions">
+      <button type="button" class="icon-button recommend-action" title="Recommend" aria-label="Recommend ${escapeHtml(displayTitle(item))}">
+        <i data-lucide="send"></i>
+      </button>
+      ${mediaActionMenuMarkup("row-action-menu", item)}
+    </span>
+  `;
+  bindActionMenu(card, {
+    download: () => downloadMediaItem(item),
+    list: () => openListDialog(mediaListPayload(item)),
+    optimize: () => optimizePlaybackItem(item, { card }),
+    cleanup: () => cleanupMediaItem(item, { card }),
+  });
+  card.querySelector(".recommend-action").addEventListener("click", (event) => {
+    event.stopPropagation();
+    openRecommendDialog(mediaRecommendationPayload(item));
+  });
+  return card;
+}
+
 function mediaCard(item, onClick, options = {}) {
   const card = interactiveCard(onClick);
   card.innerHTML = `
@@ -6381,7 +6421,11 @@ function watchHistoryMetaLine(item) {
 async function refreshMediaCard(card, mediaId) {
   const updated = await api(`/api/media/${mediaId}`);
   if (!card?.isConnected) return updated;
-  replaceCleanupCard(card, mediaCard(updated, () => openMediaItem(updated)));
+  const options = { watchHistory: card.dataset.watchHistory === "true" };
+  const nextCard = card.classList.contains("media-row")
+    ? mediaRow(updated, () => openMediaItem(updated), options)
+    : mediaCard(updated, () => openMediaItem(updated), options);
+  replaceCleanupCard(card, nextCard);
   return updated;
 }
 
@@ -6399,7 +6443,18 @@ function setPosterPlaybackConversionBadge(poster, conversion) {
 
 async function updateMediaCardPlaybackConversionBadge(card, mediaId) {
   const conversion = await loadMediaPlaybackConversion(mediaId);
-  if (card?.isConnected) setPosterPlaybackConversionBadge(card.querySelector(".poster"), conversion);
+  if (!card?.isConnected) return conversion;
+  if (card.classList.contains("media-row")) {
+    const copy = card.querySelector(".media-row-copy");
+    if (copy) {
+      copy.querySelectorAll(".conversion-badge").forEach((badge) => badge.remove());
+      const markup = playbackConversionBadgeMarkup({ playback_conversion: conversion }, "conversion-inline");
+      if (markup) copy.insertAdjacentHTML("beforeend", markup);
+      icons();
+    }
+    return conversion;
+  }
+  setPosterPlaybackConversionBadge(card.querySelector(".poster"), conversion);
   return conversion;
 }
 
@@ -7724,10 +7779,7 @@ async function openIptvPlayer(channel) {
   state.playbackQueue = { items: [], index: -1, source: "Live TV" };
   clearPlayerStageClickTimer();
   renderResumeBar(state.currentPlayback);
-  el("player-title").textContent = displayTitle(state.selected);
-  el("player-meta").textContent = metaLine(state.selected);
-  el("bar-title").textContent = displayTitle(state.selected);
-  el("bar-meta").textContent = metaLine(state.selected);
+  syncPlayerNowPlaying(state.selected);
   el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
   renderAudioStage(state.selected);
   renderAudioTrackSelector(state.selected);
@@ -7778,10 +7830,7 @@ async function openPlayer(id, options = {}) {
     }
   }
   renderResumeBar(state.currentPlayback);
-  el("player-title").textContent = displayTitle(item);
-  el("player-meta").textContent = metaLine(item);
-  el("bar-title").textContent = displayTitle(item);
-  el("bar-meta").textContent = metaLine(item);
+  syncPlayerNowPlaying(item);
   el("subtitle-dialog-subtitle").textContent = displayTitle(item);
   renderAudioStage(item);
   renderAudioTrackSelector(item);
@@ -7859,8 +7908,7 @@ function renderPlayerActionMenu(item) {
       if (!result) return;
       const updated = await api(`/api/media/${item.id}`);
       state.selected = { ...state.selected, ...updated };
-      el("player-title").textContent = displayTitle(state.selected);
-      el("bar-title").textContent = displayTitle(state.selected);
+      syncPlayerNowPlaying(state.selected);
       el("subtitle-dialog-subtitle").textContent = displayTitle(state.selected);
       updateCustomPlayerBar();
       renderMetadata(state.selected);
@@ -8355,6 +8403,21 @@ async function handleAudioTrackChange(event) {
     return;
   }
   applyNativeAudioTrack(player);
+}
+
+function syncPlayerNowPlaying(item) {
+  if (!item) return;
+  const title = displayTitle(item);
+  const meta = metaLine(item);
+  const summary = String(item.summary || item.tagline || "").replace(/\s+/g, " ").trim();
+  el("player-title").textContent = title;
+  el("player-meta").textContent = meta;
+  el("bar-title").textContent = title;
+  el("bar-meta").textContent = meta;
+  const summaryEl = el("bar-summary");
+  if (!summaryEl) return;
+  summaryEl.textContent = summary;
+  summaryEl.classList.toggle("hidden", !summary);
 }
 
 function updateCustomPlayerBar() {

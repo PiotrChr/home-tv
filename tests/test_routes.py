@@ -18,6 +18,10 @@ def test_app_routes_fall_back_to_shell() -> None:
     assert f'/assets/app.js?v={app_module.STATIC_ASSET_VERSION}' in response.text
     assert response.text.count("<h3>Recently watched</h3>") == 1
     assert 'id="recent-grid"' not in response.text
+    assert "dashboard-rails" in response.text
+    assert 'id="continue-grid"' in response.text
+    assert "media-rail" in response.text
+    assert response.text.index('id="bar-seek"') < response.text.index('id="bar-play"')
 
     notifications = client.get("/notifications")
     assert notifications.status_code == 200
