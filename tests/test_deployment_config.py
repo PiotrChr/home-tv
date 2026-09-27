@@ -126,3 +126,13 @@ def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:
     assert 'if [ "$running_image" != "$HOME_TV_IMAGE" ]' in workflow
     assert "using local Docker image for Nomad" not in workflow
     assert 'HOME_TV_FORCE_PULL="$(cat .home-tv-force-pull)"' not in workflow
+
+
+def test_download_permission_recovery_is_opt_in_and_deployable() -> None:
+    template = (ROOT / "deploy/nomad/home-tv.nomad.hcl.tpl").read_text()
+    renderer = (ROOT / "scripts/render_nomad.sh").read_text()
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert 'HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS' in template
+    assert '${HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS:=false}' in renderer
+    assert 'export HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS' in renderer
+    assert '${HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS:-false}' in compose

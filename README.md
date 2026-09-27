@@ -162,6 +162,22 @@ with `HOME_TV_PLAYBACK_CONVERSION_WORKERS` and
 `veryfast`) and `HOME_TV_HLS_X264_CRF` (default `20`) control the video encoder
 only when the source actually requires video transcoding.
 
+### Downloads share permissions
+
+If conversion reports `Permission denied`, check the source file permissions as
+Home TV's runtime user. Some shared-storage imports expose files with mode `000`;
+cached metadata can still list them, but FFmpeg cannot read their contents.
+
+For an affected Downloads share, set `HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS=true`
+(default `false`). Before probing or packaging, Home TV restores only owner-read
+permission (`0400`) on regular, zero-mode files inside `HOME_TV_DOWNLOADS_DIR`
+owned by its runtime user. This also covers subtitle sidecars and cached plans.
+It does not alter other permission modes, ownership, directories, symlinks, or
+files outside Downloads. The Downloads mount must be writable. Each repair is
+logged; failed repairs report a storage-permission error. Fix the importing
+client/share's permission policy as well if it continues producing zero-mode
+files. Retry previously failed conversions after enabling this setting.
+
 ### Using another computer as a conversion worker
 
 Home TV can lease queued HLS jobs to another computer without sharing its

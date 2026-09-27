@@ -51,6 +51,7 @@ class Settings:
     open_registration: bool = _bool_env("HOME_TV_OPEN_REGISTRATION", True)
     admin_users: str = os.getenv("HOME_TV_ADMIN_USERS", "")
     enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
+    repair_download_permissions: bool = _bool_env("HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS", False)
     max_direct_download_gb: int = _int_env("HOME_TV_MAX_DIRECT_DOWNLOAD_GB", 80)
     probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", True)
     generate_art: bool = _bool_env("HOME_TV_GENERATE_ART", True)
