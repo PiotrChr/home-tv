@@ -1,0 +1,228 @@
+{
+  "host": "pcnode2",
+  "ffmpeg": "ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers",
+  "source_sha256": "a453591d4c5c547c95d6a0b79b2af9d895f7db149d4c552cc8f9f0d1228a5a7f",
+  "gpu_slots": 1,
+  "cpu_slots": 1,
+  "gpu_threads": 4,
+  "cpu_threads": 2,
+  "hardware_decode": {
+    "nvenc": "auto",
+    "cpu": "cpu"
+  },
+  "jobs_per_round": 8,
+  "rounds": [
+    {
+      "seconds": 33.15531029600015,
+      "aggregate_realtime_speed": 7.315630522971199,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 17.193611625999893,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.334691692999968,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.545943118000196,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.574185655999827,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.274061389000053,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 15.961057017000257,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.392020564000177,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.334390602999974,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    },
+    {
+      "seconds": 31.505534373000046,
+      "aggregate_realtime_speed": 7.698710871822724,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 15.917403478000324,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.135849468999822,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.030714312999862,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.251549866000005,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.0272160370000165,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 15.587690703000135,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.179696890000287,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.248429680000299,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    },
+    {
+      "seconds": 32.402721767,
+      "aggregate_realtime_speed": 7.485544015225996,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 16.91538868800035,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.229087229000015,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.053523516000041,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.010913192999851,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.0736727090002205,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.137188547999813,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 1,
+          "encoder": "libx264",
+          "seconds": 15.486845767999966,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "h264_nvenc",
+          "seconds": 4.3195594509998045,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    }
+  ],
+  "median_seconds": 32.402721767,
+  "median_aggregate_realtime_speed": 7.485544015225996
+}

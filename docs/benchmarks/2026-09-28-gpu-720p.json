@@ -1,0 +1,89 @@
+{
+  "host": "pcnode2",
+  "encoder": "h264_nvenc",
+  "threads": 4,
+  "hardware_decode": "cpu",
+  "ffmpeg": "ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers",
+  "source_sha256": "23b03ac0c012fdc4d5d0d3bd5dc3b8355bdf7cb6dce99dde6904de7d6cea969d",
+  "source_bytes": 25946405,
+  "settings": {
+    "x264_preset": "veryfast",
+    "x264_crf": 20,
+    "nvenc_preset": "p4",
+    "nvenc_cq": 20
+  },
+  "source_video": {
+    "codec": "h264",
+    "pixel_format": "yuvj420p",
+    "width": 1280,
+    "height": 536,
+    "frame_rate": 23.976023976023978
+  },
+  "median_seconds": 4.127192558999923,
+  "median_video_seconds": 3.641410828000062,
+  "runs": [
+    {
+      "seconds": 4.028419887999917,
+      "video_seconds": 3.542032509999899,
+      "stages_seconds": {
+        "video": 3.542032509999899,
+        "audio-und-0": 0.0763581719998001
+      },
+      "duration_seconds": 120.546,
+      "realtime_speed": 29.923891588135884,
+      "video_fps": 815.9157184020545,
+      "output_bytes": 47488330,
+      "output_video": {
+        "codec_name": "h264",
+        "width": 1280,
+        "height": 536,
+        "pix_fmt": "yuvj420p",
+        "nb_read_frames": "2890"
+      },
+      "max_segment_seconds": 4.004,
+      "segments": 31
+    },
+    {
+      "seconds": 4.1743659769999795,
+      "video_seconds": 3.6957400709998183,
+      "stages_seconds": {
+        "video": 3.6957400709998183,
+        "audio-und-0": 0.0719024800000625
+      },
+      "duration_seconds": 120.546,
+      "realtime_speed": 28.877678829356892,
+      "video_fps": 781.9814014187856,
+      "output_bytes": 47488443,
+      "output_video": {
+        "codec_name": "h264",
+        "width": 1280,
+        "height": 536,
+        "pix_fmt": "yuvj420p",
+        "nb_read_frames": "2890"
+      },
+      "max_segment_seconds": 4.004,
+      "segments": 31
+    },
+    {
+      "seconds": 4.127192558999923,
+      "video_seconds": 3.641410828000062,
+      "stages_seconds": {
+        "video": 3.641410828000062,
+        "audio-und-0": 0.07297298799994678
+      },
+      "duration_seconds": 120.546,
+      "realtime_speed": 29.207747948937477,
+      "video_fps": 793.6484336724093,
+      "output_bytes": 47488330,
+      "output_video": {
+        "codec_name": "h264",
+        "width": 1280,
+        "height": 536,
+        "pix_fmt": "yuvj420p",
+        "nb_read_frames": "2890"
+      },
+      "max_segment_seconds": 4.004,
+      "segments": 31
+    }
+  ]
+}

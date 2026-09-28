@@ -4308,6 +4308,11 @@ function renderConversionWorkers() {
     const details = [
       status,
       `v${worker.app_version || "unknown"}`,
+      worker.video_encoder === "h264_nvenc" ? "NVIDIA NVENC" : "CPU",
+      worker.hardware_decode && worker.hardware_decode !== "cpu" ? `GPU decode ${worker.hardware_decode}` : "CPU decode",
+      `preference ${Number(worker.priority_rank || 0) + 1}`,
+      `speed weight ${Number(worker.speed_weight || 1).toFixed(2)}`,
+      ...(worker.throughput_limit ? [`pool cap ${Number(worker.throughput_limit).toFixed(2)}`] : []),
       `${Number(worker.active_jobs || 0)}/${Number(worker.concurrency || 1)} active`,
       worker.last_seen_at ? `seen ${formatDateTime(worker.last_seen_at)}` : "never seen",
     ].join(" · ");

@@ -1,0 +1,227 @@
+{
+  "host": "pchrusciel",
+  "ffmpeg": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "source_sha256": "a453591d4c5c547c95d6a0b79b2af9d895f7db149d4c552cc8f9f0d1228a5a7f",
+  "gpu_slots": 0,
+  "cpu_slots": 1,
+  "gpu_threads": 4,
+  "cpu_threads": 4,
+  "hardware_decode": {
+    "cpu": "cpu"
+  },
+  "jobs_per_round": 8,
+  "rounds": [
+    {
+      "seconds": 85.12557372823358,
+      "aggregate_realtime_speed": 2.8493434978113146,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.611636380665004,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.722867703996599,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.520351672545075,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.704211853444576,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.529316190630198,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.724597268737853,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.563980777747929,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.748244150541723,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    },
+    {
+      "seconds": 85.41529669892043,
+      "aggregate_realtime_speed": 2.839678715335606,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.539314234629273,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.644384227693081,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.691733342595398,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.487420779652894,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.707742932252586,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.741431411355734,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 11.075091337785125,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.527893625199795,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    },
+    {
+      "seconds": 84.57088140305132,
+      "aggregate_realtime_speed": 2.8680320693837387,
+      "jobs": [
+        {
+          "job": 0,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.489319568499923,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 1,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.641324391588569,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 2,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.596996324136853,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 3,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.57580543588847,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 4,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.512299560010433,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 5,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.58084215875715,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 6,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.517928900197148,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        },
+        {
+          "job": 7,
+          "slot": 0,
+          "encoder": "libx264",
+          "seconds": 10.656075222417712,
+          "duration_seconds": 30.319,
+          "status": "ready"
+        }
+      ]
+    }
+  ],
+  "median_seconds": 85.12557372823358,
+  "median_aggregate_realtime_speed": 2.8493434978113146
+}

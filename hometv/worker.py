@@ -305,6 +305,64 @@ def media_tool_version(tool: str) -> str:
     return (result.stdout or result.stderr or "unknown").splitlines()[0][:300]
 
 
+def select_video_encoder(mode: str, *, gpu: int = 0, preset: str = "p4", cq: int = 20) -> str:
+    """Check a real encode: an FFmpeg encoder listing does not prove GPU access."""
+    if mode == "cpu":
+        return "libx264"
+    if mode not in {"nvenc", "auto"}:
+        raise ValueError(f"Unknown video encoder mode: {mode}")
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=size=128x128:rate=24",
+                "-frames:v", "2", "-an", "-c:v", "h264_nvenc",
+                "-gpu", str(gpu), "-preset", preset, "-rc", "vbr",
+                "-cq", str(cq), "-b:v", "0", "-pix_fmt", "yuv420p",
+                "-f", "null", "-",
+            ],
+            check=False, text=True, capture_output=True, timeout=30,
+        )
+        if result.returncode == 0:
+            return "h264_nvenc"
+        reason = result.stderr[-2000:]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    if mode == "nvenc":
+        raise RuntimeError(f"NVENC preflight failed for GPU {gpu}: {reason}")
+    print(f"NVENC unavailable; auto mode selected CPU encoding: {reason}", file=sys.stderr)
+    return "libx264"
+
+
+def select_hardware_decode(mode: str, encoder: str, *, gpu: int = 0) -> str:
+    if mode == "cpu" or encoder != "h264_nvenc":
+        return "cpu"
+    if mode not in {"cuda", "auto"}:
+        raise ValueError(f"Unknown hardware decode mode: {mode}")
+    try:
+        encoded = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=128x128:rate=24",
+             "-frames:v", "2", "-c:v", "h264_nvenc", "-gpu", str(gpu), "-f", "h264", "pipe:1"],
+            capture_output=True, timeout=30, check=True,
+        )
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-hwaccel", "cuda", "-hwaccel_device", str(gpu),
+             "-hwaccel_output_format", "cuda", "-f", "h264", "-i", "pipe:0",
+             "-vf", "scale_cuda=format=yuv420p", "-frames:v", "2", "-c:v", "h264_nvenc",
+             "-gpu", str(gpu), "-f", "null", "-"],
+            input=encoded.stdout, capture_output=True, timeout=30, check=True,
+        )
+        return mode
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = getattr(exc, "stderr", b"") or str(exc)
+        if isinstance(reason, bytes):
+            reason = reason.decode("utf-8", errors="replace")
+        if mode == "cuda":
+            raise RuntimeError(f"CUDA decoding preflight failed: {reason[-2000:]}") from exc
+        print(f"CUDA decoding unavailable; using software decoding: {reason[-2000:]}", file=sys.stderr)
+        return "cpu"
+
+
 def load_worker_id(explicit: str | None, identity_file: Path) -> str:
     if explicit and explicit.strip():
         return explicit.strip()
@@ -350,6 +408,11 @@ class RemoteConversionWorker:
         concurrency: int = 1,
         ffmpeg_threads: int = 1,
         min_free_gb: float = 5.0,
+        video_encoder: str = "cpu",
+        nvenc_preset: str = "p4",
+        nvenc_cq: int = 20,
+        nvenc_gpu: int = 0,
+        hardware_decode: str = "cpu",
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.worker_id = worker_id
@@ -358,6 +421,12 @@ class RemoteConversionWorker:
         self.scratch_root = scratch_root.expanduser().resolve()
         self.concurrency = max(1, int(concurrency))
         self.ffmpeg_threads = max(1, int(ffmpeg_threads))
+        self.video_encoder_mode = video_encoder
+        self.video_encoder = "libx264"
+        self.nvenc_preset = nvenc_preset
+        self.nvenc_cq = nvenc_cq
+        self.nvenc_gpu = nvenc_gpu
+        self.hardware_decode = hardware_decode
         self.min_free_bytes = max(0, int(float(min_free_gb) * 1024 * 1024 * 1024))
         verify: bool | ssl.SSLContext = not insecure
         if ca_file and not insecure:
@@ -422,6 +491,8 @@ class RemoteConversionWorker:
             "path_prefixes": [server for server, _local in self.mappings],
             "concurrency": self.concurrency,
             "ffmpeg_threads": self.ffmpeg_threads,
+            "video_encoder": self.video_encoder,
+            "hardware_decode": self.hardware_decode,
             "ffmpeg_version": self.ffmpeg_version,
             "ffprobe_version": self.ffprobe_version,
             "draining": draining,
@@ -437,6 +508,13 @@ class RemoteConversionWorker:
             raise RuntimeError("Publication volume identity does not match the HomeTV server")
 
     def preflight(self) -> dict[str, Any]:
+        self.video_encoder = select_video_encoder(
+            self.video_encoder_mode, gpu=self.nvenc_gpu,
+            preset=self.nvenc_preset, cq=self.nvenc_cq,
+        )
+        self.hardware_decode = select_hardware_decode(
+            self.hardware_decode, self.video_encoder, gpu=self.nvenc_gpu,
+        )
         info = self.request("GET", "/api/workers/info")
         protocol = str(info.get("protocol_version") or "")
         if protocol != WORKER_PROTOCOL_VERSION:
@@ -461,6 +539,8 @@ class RemoteConversionWorker:
             **info,
             "worker_id": self.worker_id,
             "scratch_free_bytes": free,
+            "video_encoder": self.video_encoder,
+            "hardware_decode": self.hardware_decode,
             "path_prefixes": [server for server, _local in self.mappings],
         }
 
@@ -564,6 +644,11 @@ class RemoteConversionWorker:
                 playback_ffmpeg_threads=max(1, int(getattr(self, "ffmpeg_threads", 0) or hls_config.get("ffmpeg_threads") or 4)),
                 hls_x264_preset=str(hls_config.get("x264_preset") or "veryfast"),
                 hls_x264_crf=int(hls_config.get("x264_crf") or 20),
+                hls_video_encoder=getattr(self, "video_encoder", "libx264"),
+                hls_nvenc_preset=getattr(self, "nvenc_preset", "p4"),
+                hls_nvenc_cq=getattr(self, "nvenc_cq", 20),
+                hls_nvenc_gpu=getattr(self, "nvenc_gpu", 0),
+                hls_hardware_decode=getattr(self, "hardware_decode", "cpu"),
             )
             manager = HlsManager(worker_settings)
             with self._active_lock:
@@ -758,6 +843,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(os.getenv("HOME_TV_WORKER_SCRATCH_ROOT", tempfile.gettempdir())) / "home-tv-worker",
     )
     parser.add_argument("--concurrency", type=int, default=int(os.getenv("HOME_TV_WORKER_CONCURRENCY", "2")))
+    parser.add_argument("--video-encoder", choices=("cpu", "nvenc", "auto"),
+                        default=os.getenv("HOME_TV_WORKER_VIDEO_ENCODER", "cpu"))
+    parser.add_argument("--hardware-decode", choices=("cpu", "cuda", "auto"),
+                        default=os.getenv("HOME_TV_WORKER_HARDWARE_DECODE", "cpu"))
+    parser.add_argument("--nvenc-preset", choices=tuple(f"p{i}" for i in range(1, 8)),
+                        default=os.getenv("HOME_TV_WORKER_NVENC_PRESET", "p4"))
+    parser.add_argument("--nvenc-cq", type=int, choices=range(1, 52),
+                        default=int(os.getenv("HOME_TV_WORKER_NVENC_CQ", "20")))
+    parser.add_argument("--nvenc-gpu", type=int,
+                        default=int(os.getenv("HOME_TV_WORKER_NVENC_GPU", "0")))
     parser.add_argument(
         "--ffmpeg-threads",
         type=int,
@@ -811,6 +906,11 @@ def main(argv: list[str] | None = None) -> int:
         concurrency=concurrency,
         ffmpeg_threads=max(1, int(args.ffmpeg_threads)),
         min_free_gb=max(0.0, float(args.min_free_gb)),
+        video_encoder=args.video_encoder,
+        nvenc_preset=args.nvenc_preset,
+        nvenc_cq=args.nvenc_cq,
+        nvenc_gpu=args.nvenc_gpu,
+        hardware_decode=args.hardware_decode,
     )
     # The client has copied the credential into its private Authorization
     # header. Do not let FFmpeg/FFprobe children inherit the worker token.

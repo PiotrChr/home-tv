@@ -162,6 +162,22 @@ with `HOME_TV_PLAYBACK_CONVERSION_WORKERS` and
 `veryfast`) and `HOME_TV_HLS_X264_CRF` (default `20`) control the video encoder
 only when the source actually requires video transcoding.
 
+### Downloads share permissions
+
+If conversion reports `Permission denied`, check the source file permissions as
+Home TV's runtime user. Some shared-storage imports expose files with mode `000`;
+cached metadata can still list them, but FFmpeg cannot read their contents.
+
+For an affected Downloads share, set `HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS=true`
+(default `false`). Before probing or packaging, Home TV restores only owner-read
+permission (`0400`) on regular, zero-mode files inside `HOME_TV_DOWNLOADS_DIR`
+owned by its runtime user. This also covers subtitle sidecars and cached plans.
+It does not alter other permission modes, ownership, directories, symlinks, or
+files outside Downloads. The Downloads mount must be writable. Each repair is
+logged; failed repairs report a storage-permission error. Fix the importing
+client/share's permission policy as well if it continues producing zero-mode
+files. Retry previously failed conversions after enabling this setting.
+
 ### Using another computer as a conversion worker
 
 Home TV can lease queued HLS jobs to another computer without sharing its
@@ -217,6 +233,138 @@ claiming work, the worker validates FFmpeg/FFprobe, server protocol, every path
 mapping, scratch free space, TLS, credentials, and the shared publication
 volume identity. Registered workers, versions, capabilities, last contact, and
 active jobs are visible to admins in Settings → Conversion workers.
+
+### NVIDIA GPU workers and scheduling preference
+
+Use `--video-encoder nvenc` (or `HOME_TV_WORKER_VIDEO_ENCODER=nvenc`) on a
+host with NVIDIA drivers and an FFmpeg build supporting `h264_nvenc`.
+The worker performs an actual GPU encode before registering or claiming jobs;
+required NVENC fails startup if unavailable. `auto` tries NVENC then logs a
+CPU fallback; `cpu` is the default. NVENC accelerates H.264 encoding. `--hardware-decode auto` (or
+`HOME_TV_WORKER_HARDWARE_DECODE=auto`) adds NVDEC decoding and CUDA pixel
+conversion for supported H.264 8-bit and HEVC 8/10-bit 4:2:0 sources. A real
+GPU decode/filter/encode preflight verifies the libraries and filters. Other
+source formats use software decoding with NVENC encoding. `cpu` keeps software
+decoding; `cuda` requires hardware decoding and fails on unsupported sources.
+Audio and subtitles stay on the CPU. Compatible video still uses stream copy.
+There is no silent CPU retry after a GPU encode fails mid-job.
+
+`--nvenc-preset` / `HOME_TV_WORKER_NVENC_PRESET` (`p1`–`p7`, default `p4`),
+`--nvenc-cq` / `HOME_TV_WORKER_NVENC_CQ` (`1`–`51`, default `20`), and
+`--nvenc-gpu` / `HOME_TV_WORKER_NVENC_GPU` (default `0`) select speed, quality
+and GPU index. NVENC CQ and x264 CRF are different quality scales. Both paths
+produce 8-bit H.264 High with independent four-second HLS segments. See
+[NVIDIA's FFmpeg guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/ffmpeg-with-nvidia-gpu/index.html).
+
+On the server, configure the conversion pools with:
+
+```bash
+HOME_TV_WORKER_PRIORITY_ORDER=pcnode2,local
+HOME_TV_WORKER_SPEED_WEIGHTS=pcnode2=3,local=1
+HOME_TV_WORKER_THROUGHPUT_LIMITS=pcnode2=3
+HOME_TV_PLAYBACK_CONVERSION_WORKERS=1
+```
+
+`local` means the server's CPU pool (pcnode1); other names are stable worker
+IDs. Speed weights are relative **per-slot video conversion throughput**. The
+configured 3:1 ratio rounds the benchmark results into GPU pressure 3 and CPU
+pressure 1. `HOME_TV_WORKER_THROUGHPUT_LIMITS` optionally caps a pool's
+aggregate video speed in the same units. The T1000 configuration caps it at
+3 for two slots: concurrent sessions share one encoder, so they do not provide 2×3
+CPU workers of capacity. Without a cap, slots are modeled as independent.
+With both pools idle and four equal-sized video jobs queued, pcnode2 receives
+the first three and pcnode1 receives the fourth, regardless of which polls first.
+Only two GPU jobs run at once; the third waits for a slot. The ratio is based
+on estimated remaining work, so unequal durations, resolutions or progress
+can change the job-count split. This two-pool example excludes the optional
+pcnode2 CPU pool.
+Recalibrate for concurrency, source mix and encoder settings.
+Omitted weights are 1. The priority order breaks equal estimated finish scores;
+unlisted workers tie after listed workers. Leaving all three settings empty
+restores first-come claims. Restart the server after changing these settings.
+
+For each claim the server estimates remaining active work from source duration,
+pixel count and reported progress, then walks queued jobs in playback/manual/background
+priority order. It assigns each to the eligible slot with the lowest
+`queued_work / speed_weight + new_job_work / speed_weight`. An optional pool
+cap also adds aggregate pressure, preventing parallel sessions from implying
+unlimited shared GPU capacity. This is a conservative queue estimate. Busy GPU
+slots remain in this forecast: a short backlog can wait for a fast GPU if that should
+finish sooner than immediate CPU processing. At sufficient pressure, the CPU
+gets work. With the configured 3:1 ratio and equal jobs, roughly three GPU
+jobs can finish in the time of one CPU job. Durations matter: one long GPU job
+can cause a short job to start on the CPU much sooner.
+
+These are scheduling estimates, not guaranteed wall-clock ETAs. Unknown source
+durations use a 300-second estimate; unknown resolution uses 1080p; unknown
+video plans provisionally count as transcodes. Known audio-only and stream-copy jobs use equal speed weights,
+since NVENC does not accelerate them. Offline, draining and errored workers
+are excluded, and source path coverage is checked. Remote liveness expires
+after three heartbeat periods (at least 30 seconds; 60 with defaults).
+Concurrency caps and claims are atomic; running conversions are not moved.
+The Settings worker list shows actual encoder, preference rank and speed weight.
+
+For this homelab, `deploy/worker/pcnode2.env.example` supplies the existing
+Linux share mappings and GPU defaults. `deploy/worker/linux/home-tv-worker.service`
+is a systemd unit using the selected `home-tv-worker/current` release and its
+virtual environment. The infrastructure repository's `make check-home-tv-worker`
+and `make setup-home-tv-worker` install a committed revision selected by
+`HOME_TV_WORKER_REVISION` (full SHA). They archive the controller checkout,
+install to `releases/<SHA>`, check the worker, switch `current`, and enable the
+service. Previous releases remain available for rollback by applying their SHA.
+The existing mode-0600 worker token is required and never copied from Git.
+For manual configuration, copy the
+environment file to `~/.config/home-tv/worker.env`, install the home CA from
+the infrastructure repository's `certs/caddy-local-authority-root.crt` at the configured CA path,
+and run the worker with `--doctor` before enabling the unit. The worker token
+must remain in the mode-0600 token file.
+
+Use `HOME_TV_WORKER_CONCURRENCY` to run multiple simultaneous NVENC jobs on
+one GPU. Each is a separate encode session; benchmark the complete pool because
+the sessions share encoder, decoder, CPU and storage resources.
+The pcnode2 profile uses two GPU slots: four 1080p jobs succeeded, but four
+4K NVDEC jobs exhausted the T1000's 4 GiB. Use four only for a pool limited to
+the tested 1080p workload. See the [measured results](docs/benchmarks/2026-09-28.md).
+
+To also use pcnode2's CPU, run a second worker instance with the **distinct** ID
+`pcnode2-cpu`, `HOME_TV_WORKER_VIDEO_ENCODER=cpu`, its own concurrency limit and
+FFmpeg thread budget. The server schedules both pools independently. The
+`pcnode2-cpu.env.example` file supplies a one-slot, two-thread starting point.
+The optional `home-tv-worker@.service` template reads `worker-gpu.env` and
+`worker-cpu.env` for instances `home-tv-worker@gpu` and `home-tv-worker@cpu`.
+Use either the single service or these instances, never duplicate the same
+worker ID. Add `pcnode2-cpu` to the server's weight/order settings if enabled.
+A measured starting weight is `pcnode2-cpu=0.65` relative to pcnode1's `local=1`.
+A CPU pool is opt-in: the longer benchmark benefited from it, but the eight-job
+batch was slower due to CPU stragglers. Queue pressure should determine when
+it receives work; the GPU's aggregate cap remains separate.
+
+Reproduce a comparison using the **same local clip** on both hosts:
+
+```bash
+python scripts/benchmark_conversion.py /tmp/sample.mkv --encoder nvenc --hardware-decode auto --output gpu.json
+python scripts/benchmark_conversion.py /tmp/sample.mkv --encoder cpu --output cpu.json
+```
+
+The script runs the production HLS packager three times, requires a source
+that needs video transcoding, validates and decodes the outputs, records the
+input SHA-256 and encoder versions, and deletes its temporary packages. It
+reports video-stage and complete-package times, frame rate, output size and
+segment lengths. Input copying, GPU preflight and extra full-decode validation
+are outside the timed region; production package validation is included.
+Shared-storage publication and server queue latency are excluded.
+
+For sustained throughput, run `scripts/benchmark_worker_pool.py` with the same
+short clip, batch size and repeat count on each pool configuration. For example:
+
+```bash
+python scripts/benchmark_worker_pool.py /tmp/clip.mkv --gpu-slots 2 --cpu-slots 0 --jobs 8 --iterations 3 --output gpu2.json
+python scripts/benchmark_worker_pool.py /tmp/clip.mkv --gpu-slots 1 --cpu-slots 1 --cpu-threads 2 --jobs 8 --iterations 3 --output mixed.json
+```
+
+The pool benchmark continuously refills each slot, includes the final straggler
+in batch time, and validates every package through the production packager.
+Run different configurations sequentially on the same host.
 
 Set `HOME_TV_TRANSCODE_DIR` on the server when immutable HLS packages should
 live on a different volume from the database and artwork. Remote workers must
@@ -279,6 +427,50 @@ After the first run or library path changes, run a scan from the UI. A scan
 catalogs new files, discovers sidecar subtitles, imports music covers from album
 folders, reconciles albums, and marks duplicate movie rows so they do not appear
 as duplicate cards.
+
+### Series filenames
+
+Series detection works in every video library, including Downloads. Prefer
+`Show Name S02E07 - Episode Title.mkv`; `Show Name 2x07` and
+`Show Name Season 2 Episode 07 - Episode Title` are also recognized, with
+spaces, dots, or underscores as separators. Include both the show name and
+season/episode numbers in each filename; a season folder alone is not enough
+for every naming format.
+
+Startup and scans repair previously unclassified videos with recognized episode
+names in place, preserving media IDs and playback packages. Explicit season and
+episode markers avoid relying on guesses from generic video filenames.
+
+Anime openings and endings with OP/ED markers, including `TV OP`/`TV ED` files
+inside nested extras folders, appear as separate playable entries in the show's
+Specials section when matching series episodes are present. Their labels include
+the source season when available, and metadata lookup preserves these local
+extras instead of substituting unrelated provider specials.
+
+When `AI_API_URL`, `AI_API_KEY`, and `AI_API_MODEL` are configured, scans also
+run an optional AI pass on unresolved videos under Downloads. The model sees
+the release folder name and a sample of relative filenames, then proposes a
+movie/series classification and reusable naming rules. Audio files and already
+classified or curated items keep their existing classification.
+
+Generated rules are data, not Python or shell scripts. A bounded subprocess
+matches them against the whole release; ambiguous matches, invalid numbering,
+duplicate identities, conflicts with known episodes, and confidence below 0.9
+leave the affected group unchanged. Accepted rules are cached in
+`HOME_TV_DATA_DIR/classification-rules/` and reused for new episodes in that
+release. Media rows record `classification_source` and `classification_rule_key`
+so the decision can be traced to its saved rule. Source files stay in place;
+the catalog is updated in place, preserving playback and user history.
+
+Set `HOME_TV_AI_CLASSIFICATION_ENABLED=false` to disable this pass even when AI
+is configured. Existing accepted classifications survive disabling AI and later
+metadata enrichment. Each scan makes at most
+`HOME_TV_AI_CLASSIFICATION_MAX_GROUPS` requests (default 10), within an AI request
+time budget of `HOME_TV_AI_CLASSIFICATION_BUDGET_SECONDS` (default 120).
+Uncertain results are retried after seven days, failures after one hour, or when
+filenames change. Deferred groups are considered on subsequent scans. The scan
+Events log reports accepted, skipped, deferred, and failed classifications.
+No AI calls are made during startup or playback.
 
 ## API and MCP access
 

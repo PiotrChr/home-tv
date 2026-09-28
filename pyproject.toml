@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "home-tv"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted personal media server"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,7 +18,7 @@ dependencies = [
 home-tv-worker = "hometv.worker:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8,<9"]
+test = ["pytest>=8,<9", "PyYAML>=6,<7"]
 playback-e2e = ["selenium>=4.27,<5"]
 
 [tool.setuptools.packages.find]

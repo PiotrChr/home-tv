@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -195,6 +196,166 @@ def recover_running_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [job_to_dict(row) or {} for row in rows]
 
 
+def parse_worker_speed_weights(value: str) -> dict[str, float]:
+    weights: dict[str, float] = {}
+    for entry in value.split(","):
+        if not entry.strip():
+            continue
+        name, separator, raw = entry.strip().partition("=")
+        try:
+            weight = float(raw)
+        except ValueError as exc:
+            raise ValueError("Worker speed weights must use worker_id=positive_number") from exc
+        if not separator or not name.strip() or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Worker speed weights must use worker_id=positive_number")
+        weights[name.strip()] = weight
+    return weights
+
+
+def _video_work(row: sqlite3.Row) -> bool:
+    if row["media_kind"] == "music":
+        return False
+    try:
+        plan = json.loads(row["processing_plan"] or "{}")
+        if isinstance(plan, dict) and isinstance(plan.get("hls"), dict):
+            video = plan["hls"].get("video")
+            return bool(isinstance(video, dict) and video.get("action") == "transcode")
+    except (ValueError, TypeError):
+        pass
+    # An unprobed movie is provisionally treated as video work.
+    return True
+
+
+def _work_cost(row: sqlite3.Row, *, remaining: bool = False) -> float:
+    try:
+        duration = float(row["duration_seconds"] or 300)
+    except (TypeError, ValueError):
+        duration = 300.0
+    cost = duration if math.isfinite(duration) and duration > 0 else 300.0
+    if _video_work(row):
+        width, height = row["media_width"], row["media_height"]
+        if width and height:
+            cost *= max(0.1, min(16.0, float(width) * float(height) / (1920 * 1080)))
+    if remaining:
+        try:
+            progress = json.loads(row["progress"] or "{}")
+            percent = float(progress.get("percent", 0))
+            if math.isfinite(percent):
+                cost *= 1 - max(0, min(99, percent)) / 100
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return max(0.01, cost)
+
+
+def _scheduled_job(
+    conn: sqlite3.Connection,
+    *,
+    worker_kind: str,
+    worker_id: str,
+    media_id: int | None,
+    path_prefixes: list[str] | None,
+    priority_order: str,
+    speed_weights: str,
+    throughput_limits: str,
+    online_seconds: int,
+    local_capacity: int,
+) -> sqlite3.Row | None:
+    """Greedily assign the priority queue to the earliest weighted finish slot.
+
+    Assignments are predictions, not leases. Recompute under BEGIN IMMEDIATE on
+    every claim, so busy fast workers can retain backlog without over-claiming.
+    """
+    order = list(dict.fromkeys(name.strip() for name in priority_order.split(",") if name.strip()))
+    weights = parse_worker_speed_weights(speed_weights)
+    limits = parse_worker_speed_weights(throughput_limits)
+    claimant = "local" if worker_kind == "local" else worker_id
+    workers: dict[str, dict[str, Any]] = {}
+    if local_capacity > 0 or worker_kind == "local":
+        workers["local"] = {"prefixes": ["/"], "slots": [0.0] * max(1, local_capacity)}
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1, online_seconds))).isoformat()
+    for row in conn.execute(
+        "SELECT worker_id, path_prefixes, concurrency FROM conversion_workers "
+        "WHERE last_seen_at >= ? AND status IN ('idle', 'working')", (cutoff,),
+    ):
+        try:
+            prefixes = json.loads(row["path_prefixes"])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(prefixes, list) and prefixes and all(isinstance(p, str) for p in prefixes):
+            workers[row["worker_id"]] = {"prefixes": prefixes, "slots": [0.0] * max(1, row["concurrency"])}
+    # Direct callers may not use registration; the API always registers first.
+    workers.setdefault(claimant, {"prefixes": path_prefixes or ["/"], "slots": [0.0]})
+    if path_prefixes:
+        workers[claimant]["prefixes"] = path_prefixes
+
+    def speed(name: str, row: sqlite3.Row) -> float:
+        # GPU video speed is not a multiplier for remux, audio or subtitles.
+        return weights.get(name, 1.0) if _video_work(row) else 1.0
+
+    loads = {name: 0.0 for name in workers}
+    active_counts: dict[str, int] = {}
+    for row in conn.execute(
+        """
+        SELECT job.*, media.duration_seconds, media.kind AS media_kind, media.processing_plan,
+               media.width AS media_width, media.height AS media_height
+          FROM playback_conversion_jobs job JOIN media ON media.id = job.media_id
+         WHERE job.status = 'running' AND (job.worker_kind = 'local' OR job.lease_expires_at > ?)
+         ORDER BY job.media_id
+        """, (utcnow(),),
+    ):
+        name = "local" if row["worker_kind"] == "local" else row["worker_id"]
+        if name in workers:
+            slots = workers[name]["slots"]
+            index = min(range(len(slots)), key=slots.__getitem__)
+            work = _work_cost(row, remaining=True) / speed(name, row)
+            slots[index] += work
+            loads[name] += work
+            active_counts[name] = active_counts.get(name, 0) + 1
+    if active_counts.get(claimant, 0) >= len(workers[claimant]["slots"]):
+        return None
+
+    for row in conn.execute(
+        """
+        SELECT job.*, media.path AS media_path, media.duration_seconds,
+               media.kind AS media_kind, media.processing_plan,
+               media.width AS media_width, media.height AS media_height
+          FROM playback_conversion_jobs job JOIN media ON media.id = job.media_id
+         WHERE job.status = 'queued' AND media.duplicate_of_id IS NULL
+         ORDER BY job.priority, job.created_at, job.media_id
+        """
+    ):
+        choices = []
+        cost = _work_cost(row)
+        for name, worker in workers.items():
+            if not path_is_covered(row["media_path"], worker["prefixes"]):
+                continue
+            slots = worker["slots"]
+            slot = min(range(len(slots)), key=slots.__getitem__)
+            work = cost / speed(name, row)
+            finish = slots[slot] + work
+            if name in limits and _video_work(row):
+                # An NVENC pool shares a fixed encoder budget across sessions.
+                # Keep aggregate pressure separately from slot availability.
+                finish = max(finish, (loads[name] + work) * speed(name, row) / limits[name])
+            rank = order.index(name) if name in order else len(order)
+            # With no explicit preference, let the polling worker win a tie.
+            choices.append((finish, rank, name != claimant, name, slot, work))
+        if not choices:
+            continue
+        earliest = min(choice[0] for choice in choices)
+        # Fractional durations can make mathematically equal scores differ by
+        # floating-point noise. Preserve configured preference for those ties.
+        tied = (choice for choice in choices if math.isclose(choice[0], earliest, rel_tol=1e-12, abs_tol=1e-9))
+        _finish, _rank, _other, selected, slot, work = min(tied, key=lambda choice: choice[1:])
+        workers[selected]["slots"][slot] += work
+        loads[selected] += work
+        if selected == claimant and (media_id is None or media_id == row["media_id"]):
+            return row
+        if media_id == row["media_id"]:
+            return None
+    return None
+
+
 def _claim(
     conn: sqlite3.Connection,
     *,
@@ -203,18 +364,43 @@ def _claim(
     worker_id: str,
     lease_seconds: int,
     eligible_path_prefixes: list[str] | None = None,
+    worker_priority_order: str = "",
+    worker_speed_weights: str = "",
+    worker_throughput_limits: str = "",
+    worker_online_seconds: int = 60,
+    local_worker_capacity: int = 0,
 ) -> dict[str, Any] | None:
     if conn.in_transaction:
         conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if worker_kind == "remote":
+            capacity = conn.execute(
+                "SELECT concurrency FROM conversion_workers WHERE worker_id = ?", (worker_id,)
+            ).fetchone()
+            active = conn.execute(
+                "SELECT COUNT(*) FROM playback_conversion_jobs WHERE worker_id = ? "
+                "AND worker_kind = 'remote' AND status = 'running' AND lease_expires_at > ?",
+                (worker_id, utcnow()),
+            ).fetchone()[0]
+            if capacity and active >= capacity["concurrency"]:
+                conn.commit()
+                return None
         params: tuple[Any, ...]
         where = "job.status = 'queued' AND media.duplicate_of_id IS NULL"
         params = ()
         if media_id is not None:
             where += " AND job.media_id = ?"
             params = (int(media_id),)
-        if eligible_path_prefixes and media_id is None:
+        if worker_priority_order or worker_speed_weights or worker_throughput_limits:
+            row = _scheduled_job(
+                conn, worker_kind=worker_kind, worker_id=worker_id, media_id=media_id,
+                path_prefixes=eligible_path_prefixes, priority_order=worker_priority_order,
+                speed_weights=worker_speed_weights, throughput_limits=worker_throughput_limits,
+                online_seconds=worker_online_seconds,
+                local_capacity=local_worker_capacity,
+            )
+        elif eligible_path_prefixes:
             candidates = conn.execute(
                 f"""
                 SELECT job.*, media.path AS media_path
@@ -222,15 +408,14 @@ def _claim(
                   JOIN media ON media.id = job.media_id
                  WHERE {where}
                  ORDER BY job.priority, job.created_at, job.media_id
-                 LIMIT 500
                 """,
                 params,
-            ).fetchall()
+            )
             row = next(
                 (
                     candidate
                     for candidate in candidates
-                    if path_is_covered(str(candidate["media_path"]), eligible_path_prefixes)
+                    if (not eligible_path_prefixes or path_is_covered(str(candidate["media_path"]), eligible_path_prefixes))
                 ),
                 None,
             )
@@ -302,6 +487,11 @@ def claim_next_job(
     worker_id: str,
     lease_seconds: int,
     eligible_path_prefixes: list[str] | None = None,
+    worker_priority_order: str = "",
+    worker_speed_weights: str = "",
+    worker_throughput_limits: str = "",
+    worker_online_seconds: int = 60,
+    local_worker_capacity: int = 0,
 ) -> dict[str, Any] | None:
     return _claim(
         conn,
@@ -310,6 +500,11 @@ def claim_next_job(
         worker_id=worker_id,
         lease_seconds=lease_seconds,
         eligible_path_prefixes=eligible_path_prefixes,
+        worker_priority_order=worker_priority_order,
+        worker_speed_weights=worker_speed_weights,
+        worker_throughput_limits=worker_throughput_limits,
+        worker_online_seconds=worker_online_seconds,
+        local_worker_capacity=local_worker_capacity,
     )
 
 
@@ -320,6 +515,11 @@ def claim_media_job(
     worker_kind: str,
     worker_id: str,
     lease_seconds: int,
+    worker_priority_order: str = "",
+    worker_speed_weights: str = "",
+    worker_throughput_limits: str = "",
+    worker_online_seconds: int = 60,
+    local_worker_capacity: int = 0,
 ) -> dict[str, Any] | None:
     return _claim(
         conn,
@@ -327,6 +527,11 @@ def claim_media_job(
         worker_kind=worker_kind,
         worker_id=worker_id,
         lease_seconds=lease_seconds,
+        worker_priority_order=worker_priority_order,
+        worker_speed_weights=worker_speed_weights,
+        worker_throughput_limits=worker_throughput_limits,
+        worker_online_seconds=worker_online_seconds,
+        local_worker_capacity=local_worker_capacity,
     )
 
 

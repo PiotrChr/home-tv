@@ -60,6 +60,8 @@ MEDIA_OPTIONAL_COLUMNS = [
     "plex_guid",
     "plex_rating_key",
     "metadata_source",
+    "classification_source",
+    "classification_rule_key",
     "content_rating",
     "rating",
     "audience_rating",
@@ -214,6 +216,12 @@ GROUPED_EPISODE_SPECIAL_RE = re.compile(
     r"(?<![A-Za-z0-9])(?P<marker>OP|ED)(?P<index>\d{0,2})(?![A-Za-z0-9])",
     flags=re.I,
 )
+GROUPED_EPISODE_SEASON_RE = re.compile(r"\bseason[\s._-]*0*(?P<season>\d{1,3})(?!\d)", flags=re.I)
+GROUPED_EPISODE_MULTI_SEASON_RE = re.compile(
+    r"\bseasons?[\s._-]*\d{1,3}\s*(?:&|and|through|to|-)\s*\d{1,3}\b",
+    flags=re.I,
+)
+GROUPED_EPISODE_HASH_RE = re.compile(r"^[A-Fa-f0-9]{8,}$")
 GROUPED_EPISODE_RELEASE_NOISE_RE = re.compile(
     r"(?:\d{3,4}\s*x\s*\d{3,4}|1080p?|720p?|2160p?|4k|uhd|bluray|blu[-_. ]?ray|"
     r"web[-_. ]?dl|webrip|hdtv|hdrip|dvdrip|x264|x265|h\.?264|h\.?265|hevc|remux|"
@@ -695,6 +703,7 @@ def parse_episode_filename(raw: str) -> dict[str, Any] | None:
     patterns = [
         r"^(?P<show>.+?)\s+S(?P<season>\d{1,2})E(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
         r"^(?P<show>.+?)\s+(?P<season>\d{1,2})x(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
+        r"^(?P<show>.+?)\s+Season\s*(?P<season>\d{1,2})\s+Episode\s*(?P<episode>\d{1,3})(?:\s+(?P<title>.*))?$",
     ]
     for pattern in patterns:
         match = re.match(pattern, name, flags=re.I)
@@ -733,25 +742,65 @@ def grouped_episode_key(path: Path, show_title: str) -> tuple[str, str]:
     return str(path.parent), normalized_folder_key(show_title)
 
 
+def grouped_episode_season_number(path: Path) -> int | None:
+    for parent in path.parents:
+        name = collapse_whitespace(re.sub(r"[._]+", " ", parent.name))
+        if not name or GROUPED_EPISODE_MULTI_SEASON_RE.search(name):
+            continue
+        match = GROUPED_EPISODE_SEASON_RE.search(name)
+        if match:
+            season = int(match.group("season"))
+            return season if season > 0 else None
+    return None
+
+
+def grouped_episode_ancestor_matches(path: Path, show_title: str, season_number: int | None) -> bool:
+    show_key = normalized_folder_key(show_title)
+    if not show_key:
+        return False
+    for parent in path.parents:
+        parent_title = grouped_episode_show_title(parent.name)
+        parent_key = normalized_folder_key(parent_title)
+        if parent_key == show_key:
+            return True
+        # A season marker is strong evidence that this is a release folder, so
+        # allow the clean show name to sit inside a longer batch-release label.
+        if season_number is not None and f" {show_key} " in f" {parent_key} ":
+            return True
+    return False
+
+
+def grouped_episode_title(raw: str) -> str | None:
+    text = collapse_whitespace(raw).lstrip("-_").strip()
+    while text:
+        trailing_group = re.search(r"\s*[\[(](?P<content>[^\])]+)[\])]\s*$", text)
+        if not trailing_group:
+            break
+        content = collapse_whitespace(trailing_group.group("content"))
+        if not (GROUPED_EPISODE_RELEASE_NOISE_RE.search(content) or GROUPED_EPISODE_HASH_RE.fullmatch(content)):
+            break
+        text = collapse_whitespace(text[: trailing_group.start()])
+    if not text or GROUPED_EPISODE_RELEASE_NOISE_RE.fullmatch(text):
+        return None
+    return clean_episode_title(text)
+
+
 def bare_numbered_episode_candidate(path: Path) -> dict[str, Any] | None:
     if path.suffix.lower() not in VIDEO_EXTENSIONS or parse_episode_filename(path.stem):
         return None
-    parent_title = grouped_episode_show_title(path.parent.name)
-    parent_key = normalized_folder_key(parent_title)
-    if not parent_title or not parent_key:
-        return None
+    season_number = grouped_episode_season_number(path)
     name = collapse_whitespace(re.sub(r"[._]+", " ", path.stem))
     for match in reversed(list(GROUPED_EPISODE_NUMBER_RE.finditer(name))):
         episode_number = int(match.group("episode"))
         if not 1 <= episode_number <= 999:
             continue
         show_title = grouped_episode_show_title(name[: match.start()])
-        if show_title and normalized_folder_key(show_title) == parent_key:
+        if show_title and grouped_episode_ancestor_matches(path, show_title, season_number):
             return {
                 "show_title": show_title,
-                "season_number": 1,
+                "season_number": season_number or 1,
                 "episode_number": episode_number,
-                "episode_title": None,
+                "episode_title": grouped_episode_title(name[match.end() :]),
             }
     return None
 
@@ -759,14 +808,11 @@ def bare_numbered_episode_candidate(path: Path) -> dict[str, Any] | None:
 def grouped_episode_special_candidate(path: Path) -> dict[str, Any] | None:
     if path.suffix.lower() not in VIDEO_EXTENSIONS or parse_episode_filename(path.stem):
         return None
-    parent_title = grouped_episode_show_title(path.parent.name)
-    parent_key = normalized_folder_key(parent_title)
-    if not parent_title or not parent_key:
-        return None
     name = collapse_whitespace(re.sub(r"[._]+", " ", path.stem))
     for match in GROUPED_EPISODE_SPECIAL_RE.finditer(name):
-        show_title = grouped_episode_show_title(name[: match.start()])
-        if not show_title or normalized_folder_key(show_title) != parent_key:
+        prefix = re.sub(r"\bTV\s*$", "", name[: match.start()], flags=re.I).strip()
+        show_title = grouped_episode_show_title(prefix)
+        if not show_title or not grouped_episode_ancestor_matches(path, show_title, grouped_episode_season_number(path)):
             continue
         explicit_index = int(match.group("index")) if match.group("index") else None
         return {
@@ -789,34 +835,85 @@ def infer_grouped_episode_hints(paths: list[Path]) -> dict[str, dict[str, Any]]:
         if special:
             special_groups.setdefault(grouped_episode_key(path, special["show_title"]), []).append((path, special))
 
-    hints: dict[str, dict[str, Any]] = {}
+    accepted_groups: list[list[tuple[Path, dict[str, Any]]]] = []
     for key, entries in numbered_groups.items():
         episode_numbers = sorted({int(item["episode_number"]) for _, item in entries})
-        if len(episode_numbers) < GROUPED_EPISODE_MIN_COUNT or episode_numbers[0] > GROUPED_EPISODE_MIN_COUNT:
+        explicit_season = any(grouped_episode_season_number(path) is not None for path, _ in entries)
+        if len(episode_numbers) < GROUPED_EPISODE_MIN_COUNT:
+            continue
+        if not explicit_season and episode_numbers[0] > GROUPED_EPISODE_MIN_COUNT:
             continue
         span = episode_numbers[-1] - episode_numbers[0] + 1
         if span <= 0 or len(episode_numbers) / span < GROUPED_EPISODE_MIN_DENSITY:
             continue
-        for path, episode in entries:
-            hints[str(path)] = episode
+        accepted_groups.append(entries)
 
+    # Some anime releases number episodes continuously across seasons. Work
+    # out the offset from the preceding season when both seasons are present,
+    # while leaving conventional per-season numbering untouched.
+    episodes_by_show_season: dict[tuple[str, int], set[int]] = {}
+    for entries in accepted_groups:
+        for _, episode in entries:
+            show_key = normalized_folder_key(episode["show_title"])
+            season = int(episode["season_number"])
+            episodes_by_show_season.setdefault((show_key, season), set()).add(int(episode["episode_number"]))
+    offsets: dict[tuple[str, int], int] = {}
+    show_keys = {show_key for show_key, _ in episodes_by_show_season}
+    for show_key in show_keys:
+        global_end = 0
+        seasons = sorted(season for candidate_show, season in episodes_by_show_season if candidate_show == show_key)
+        for season in seasons:
+            episode_numbers = sorted(episodes_by_show_season[(show_key, season)])
+            offset = global_end if global_end and episode_numbers[0] == global_end + 1 else 0
+            offsets[(show_key, season)] = offset
+            global_end = max(episode_numbers) if offset else global_end + max(episode_numbers)
+
+    hints: dict[str, dict[str, Any]] = {}
+    for entries in accepted_groups:
+        for path, episode in entries:
+            hint = dict(episode)
+            show_key = normalized_folder_key(hint["show_title"])
+            season = int(hint["season_number"])
+            hint["episode_number"] = int(hint["episode_number"]) - offsets.get((show_key, season), 0)
+            hints[str(path)] = hint
+
+    # Extras may live in an NC OP & ED subfolder beneath the release. Require
+    # matching regular episodes in that release, not just an OP/ED filename.
+    episode_keys = {grouped_episode_key(path, hint["show_title"]) for path in paths if (hint := hints.get(str(path)))}
+    episode_keys.update(
+        grouped_episode_key(path, episode["show_title"])
+        for path in paths
+        if path.suffix.lower() in VIDEO_EXTENSIONS and (episode := parse_episode_filename(path.stem))
+    )
+    specials_by_show: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    for entries in special_groups.values():
+        for path, special in entries:
+            show_key = normalized_folder_key(special["show_title"])
+            if any((str(parent), show_key) in episode_keys for parent in path.parents):
+                specials_by_show.setdefault(show_key, []).append((path, special))
+    for entries in specials_by_show.values():
         specials = sorted(
-            special_groups.get(key, []),
+            entries,
             key=lambda entry: (
+                grouped_episode_season_number(entry[0]) or 1,
                 0 if entry[1]["marker"] == "OP" else 1,
                 entry[1]["explicit_index"] or 0,
-                entry[0].name.lower(),
+                str(entry[0]).lower(),
             ),
         )
         for special_number, (path, special) in enumerate(specials, start=1):
             label = "Opening" if special["marker"] == "OP" else "Ending"
             if special["explicit_index"] is not None:
                 label = f"{label} {special['explicit_index']}"
+            source_season = grouped_episode_season_number(path)
+            if source_season is not None:
+                label = f"Season {source_season} {label}"
             hints[str(path)] = {
                 "show_title": special["show_title"],
                 "season_number": 0,
                 "episode_number": special_number,
                 "episode_title": label,
+                "classification_source": "filename-special",
             }
     return hints
 
@@ -1548,10 +1645,13 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
         # filename again.
         preserve_clean_labels = source == "scan" and (
             int(existing["label_dirty"] or 0) == 0 or bool(existing["label_cleaned_at"])
+            or existing["classification_source"] == "ai-classification"
         )
         assignments: list[str] = []
         values: list[Any] = []
         for column in MEDIA_REQUIRED_COLUMNS:
+            if source == "scan" and existing["classification_source"] == "ai-classification" and column == "kind":
+                continue
             if preserve_plex_identity and column in {"title", "sort_title", "kind", "library"}:
                 continue
             if preserve_clean_labels and column in MEDIA_LABEL_COLUMNS:
@@ -1596,7 +1696,16 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
 
 
 def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None = None) -> int:
-    rows = conn.execute("SELECT * FROM media WHERE kind IN ('music', 'tv')").fetchall()
+    rows = conn.execute("SELECT * FROM media WHERE kind IN ('music', 'movie', 'video', 'tv')").fetchall()
+    grouped_episode_hints = infer_grouped_episode_hints(
+        [
+            Path(str(row["path"]))
+            for row in rows
+            if row["kind"] in MOVIE_LIKE_KINDS | {"tv"}
+            and row["source"] != "plex"
+            and row["metadata_source"] != "plex"
+        ]
+    )
     repaired = 0
     columns = [
         "title",
@@ -1612,15 +1721,57 @@ def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None 
         "season_number",
         "episode_number",
         "episode_title",
+        "classification_source",
     ]
     now = utcnow()
     for row in rows:
         item = media_item_to_dict(row) or {}
-        if int(item.get("label_dirty") or 0) == 0:
+        path = Path(str(item.get("path") or ""))
+        episode_hint = (
+            parse_episode_filename(path.stem)
+            if item.get("kind") in MOVIE_LIKE_KINDS
+            and item.get("source") != "plex"
+            and item.get("metadata_source") != "plex"
+            and path.suffix.lower() in VIDEO_EXTENSIONS
+            else None
+        ) or (grouped_episode_hints.get(str(path)) if item.get("kind") in MOVIE_LIKE_KINDS else None)
+        if int(item.get("label_dirty") or 0) == 0 and not episode_hint:
             continue
         next_item = dict(item)
         if next_item.get("kind") == "music":
             next_item = sanitize_media_item(next_item)
+        elif (
+            next_item.get("kind") in MOVIE_LIKE_KINDS
+            and next_item.get("source") != "plex"
+            and next_item.get("metadata_source") != "plex"
+        ):
+            episode = episode_hint
+            if episode:
+                show_title = episode["show_title"]
+                season = int(episode["season_number"])
+                episode_number = int(episode["episode_number"])
+                clean_label = int(next_item.get("label_dirty") or 0) == 0
+                episode_title = (
+                    next_item.get("episode_title") or next_item.get("title")
+                    if clean_label
+                    else episode.get("episode_title")
+                )
+                title = episode_title or f"S{season:02d}E{episode_number:02d}"
+                next_item.update(
+                    {
+                        "kind": "tv",
+                        "title": title,
+                        "sort_title": normalize_sort_title(
+                            f"{show_title} {season:02d} {episode_number:03d} {title}"
+                        ),
+                        "show_title": show_title,
+                        "season_number": season,
+                        "episode_number": episode_number,
+                        "episode_title": episode_title,
+                    }
+                )
+                if episode.get("classification_source"):
+                    next_item["classification_source"] = episode["classification_source"]
         elif next_item.get("kind") == "tv":
             if tv_item_should_be_movie(next_item, settings):
                 movie_title = next_item.get("episode_title") or next_item.get("title") or Path(str(next_item.get("path") or "")).stem
@@ -1765,6 +1916,9 @@ class MediaScanner:
             scanned += 1
         report("repairing", "Repairing catalog metadata")
         repairs = repair_catalog_metadata(conn, self.settings)
+        from .classification import classify_downloads
+
+        classification = classify_downloads(conn, self.settings, progress=progress)
         report("albums", "Reconciling album groups")
         album_repairs = reconcile_music_albums(conn)
         report("episodes", "Looking up episode names")
@@ -1784,6 +1938,7 @@ class MediaScanner:
             "album_repairs": album_repairs,
             "episode_titles": episode_titles,
             "duplicates": duplicates,
+            **classification,
         }
 
 
@@ -2010,6 +2165,7 @@ def enrich_tv_episode_metadata(conn: sqlite3.Connection, settings: Settings) -> 
            AND episode_number IS NOT NULL
            AND COALESCE(source, '') != 'plex'
            AND COALESCE(metadata_source, '') != 'plex'
+           AND COALESCE(classification_source, '') != 'filename-special'
         """
     ).fetchall()
     by_show: dict[str, list[sqlite3.Row]] = {}

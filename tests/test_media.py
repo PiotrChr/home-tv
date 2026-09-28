@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hometv import app as app_module
@@ -13,6 +14,7 @@ from hometv.media import (
     clean_title,
     mark_duplicate_media,
     parse_media_file,
+    parse_episode_filename,
     probe_media,
     repair_catalog_metadata,
     upsert_media,
@@ -39,6 +41,67 @@ def test_parse_media_file_catalogs_episode_names() -> None:
     assert item["season_number"] == 1
     assert item["episode_number"] == 3
     assert item["episode_title"] == "Recruit"
+
+
+@pytest.mark.parametrize("name", [
+    "The Sopranos Season 2 Episode 07 - D-Girl",
+    "The.Sopranos.Season.02.Episode.007.D-Girl",
+    "The_Sopranos_season_2_episode_07_D-Girl",
+    "The Sopranos S02E07 D-Girl",
+    "The Sopranos 2x07 D-Girl",
+])
+def test_parse_explicit_episode_formats(name: str) -> None:
+    item = parse_media_file(Path(f"/downloads/{name}.avi"), "Downloads", "download")
+    assert (item["kind"], item["show_title"], item["season_number"], item["episode_number"], item["title"]) == (
+        "tv", "The Sopranos", 2, 7, "D-Girl",
+    )
+
+
+@pytest.mark.parametrize("name", [
+    "The Sopranos Season 2 Extras",
+    "The Sopranos Season 2 Episode",
+    "The Sopranos Season 2 Episode 07th Anniversary",
+    "The Sopranos Season 2 Episode 1234",
+    "The Sopranos Season 2026 Episode 01",
+    "Episode 07 - D-Girl",
+])
+def test_episode_parser_requires_unambiguous_season_and_episode(name: str) -> None:
+    assert parse_episode_filename(name) is None
+
+
+@pytest.mark.parametrize("curated", [False, True])
+def test_repair_spelled_out_episodes_preserves_identity_and_survives_rescan(tmp_path: Path, curated: bool) -> None:
+    path = tmp_path / "downloads" / "The Sopranos" / "Season 2" / "The Sopranos Season 2 Episode 07 - D-Girl.avi"
+    make_sparse_file(path, 30 * 1024 * 1024)
+    settings = Settings(
+        data_dir=tmp_path / "data", movies_dir=tmp_path / "movies", tv_dir=tmp_path / "tv",
+        music_dir=tmp_path / "music", downloads_dir=tmp_path / "downloads",
+        subtitles_dir=tmp_path / "subtitles", probe_on_scan=False, tvmaze_enabled=False,
+        generate_art=False,
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    item = parse_media_file(path, "Downloads", "download")
+    # Reproduce the pre-fix catalog without relying on the current parser.
+    for field in ("show_title", "season_number", "episode_number", "episode_title"):
+        item.pop(field)
+    item.update(kind="video", title="Curated title" if curated else path.stem,
+                sort_title=path.stem.lower(), label_dirty=0 if curated else 1,
+                hls_status="ready", hls_version="v1234567890abcdef")
+    media_id = upsert_media(conn, item)
+    conn.commit()
+
+    assert repair_catalog_metadata(conn, settings) == 1
+    assert repair_catalog_metadata(conn, settings) == 0
+    result = MediaScanner(settings).scan(conn)
+    assert result["media"] == 1
+    row = conn.execute("SELECT * FROM media").fetchone()
+    assert (row["id"], row["kind"], row["show_title"], row["season_number"], row["episode_number"]) == (
+        media_id, "tv", "The Sopranos", 2, 7,
+    )
+    assert row["title"] == ("Curated title" if curated else "D-Girl")
+    assert (row["hls_status"], row["hls_version"]) == ("ready", "v1234567890abcdef")
 
 
 def test_scanner_catalogs_grouped_bare_numbered_anime_episodes_and_specials(
@@ -163,6 +226,155 @@ def test_scanner_requires_strong_group_evidence_for_bare_episode_numbers(tmp_pat
     assert all(row["show_title"] is None for row in rows)
     assert all(row["season_number"] is None for row in rows)
     assert all(row["episode_number"] is None for row in rows)
+
+
+def test_nested_anime_openings_and_endings_join_existing_series(tmp_path: Path, monkeypatch) -> None:
+    from hometv.media import enrich_tv_episode_metadata
+
+    settings = Settings(
+        data_dir=tmp_path / "data", downloads_dir=tmp_path / "downloads",
+        movies_dir=tmp_path / "movies", tv_dir=tmp_path / "tv", music_dir=tmp_path / "music",
+        subtitles_dir=tmp_path / "subtitles", probe_on_scan=False, generate_art=False,
+        tvmaze_enabled=False, ai_api_key="",
+    )
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    special_ids = []
+    original = {}
+    for season, folder in [(1, "NC OP & ED"), (2, "NCOP & NCED")]:
+        release = settings.downloads_dir / f"[Anime Time] Solo Leveling (Season {season:02d}) [1080p]"
+        # These episodes have already been classified, as in the live catalog.
+        for number in range(1, 4):
+            path = release / f"Solo Leveling - {number:03d} - Episode {number}.mkv"
+            make_sparse_file(path, 30 * 1024 * 1024)
+            item = parse_media_file(path, "Downloads", "download")
+            item.update(kind="tv", show_title="Solo Leveling", season_number=season,
+                        episode_number=number, label_dirty=0)
+            upsert_media(conn, item)
+        for marker in ["OP", "ED"]:
+            path = release / folder / f"[Anime Time] Solo Leveling - TV {marker}01 - Song.mkv"
+            make_sparse_file(path, 30 * 1024 * 1024)
+            item = parse_media_file(path, "Downloads", "download")
+            item.update(hls_status="ready", hls_version="v1234567890abcdef")
+            media_id = upsert_media(conn, item)
+            special_ids.append(media_id)
+            original[media_id] = str(path)
+    conn.commit()
+
+    assert repair_catalog_metadata(conn, settings) == 4
+    assert repair_catalog_metadata(conn, settings) == 0
+    MediaScanner(settings).scan(conn)
+    rows = [conn.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone() for media_id in special_ids]
+    assert {(row["kind"], row["show_title"], row["season_number"]) for row in rows} == {("tv", "Solo Leveling", 0)}
+    assert [row["episode_number"] for row in rows] == [1, 2, 3, 4]
+    assert [row["title"] for row in rows] == ["Season 1 Opening 1", "Season 1 Ending 1", "Season 2 Opening 1", "Season 2 Ending 1"]
+    assert all(row["classification_source"] == "filename-special" for row in rows)
+    assert all((row["path"], row["hls_status"], row["hls_version"]) == (
+        original[row["id"]], "ready", "v1234567890abcdef",
+    ) for row in rows)
+    assert mark_duplicate_media(conn) == 0
+
+    # Our locally numbered extras must not inherit unrelated provider specials.
+    monkeypatch.setattr("hometv.media.fetch_tvmaze_episodes", lambda *args: {
+        (0, 1): {"name": "Unrelated recap", "season": 0, "number": 1},
+    })
+    from dataclasses import replace
+    enrich_tv_episode_metadata(conn, replace(settings, tvmaze_enabled=True))
+    assert conn.execute("SELECT title FROM media WHERE id=?", (special_ids[0],)).fetchone()[0] == "Season 1 Opening 1"
+
+
+def test_opening_marker_without_matching_series_evidence_stays_video() -> None:
+    from hometv.media import infer_grouped_episode_hints
+
+    paths = [
+        Path("/downloads/Solo Leveling (Season 01)/NCOP & NCED/Solo Leveling - TV OP1.mkv"),
+        Path("/downloads/Other Show/Other Show S01E01.mkv"),
+    ]
+    assert infer_grouped_episode_hints(paths) == {}
+
+
+def test_catalog_repair_reclassifies_noisy_multiseason_batches_without_reconversion() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    solo_season_1 = (
+        "/downloads/[Anime Time] Solo Leveling (Season 01) + NC OP & ED + OST [MP3]  [BD] "
+        "[Tri Audio] [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch] Ore dake Level Up na Ken"
+    )
+    solo_season_2 = (
+        "/downloads/[Anime Time] Solo Leveling (Season 02) + NC OP & NC ED + OST [MP3] [Tri Audio] "
+        "[BD] [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch] Ore dake Level Up na Ken"
+    )
+    shangri_batch = (
+        "/downloads/[Anime Time] Shangri-La Frontier (Season 1 & 2) [BD] [Dual Audio][1080p]"
+        "[HEVC 10bit x265][OPUSS][Eng Sub] [Batch]"
+    )
+    paths = [
+        Path(solo_season_1) / f"[Anime Time] Solo Leveling - {episode:03d} - Episode {episode}.mkv"
+        for episode in range(1, 13)
+    ]
+    paths.extend(
+        Path(solo_season_2) / f"Solo Leveling - {episode:03d} - Episode {episode - 12}.mkv"
+        for episode in range(13, 26)
+    )
+    paths.extend(
+        Path(shangri_batch) / "Season 1" / f"Shangri-La Frontier - {episode:03d} - Episode {episode}.mkv"
+        for episode in range(1, 26)
+    )
+    paths.extend(
+        Path(shangri_batch) / "Season 2" / f"Shangri-La Frontier - {episode:03d} - Episode {episode - 25}.mkv"
+        for episode in range(26, 51)
+    )
+
+    original: dict[str, tuple[int, str]] = {}
+    for index, path in enumerate(paths):
+        item = parse_media_file(path, "Downloads", "download")
+        assert item["kind"] == "video"
+        item["hls_status"] = "ready"
+        item["hls_version"] = f"v{index:016x}"
+        if index == 4:
+            item["title"] = "A Pretty Good Deal"
+            item["sort_title"] = "a pretty good deal"
+            item["label_dirty"] = 0
+        media_id = upsert_media(conn, item)
+        original[str(path)] = (media_id, item["hls_version"])
+    conn.commit()
+
+    repaired = repair_catalog_metadata(conn)
+    rows = conn.execute(
+        "SELECT id, path, title, kind, show_title, season_number, episode_number, hls_status, hls_version FROM media"
+    ).fetchall()
+    by_path = {row["path"]: row for row in rows}
+
+    assert repaired == 75
+    assert {row["kind"] for row in rows} == {"tv"}
+    assert all((row["id"], row["hls_version"]) == original[row["path"]] for row in rows)
+    assert {row["hls_status"] for row in rows} == {"ready"}
+
+    solo_s1 = by_path[str(paths[4])]
+    assert (solo_s1["show_title"], solo_s1["season_number"], solo_s1["episode_number"], solo_s1["title"]) == (
+        "Solo Leveling",
+        1,
+        5,
+        "A Pretty Good Deal",
+    )
+    solo_s2 = by_path[str(paths[12])]
+    assert (solo_s2["show_title"], solo_s2["season_number"], solo_s2["episode_number"], solo_s2["title"]) == (
+        "Solo Leveling",
+        2,
+        1,
+        "Episode 1",
+    )
+    shangri_s2 = by_path[str(paths[50])]
+    assert (shangri_s2["show_title"], shangri_s2["season_number"], shangri_s2["episode_number"], shangri_s2["title"]) == (
+        "Shangri-la Frontier",
+        2,
+        1,
+        "Episode 1",
+    )
+    assert repair_catalog_metadata(conn) == 0
 
 
 def test_parse_media_file_prefers_release_folder_for_scene_stub() -> None:

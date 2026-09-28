@@ -1027,3 +1027,43 @@ def test_validation_rejects_zero_target_duration(tmp_path) -> None:
 
     with pytest.raises(RuntimeError, match="invalid target duration"):
         manager.validate_package(root, probe_streams=False)
+
+
+def test_zero_mode_download_and_sidecar_are_packaged_with_cached_probe_and_plan(tmp_path):
+    downloads = tmp_path / 'downloads'
+    downloads.mkdir()
+    source = make_source(downloads / 'source.mkv', duration=3, audio_codecs=('aac',))
+    subtitle = downloads / 'source.en.srt'
+    subtitle.write_text('1\n00:00:00,000 --> 00:00:02,000\nRecovered subtitle\n')
+    settings = DummySettings(tmp_path / 'hls')
+    settings.downloads_dir = downloads
+    settings.repair_download_permissions = True
+    manager = HlsManager(settings)
+    probe = manager.probe_source(source)
+    plan = manager.build_plan(source, probe, subtitle_sources=[{'path': str(subtitle), 'language': 'eng'}])
+    source.chmod(0)
+    subtitle.chmod(0)
+
+    result = manager.package(19, source, probe=probe, plan=plan)
+
+    assert result['status'] == 'ready'
+    assert source.stat().st_mode & 0o777 == 0o400
+    assert subtitle.stat().st_mode & 0o777 == 0o400
+    root = manager.published_root(19)
+    assert manager.validate_package(root)['playlists'] == 4
+    assert 'Recovered subtitle' in next((root / 'subtitles').glob('*/subtitle.vtt')).read_text()
+
+
+def test_keyframe_probe_recovers_zero_mode_source_before_planning(tmp_path):
+    source = make_source(tmp_path / 'source.mkv', duration=3, audio_codecs=('aac',))
+    settings = DummySettings(tmp_path / 'hls')
+    settings.downloads_dir = tmp_path
+    settings.repair_download_permissions = True
+    manager = HlsManager(settings)
+    probe = manager.probe_source(source)
+    source.chmod(0)
+
+    plan = manager.build_plan(source, probe)
+
+    assert source.stat().st_mode & 0o777 == 0o400
+    assert plan['hls']['video']['action'] == 'copy'

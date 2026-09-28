@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -285,7 +287,38 @@ class HlsManager:
             raise ValueError("Invalid HLS asset path") from exc
         return target
 
+    def _prepare_download_input(self, source: Path) -> None:
+        """Recover zero-mode files on opted-in Downloads shares, without widening access."""
+        if not getattr(self.settings, "repair_download_permissions", False):
+            return
+        downloads = Path(self.settings.downloads_dir).resolve()
+        try:
+            metadata = source.lstat()
+            resolved = source.resolve(strict=True)
+        except OSError:
+            return  # Let FFprobe/FFmpeg report missing or inaccessible paths.
+        if (
+            not resolved.is_relative_to(downloads)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0
+        ):
+            return
+        try:
+            # Never add group/world access, execute bits, or change ownership.
+            # Refuse a leaf symlink if the file was replaced since lstat.
+            os.chmod(resolved, stat.S_IRUSR, follow_symlinks=False)
+            with resolved.open("rb") as stream:
+                stream.read(1)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot restore owner-read permission for Downloads file {source}: {exc}. "
+                "Check the storage share's permissions and mount settings."
+            ) from exc
+        logging.getLogger(__name__).warning("Restored owner-read permission for Downloads file %s", source)
+
     def probe_source(self, source: Path, *, media_id: int | None = None) -> dict[str, Any]:
+        self._prepare_download_input(source)
         command = [
             "ffprobe",
             "-v",
@@ -346,6 +379,7 @@ class HlsManager:
         duration_seconds: float | None,
         segment_seconds: int = HLS_SEGMENT_SECONDS,
     ) -> tuple[bool, dict[str, Any]]:
+        self._prepare_download_input(source)
         duration = max(0.0, float(duration_seconds or 0))
         sample_length = min(60.0, duration) if duration else 60.0
         starts = [0.0]
@@ -722,9 +756,40 @@ class HlsManager:
         output_dir = root / "video" / "source"
         output_dir.mkdir(parents=True, exist_ok=True)
         threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
+        decode_mode = getattr(self.settings, "hls_hardware_decode", "cpu")
+        # Auto only selects formats supported by the T1000's H.264/HEVC
+        # decoder. Other inputs can still use NVENC with software decoding.
+        cuda_decode = (
+            plan["action"] != "copy"
+            and getattr(self.settings, "hls_video_encoder", "libx264") == "h264_nvenc"
+            and (
+                decode_mode == "cuda"
+                or (decode_mode == "auto" and (
+                    (plan.get("codec") == "hevc" and plan.get("pixel_format") in {"yuv420p", "yuv420p10le"})
+                    or (plan.get("codec") == "h264" and plan.get("pixel_format") in {"yuv420p", "yuvj420p"})
+                ))
+            )
+        )
+        input_args = (
+            ["-hwaccel", "cuda", "-hwaccel_device", str(self.settings.hls_nvenc_gpu),
+             "-hwaccel_output_format", "cuda"] if cuda_decode else []
+        )
         video_args: list[str]
         if plan["action"] == "copy":
             video_args = ["-c:v", "copy"]
+        elif getattr(self.settings, "hls_video_encoder", "libx264") == "h264_nvenc":
+            video_args = [
+                "-c:v", "h264_nvenc",
+                "-gpu", str(self.settings.hls_nvenc_gpu),
+                "-preset", self.settings.hls_nvenc_preset,
+                "-tune", "hq", "-rc", "vbr",
+                "-cq", str(self.settings.hls_nvenc_cq), "-b:v", "0",
+                *(["-vf", "scale_cuda=format=yuv420p", "-pix_fmt", "cuda"]
+                  if cuda_decode else ["-pix_fmt", "yuv420p"]),
+                "-profile:v", "high",
+                "-forced-idr", "1", "-no-scenecut", "1",
+                "-force_key_frames", f"expr:gte(t,n_forced*{HLS_SEGMENT_SECONDS})",
+            ]
         else:
             preset = str(getattr(self.settings, "hls_x264_preset", "veryfast") or "veryfast")
             crf = max(0, min(51, int(getattr(self.settings, "hls_x264_crf", 20) or 20)))
@@ -749,6 +814,9 @@ class HlsManager:
             "-hide_banner",
             "-nostdin",
             "-y",
+            "-threads",
+            str(threads),
+            *input_args,
             "-i",
             str(source),
             "-map",
@@ -899,6 +967,7 @@ class HlsManager:
         output_dir = root / "subtitles" / name
         output_dir.mkdir(parents=True, exist_ok=True)
         subtitle_source = Path(str(plan.get("path") or source))
+        self._prepare_download_input(subtitle_source)
         temporary_subtitle: Path | None = None
         if plan.get("sidecar") and str(plan.get("codec") or "").lower() == "srt":
             self._raise_if_cancelled(media_id)
@@ -1260,6 +1329,7 @@ class HlsManager:
         source = source.resolve()
         with self._media_lock(media_id):
             self._raise_if_cancelled(media_id)
+            self._prepare_download_input(source)
             source_probe = probe or self.probe_source(source, media_id=media_id)
             self._raise_if_cancelled(media_id)
             processing_plan = plan or self.build_plan(source, source_probe, subtitle_sources=subtitle_sources)

@@ -51,6 +51,7 @@ class Settings:
     open_registration: bool = _bool_env("HOME_TV_OPEN_REGISTRATION", True)
     admin_users: str = os.getenv("HOME_TV_ADMIN_USERS", "")
     enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
+    repair_download_permissions: bool = _bool_env("HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS", False)
     max_direct_download_gb: int = _int_env("HOME_TV_MAX_DIRECT_DOWNLOAD_GB", 80)
     probe_on_scan: bool = _bool_env("HOME_TV_PROBE_ON_SCAN", True)
     generate_art: bool = _bool_env("HOME_TV_GENERATE_ART", True)
@@ -81,6 +82,9 @@ class Settings:
     ai_api_key: str = os.getenv("AI_API_KEY", "")
     ai_api_model: str = os.getenv("AI_API_MODEL", "")
     ai_api_timeout_seconds: int = _int_env("AI_API_TIMEOUT_SECONDS", 90)
+    ai_classification_enabled: bool = _bool_env("HOME_TV_AI_CLASSIFICATION_ENABLED", True)
+    ai_classification_max_groups: int = _int_env("HOME_TV_AI_CLASSIFICATION_MAX_GROUPS", 10)
+    ai_classification_budget_seconds: int = _int_env("HOME_TV_AI_CLASSIFICATION_BUDGET_SECONDS", 120)
     public_url: str = os.getenv("HOME_TV_PUBLIC_URL", "").rstrip("/")
     mail_provider: str = os.getenv("HOME_TV_MAIL_PROVIDER", "disabled").strip().lower()
     mail_from: str = os.getenv("HOME_TV_MAIL_FROM", "")
@@ -99,8 +103,22 @@ class Settings:
     worker_lease_seconds: int = _int_env("HOME_TV_WORKER_LEASE_SECONDS", 120)
     worker_heartbeat_seconds: int = _int_env("HOME_TV_WORKER_HEARTBEAT_SECONDS", 20)
     worker_max_attempts: int = _int_env("HOME_TV_WORKER_MAX_ATTEMPTS", 3)
+    worker_priority_order: str = os.getenv("HOME_TV_WORKER_PRIORITY_ORDER", "")
+    worker_speed_weights: str = os.getenv("HOME_TV_WORKER_SPEED_WEIGHTS", "")
+    worker_throughput_limits: str = os.getenv("HOME_TV_WORKER_THROUGHPUT_LIMITS", "")
+    hls_video_encoder: str = os.getenv("HOME_TV_HLS_VIDEO_ENCODER", "libx264")
+    hls_nvenc_preset: str = os.getenv("HOME_TV_HLS_NVENC_PRESET", "p4")
+    hls_nvenc_cq: int = _int_env("HOME_TV_HLS_NVENC_CQ", 20)
+    hls_nvenc_gpu: int = _int_env("HOME_TV_HLS_NVENC_GPU", 0)
+    hls_hardware_decode: str = "cpu"
     hls_x264_preset: str = os.getenv("HOME_TV_HLS_X264_PRESET", "veryfast")
     hls_x264_crf: int = _int_env("HOME_TV_HLS_X264_CRF", 20)
+
+    def __post_init__(self) -> None:
+        from .conversion_jobs import parse_worker_speed_weights
+
+        parse_worker_speed_weights(self.worker_speed_weights)
+        parse_worker_speed_weights(self.worker_throughput_limits)
 
     @property
     def db_path(self) -> Path:

@@ -102,10 +102,13 @@ def test_ci_syncs_non_empty_gitea_secrets_into_the_nomad_task() -> None:
     assert "task.Env[name] = value;" in workflow
 
 
-def test_ci_restores_ai_provider_variables_into_the_nomad_task() -> None:
+def test_ci_restores_provider_and_worker_variables_into_the_nomad_task() -> None:
     workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
 
-    for name in ("AI_API_URL", "AI_API_MODEL"):
+    for name in (
+        "AI_API_URL", "AI_API_MODEL", "HOME_TV_WORKER_PRIORITY_ORDER",
+        "HOME_TV_WORKER_SPEED_WEIGHTS", "HOME_TV_WORKER_THROUGHPUT_LIMITS",
+    ):
         assert f"{name}: ${{{{ vars.{name} }}}}" in workflow
         assert f'"{name}",' in workflow
     assert "const managedVariables = [" in workflow
@@ -126,3 +129,13 @@ def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:
     assert 'if [ "$running_image" != "$HOME_TV_IMAGE" ]' in workflow
     assert "using local Docker image for Nomad" not in workflow
     assert 'HOME_TV_FORCE_PULL="$(cat .home-tv-force-pull)"' not in workflow
+
+
+def test_download_permission_recovery_is_opt_in_and_deployable() -> None:
+    template = (ROOT / "deploy/nomad/home-tv.nomad.hcl.tpl").read_text()
+    renderer = (ROOT / "scripts/render_nomad.sh").read_text()
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert 'HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS' in template
+    assert '${HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS:=false}' in renderer
+    assert 'export HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS' in renderer
+    assert '${HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS:-false}' in compose

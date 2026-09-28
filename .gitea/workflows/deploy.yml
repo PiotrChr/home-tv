@@ -104,6 +104,9 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           HOME_TV_SMTP_USERNAME: ${{ secrets.HOME_TV_SMTP_USERNAME }}
           HOME_TV_SMTP_PASSWORD: ${{ secrets.HOME_TV_SMTP_PASSWORD }}
+          HOME_TV_WORKER_PRIORITY_ORDER: ${{ vars.HOME_TV_WORKER_PRIORITY_ORDER }}
+          HOME_TV_WORKER_SPEED_WEIGHTS: ${{ vars.HOME_TV_WORKER_SPEED_WEIGHTS }}
+          HOME_TV_WORKER_THROUGHPUT_LIMITS: ${{ vars.HOME_TV_WORKER_THROUGHPUT_LIMITS }}
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
@@ -172,6 +175,9 @@ jobs:
           const managedVariables = [
             "AI_API_URL",
             "AI_API_MODEL",
+            "HOME_TV_WORKER_PRIORITY_ORDER",
+            "HOME_TV_WORKER_SPEED_WEIGHTS",
+            "HOME_TV_WORKER_THROUGHPUT_LIMITS",
           ];
           for (const name of managedSecrets) {
             const value = process.env[name];
