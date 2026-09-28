@@ -48,6 +48,7 @@ from .account_recovery import (
 )
 from .config import settings
 from .conversion_jobs import (
+    parse_worker_speed_weights,
     begin_finalization_job,
     claim_media_job,
     claim_next_job,
@@ -434,6 +435,8 @@ class WorkerClaimRequest(BaseModel):
     ffmpeg_threads: int = Field(default=1, ge=1, le=256)
     ffmpeg_version: str | None = Field(default=None, max_length=300)
     ffprobe_version: str | None = Field(default=None, max_length=300)
+    video_encoder: str = Field(default="libx264", pattern="^(libx264|h264_nvenc)$")
+    hardware_decode: str = Field(default="cpu", pattern="^(cpu|cuda|auto)$")
 
 
 class WorkerRegistrationRequest(WorkerClaimRequest):
@@ -1825,13 +1828,15 @@ def register_conversion_worker(
 ) -> None:
     now = utcnow()
     display_name = getattr(payload, "display_name", None) or payload.worker_id
+    if payload.worker_id == "local":
+        raise HTTPException(status_code=400, detail="The worker ID 'local' is reserved for the server pool")
     conn.execute(
         """
         INSERT INTO conversion_workers (
           worker_id, display_name, protocol_version, app_version, ffmpeg_version,
           ffprobe_version, path_prefixes, concurrency, ffmpeg_threads, status,
-          active_jobs, last_error, first_seen_at, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+          active_jobs, last_error, first_seen_at, last_seen_at, video_encoder, hardware_decode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
         ON CONFLICT(worker_id) DO UPDATE SET
           display_name = excluded.display_name,
           protocol_version = excluded.protocol_version,
@@ -1841,6 +1846,8 @@ def register_conversion_worker(
           path_prefixes = excluded.path_prefixes,
           concurrency = excluded.concurrency,
           ffmpeg_threads = excluded.ffmpeg_threads,
+          video_encoder = excluded.video_encoder,
+          hardware_decode = excluded.hardware_decode,
           status = excluded.status,
           last_error = excluded.last_error,
           last_seen_at = excluded.last_seen_at
@@ -1859,6 +1866,8 @@ def register_conversion_worker(
             last_error,
             now,
             now,
+            payload.video_encoder,
+            payload.hardware_decode,
         ),
     )
     conn.commit()
@@ -6266,6 +6275,9 @@ def conversion_worker_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     cutoff = datetime.now(timezone.utc) - timedelta(
         seconds=max(30, int(settings.worker_heartbeat_seconds) * 3)
     )
+    order = list(dict.fromkeys(name.strip() for name in settings.worker_priority_order.split(",") if name.strip()))
+    weights = parse_worker_speed_weights(settings.worker_speed_weights)
+    limits = parse_worker_speed_weights(settings.worker_throughput_limits)
     items: list[dict[str, Any]] = []
     for row in conn.execute("SELECT * FROM conversion_workers ORDER BY lower(display_name), worker_id").fetchall():
         item = row_to_dict(row) or {}
@@ -6279,6 +6291,9 @@ def conversion_worker_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         except ValueError:
             online = False
         item["online"] = online
+        item["speed_weight"] = weights.get(item["worker_id"], 1.0)
+        item["throughput_limit"] = limits.get(item["worker_id"])
+        item["priority_rank"] = order.index(item["worker_id"]) if item["worker_id"] in order else len(order)
         if not online:
             item["status"] = "offline"
         items.append(item)
@@ -6930,8 +6945,15 @@ def playback_conversion_queue_priority(source: str) -> int:
 
 
 def playback_conversion_worker() -> None:
+    deferred: list[tuple[Any, ...]] = []
     while True:
-        _priority, _sequence, media_id, row, token = PLAYBACK_CONVERSION_QUEUE.get()
+        try:
+            _priority, _sequence, media_id, row, token = PLAYBACK_CONVERSION_QUEUE.get(timeout=1)
+        except queue.Empty:
+            for entry in deferred:
+                PLAYBACK_CONVERSION_QUEUE.put(entry)
+            deferred.clear()
+            continue
         try:
             with PLAYBACK_CONVERSION_JOB_LOCK:
                 job = PLAYBACK_CONVERSION_JOBS.get(media_id)
@@ -6954,11 +6976,28 @@ def playback_conversion_worker() -> None:
                             worker_kind="local",
                             worker_id=worker_id,
                             lease_seconds=7 * 24 * 60 * 60,
+                            worker_priority_order=settings.worker_priority_order,
+                            worker_speed_weights=settings.worker_speed_weights,
+                            worker_throughput_limits=settings.worker_throughput_limits,
+                            worker_online_seconds=max(30, settings.worker_heartbeat_seconds * 3),
+                            local_worker_capacity=settings.playback_conversion_workers,
                         )
             except sqlite3.Error:
                 persistent = False
             if persistent and not claimed:
+                # A preferred worker may claim this later. Keep the local entry
+                # available for overflow/offline fallback instead of losing it.
+                with connect(settings.db_path) as job_conn:
+                    pending = get_conversion_job(job_conn, media_id)
+                if pending and pending["status"] == "queued":
+                    deferred.append((_priority, _sequence, media_id, row, token))
                 continue
+            # Return deferred GPU work before starting a CPU job so other local
+            # slots can reconsider it. A busy fast worker must not block the
+            # whole local queue, including jobs assigned to the CPU by pressure.
+            for entry in deferred:
+                PLAYBACK_CONVERSION_QUEUE.put(entry)
+            deferred.clear()
             with PLAYBACK_CONVERSION_JOB_LOCK:
                 job = PLAYBACK_CONVERSION_JOBS.get(media_id)
                 if not job or PLAYBACK_CONVERSION_QUEUE_TOKENS.get(media_id) != token:
@@ -9111,6 +9150,11 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
         worker_id=payload.worker_id,
         lease_seconds=settings.worker_lease_seconds,
         eligible_path_prefixes=payload.path_prefixes,
+        worker_priority_order=settings.worker_priority_order,
+        worker_speed_weights=settings.worker_speed_weights,
+        worker_throughput_limits=settings.worker_throughput_limits,
+        worker_online_seconds=max(30, settings.worker_heartbeat_seconds * 3),
+        local_worker_capacity=settings.playback_conversion_workers,
     )
     if not claimed:
         touch_conversion_worker(conn, payload.worker_id, status="idle")
@@ -9771,6 +9815,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
 
         active_stage: tuple[str, int] | None = None
         stage_started_at = 0.0
+        pressure_updated_at = 0.0
 
         def report(
             stage: str,
@@ -9779,7 +9824,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
             seconds: float | None = None,
             expected_duration: float | None = None,
         ) -> None:
-            nonlocal active_stage, stage_started_at
+            nonlocal active_stage, stage_started_at, pressure_updated_at
             partial = seconds is not None and expected_duration is not None and expected_duration > 0
             overall_percent = 100.0 if total <= 0 else max(0.0, min(100.0, current / total * 100))
             track_current: int | None = None
@@ -9844,6 +9889,18 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                 estimated_completion_at=playback_conversion_estimated_completion_at(eta_seconds),
                 error="",
             )
+            if time.monotonic() - pressure_updated_at >= 5:
+                pressure_updated_at = time.monotonic()
+                try:
+                    with connect(settings.db_path) as progress_conn:
+                        progress_conn.execute(
+                            "UPDATE playback_conversion_jobs SET progress = ?, updated_at = ? "
+                            "WHERE media_id = ? AND status = 'running' AND worker_kind = 'local'",
+                            (json.dumps({"stage": stage, "percent": overall_percent}), utcnow(), media_id),
+                        )
+                        progress_conn.commit()
+                except sqlite3.Error:
+                    pass
 
         result = hls.package(
             media_id,

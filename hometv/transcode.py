@@ -756,9 +756,40 @@ class HlsManager:
         output_dir = root / "video" / "source"
         output_dir.mkdir(parents=True, exist_ok=True)
         threads = max(1, int(getattr(self.settings, "playback_ffmpeg_threads", 1) or 1))
+        decode_mode = getattr(self.settings, "hls_hardware_decode", "cpu")
+        # Auto only selects formats supported by the T1000's H.264/HEVC
+        # decoder. Other inputs can still use NVENC with software decoding.
+        cuda_decode = (
+            plan["action"] != "copy"
+            and getattr(self.settings, "hls_video_encoder", "libx264") == "h264_nvenc"
+            and (
+                decode_mode == "cuda"
+                or (decode_mode == "auto" and (
+                    (plan.get("codec") == "hevc" and plan.get("pixel_format") in {"yuv420p", "yuv420p10le"})
+                    or (plan.get("codec") == "h264" and plan.get("pixel_format") in {"yuv420p", "yuvj420p"})
+                ))
+            )
+        )
+        input_args = (
+            ["-hwaccel", "cuda", "-hwaccel_device", str(self.settings.hls_nvenc_gpu),
+             "-hwaccel_output_format", "cuda"] if cuda_decode else []
+        )
         video_args: list[str]
         if plan["action"] == "copy":
             video_args = ["-c:v", "copy"]
+        elif getattr(self.settings, "hls_video_encoder", "libx264") == "h264_nvenc":
+            video_args = [
+                "-c:v", "h264_nvenc",
+                "-gpu", str(self.settings.hls_nvenc_gpu),
+                "-preset", self.settings.hls_nvenc_preset,
+                "-tune", "hq", "-rc", "vbr",
+                "-cq", str(self.settings.hls_nvenc_cq), "-b:v", "0",
+                *(["-vf", "scale_cuda=format=yuv420p", "-pix_fmt", "cuda"]
+                  if cuda_decode else ["-pix_fmt", "yuv420p"]),
+                "-profile:v", "high",
+                "-forced-idr", "1", "-no-scenecut", "1",
+                "-force_key_frames", f"expr:gte(t,n_forced*{HLS_SEGMENT_SECONDS})",
+            ]
         else:
             preset = str(getattr(self.settings, "hls_x264_preset", "veryfast") or "veryfast")
             crf = max(0, min(51, int(getattr(self.settings, "hls_x264_crf", 20) or 20)))
@@ -783,6 +814,9 @@ class HlsManager:
             "-hide_banner",
             "-nostdin",
             "-y",
+            "-threads",
+            str(threads),
+            *input_args,
             "-i",
             str(source),
             "-map",

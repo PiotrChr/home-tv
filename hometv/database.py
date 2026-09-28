@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS media (
   plex_guid TEXT,
   plex_rating_key INTEGER,
   metadata_source TEXT,
+  classification_source TEXT,
+  classification_rule_key TEXT,
   content_rating TEXT,
   rating REAL,
   audience_rating REAL,
@@ -204,6 +206,8 @@ CREATE TABLE IF NOT EXISTS conversion_workers (
   path_prefixes TEXT NOT NULL,
   concurrency INTEGER NOT NULL DEFAULT 1,
   ffmpeg_threads INTEGER NOT NULL DEFAULT 1,
+  video_encoder TEXT NOT NULL DEFAULT 'libx264',
+  hardware_decode TEXT NOT NULL DEFAULT 'cpu',
   status TEXT NOT NULL DEFAULT 'idle',
   active_jobs INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
@@ -546,6 +550,8 @@ MEDIA_COLUMN_DEFINITIONS = {
     "plex_guid": "TEXT",
     "plex_rating_key": "INTEGER",
     "metadata_source": "TEXT",
+    "classification_source": "TEXT",
+    "classification_rule_key": "TEXT",
     "content_rating": "TEXT",
     "rating": "REAL",
     "audience_rating": "REAL",
@@ -888,6 +894,7 @@ def init_db(settings: Settings) -> None:
         conn.executescript(SCHEMA)
         ensure_user_columns(conn)
         ensure_playback_conversion_job_columns(conn)
+        ensure_conversion_worker_columns(conn)
         ensure_media_columns(conn)
         ensure_album_schema(conn)
         ensure_catalog_indexes(conn)
@@ -918,6 +925,13 @@ def ensure_playback_conversion_job_columns(conn: sqlite3.Connection) -> None:
     for column, definition in PLAYBACK_CONVERSION_JOB_COLUMN_DEFINITIONS.items():
         if column not in existing:
             conn.execute(f"ALTER TABLE playback_conversion_jobs ADD COLUMN {column} {definition}")
+
+
+def ensure_conversion_worker_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(conversion_workers)")}
+    for column, default in (("video_encoder", "libx264"), ("hardware_decode", "cpu")):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE conversion_workers ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
 
 
 def ensure_media_columns(conn: sqlite3.Connection) -> None:

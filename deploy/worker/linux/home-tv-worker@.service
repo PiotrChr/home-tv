@@ -1,0 +1,22 @@
+[Unit]
+Description=Home TV conversion worker (%i)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/home-tv-fast /mnt/home-tv-bulk1
+
+[Service]
+Type=simple
+User=pchrusciel
+Group=pchrusciel
+WorkingDirectory=/home/pchrusciel/home-tv-worker/current
+EnvironmentFile=/home/pchrusciel/.config/home-tv/worker-%i.env
+ExecStart=/home/pchrusciel/home-tv-worker/current/.venv/bin/python -m hometv.worker
+Restart=on-failure
+RestartSec=15
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=330
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target
