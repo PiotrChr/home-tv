@@ -165,6 +165,89 @@ def test_scanner_requires_strong_group_evidence_for_bare_episode_numbers(tmp_pat
     assert all(row["episode_number"] is None for row in rows)
 
 
+def test_catalog_repair_reclassifies_noisy_multiseason_batches_without_reconversion() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+
+    solo_season_1 = (
+        "/downloads/[Anime Time] Solo Leveling (Season 01) + NC OP & ED + OST [MP3]  [BD] "
+        "[Tri Audio] [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch] Ore dake Level Up na Ken"
+    )
+    solo_season_2 = (
+        "/downloads/[Anime Time] Solo Leveling (Season 02) + NC OP & NC ED + OST [MP3] [Tri Audio] "
+        "[BD] [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch] Ore dake Level Up na Ken"
+    )
+    shangri_batch = (
+        "/downloads/[Anime Time] Shangri-La Frontier (Season 1 & 2) [BD] [Dual Audio][1080p]"
+        "[HEVC 10bit x265][OPUSS][Eng Sub] [Batch]"
+    )
+    paths = [
+        Path(solo_season_1) / f"[Anime Time] Solo Leveling - {episode:03d} - Episode {episode}.mkv"
+        for episode in range(1, 13)
+    ]
+    paths.extend(
+        Path(solo_season_2) / f"Solo Leveling - {episode:03d} - Episode {episode - 12}.mkv"
+        for episode in range(13, 26)
+    )
+    paths.extend(
+        Path(shangri_batch) / "Season 1" / f"Shangri-La Frontier - {episode:03d} - Episode {episode}.mkv"
+        for episode in range(1, 26)
+    )
+    paths.extend(
+        Path(shangri_batch) / "Season 2" / f"Shangri-La Frontier - {episode:03d} - Episode {episode - 25}.mkv"
+        for episode in range(26, 51)
+    )
+
+    original: dict[str, tuple[int, str]] = {}
+    for index, path in enumerate(paths):
+        item = parse_media_file(path, "Downloads", "download")
+        assert item["kind"] == "video"
+        item["hls_status"] = "ready"
+        item["hls_version"] = f"v{index:016x}"
+        if index == 4:
+            item["title"] = "A Pretty Good Deal"
+            item["sort_title"] = "a pretty good deal"
+            item["label_dirty"] = 0
+        media_id = upsert_media(conn, item)
+        original[str(path)] = (media_id, item["hls_version"])
+    conn.commit()
+
+    repaired = repair_catalog_metadata(conn)
+    rows = conn.execute(
+        "SELECT id, path, title, kind, show_title, season_number, episode_number, hls_status, hls_version FROM media"
+    ).fetchall()
+    by_path = {row["path"]: row for row in rows}
+
+    assert repaired == 75
+    assert {row["kind"] for row in rows} == {"tv"}
+    assert all((row["id"], row["hls_version"]) == original[row["path"]] for row in rows)
+    assert {row["hls_status"] for row in rows} == {"ready"}
+
+    solo_s1 = by_path[str(paths[4])]
+    assert (solo_s1["show_title"], solo_s1["season_number"], solo_s1["episode_number"], solo_s1["title"]) == (
+        "Solo Leveling",
+        1,
+        5,
+        "A Pretty Good Deal",
+    )
+    solo_s2 = by_path[str(paths[12])]
+    assert (solo_s2["show_title"], solo_s2["season_number"], solo_s2["episode_number"], solo_s2["title"]) == (
+        "Solo Leveling",
+        2,
+        1,
+        "Episode 1",
+    )
+    shangri_s2 = by_path[str(paths[50])]
+    assert (shangri_s2["show_title"], shangri_s2["season_number"], shangri_s2["episode_number"], shangri_s2["title"]) == (
+        "Shangri-la Frontier",
+        2,
+        1,
+        "Episode 1",
+    )
+    assert repair_catalog_metadata(conn) == 0
+
+
 def test_parse_media_file_prefers_release_folder_for_scene_stub() -> None:
     item = parse_media_file(
         Path(
