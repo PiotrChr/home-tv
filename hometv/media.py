@@ -254,7 +254,7 @@ def auxiliary_media_path(path: Path) -> bool:
         return False
     normalized_parts = [re.sub(r"[\s._-]+", " ", part).strip().lower() for part in path.parts]
     stem = re.sub(r"[\s._-]+", " ", path.stem).strip().lower()
-    if stem in {"sample", "trailer", "extras", "featurette", "featurettes"}:
+    if stem in {"sample", "trailer", "extras", "featurette", "featurettes", "ciekawe filmy seriale"}:
         return True
     if re.search(r"\b(sample|trailer|theatrical trailer|featurette|behind the scenes|deleted scenes)\b", stem):
         return True

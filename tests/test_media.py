@@ -1071,6 +1071,8 @@ def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
     make_sparse_file(movies / "The.Tribe.2014.TRAILER-Theatrical.Trailer.mov", 30 * 1024 * 1024)
     make_sparse_file(movies / "sample.mkv", 30 * 1024 * 1024)
     make_sparse_file(movies / "Samurai Champloo - NCOP - Battlecry.mkv", 30 * 1024 * 1024)
+    promo = downloads / "[XTORRENTY.ORG] TV release" / "ciekawe_filmy_seriale.mkv"
+    make_sparse_file(promo, 30 * 1024 * 1024)
     (movies / "tiny-release-logo.mp4").write_bytes(b"tiny")
     settings = Settings(
         data_dir=tmp_path / "data",
@@ -1084,10 +1086,14 @@ def test_scanner_prunes_auxiliary_samples_and_trailers(tmp_path: Path) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    promo_id = upsert_media(conn, parse_media_file(promo, "Downloads", "download"))
+    conn.execute("INSERT INTO playback_conversion_jobs (media_id,status,created_at,updated_at) VALUES (?, 'queued', 'before', 'before')", (promo_id,))
     result = MediaScanner(settings).scan(conn)
     assert result["media"] == 1
     media = conn.execute("SELECT title FROM media").fetchall()
     assert [row["title"] for row in media] == ["The Tribe"]
+    assert conn.execute("SELECT count(*) FROM playback_conversion_jobs").fetchone()[0] == 0
+    assert promo.exists()
 
 
 def test_scanner_prunes_sub_minute_video_promos_after_probe(tmp_path: Path, monkeypatch) -> None:
