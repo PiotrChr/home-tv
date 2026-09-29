@@ -427,7 +427,7 @@ def test_restart_recovery_resets_interrupted_packages_and_removes_stale_work(tmp
     conn.close()
 
 
-def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path) -> None:
+def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path, monkeypatch) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -535,6 +535,14 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
     )
     manager = HlsManager(DummySettings(transcode_dir))
 
+    monkeypatch.setattr(app_module, "PLAYBACK_CONVERSION_JOBS", {
+        ready_without_marker_id: {"media_id": ready_without_marker_id, "status": "queued"},
+        media_id: {"media_id": media_id, "status": "running"},
+        missing_id: {"media_id": missing_id, "status": "queued"},
+    })
+    monkeypatch.setattr(app_module, "PLAYBACK_CONVERSION_QUEUE_TOKENS", {ready_without_marker_id: "stale"})
+    monkeypatch.setattr(app_module, "PLAYBACK_CONVERSION_QUEUE_PRIORITIES", {ready_without_marker_id: 20})
+
     reconciled = app_module.reconcile_published_playback_conversions(conn, manager)
     conn.commit()
 
@@ -559,6 +567,11 @@ def test_restart_reconciles_atomically_published_package_metadata(tmp_path: Path
         (ready_without_marker_id,),
     ).fetchone()
     assert tuple(job) == ("ready", None)
+    assert app_module.playback_conversion_job_for(ready_without_marker_id) is None
+    assert ready_without_marker_id not in app_module.PLAYBACK_CONVERSION_QUEUE_TOKENS
+    assert ready_without_marker_id not in app_module.PLAYBACK_CONVERSION_QUEUE_PRIORITIES
+    assert app_module.playback_conversion_job_for(media_id)["status"] == "running"
+    assert app_module.playback_conversion_job_for(missing_id)["status"] == "queued"
     conn.close()
 
 

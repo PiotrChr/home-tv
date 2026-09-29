@@ -293,8 +293,27 @@ def clean_title(raw: str) -> tuple[str, int | None]:
     return (name or raw, year)
 
 
+def clean_video_release_annotations(raw: str) -> str:
+    """Remove explicit technical annotations without interpreting title years."""
+    technical = False
+
+    def remove_technical(match: re.Match[str]) -> str:
+        nonlocal technical
+        if VIDEO_RELEASE_MARKER_RE.search(match[0]):
+            technical = True
+            return ""
+        return match[0]
+
+    title = re.sub(r"\[[^\[\]]*\]|\([^()]*\)", remove_technical, raw)
+    if technical:
+        # Fansub group names are unambiguous here; arbitrary leading brackets
+        # can be part of an official title such as [REC] and must survive.
+        title = re.sub(r"^\s*\[[A-Za-z0-9_.-]*subs\]\s*", "", title, flags=re.I)
+    return clean_title_punctuation(title) or raw
+
+
 def clean_video_release_title(raw: str) -> tuple[str, int | None]:
-    return clean_title(RELEASE_SOURCE_PREFIX_RE.sub("", raw))
+    return clean_title(clean_video_release_annotations(RELEASE_SOURCE_PREFIX_RE.sub("", raw)))
 
 
 def generic_video_folder_name(value: str | None) -> bool:
@@ -1446,8 +1465,11 @@ def probe_media(path: Path) -> dict[str, Any]:
             pass
     tags = fmt.get("tags") or {}
     if tags.get("title"):
-        result["title"] = tags["title"]
-        result["sort_title"] = normalize_sort_title(tags["title"])
+        title = str(tags["title"])
+        if path.suffix.lower() in VIDEO_EXTENSIONS:
+            title = clean_video_release_annotations(title)
+        result["title"] = title
+        result["sort_title"] = normalize_sort_title(title)
     if tags.get("artist"):
         result["artist"] = tags["artist"]
     if tags.get("album"):
@@ -1798,6 +1820,11 @@ def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None 
                 )
                 if episode.get("classification_source"):
                     next_item["classification_source"] = episode["classification_source"]
+            elif not next_item.get("label_cleaned_at"):
+                title = clean_video_release_annotations(str(next_item.get("title") or ""))
+                if title != next_item.get("title"):
+                    next_item["title"] = title
+                    next_item["sort_title"] = normalize_sort_title(title)
         elif next_item.get("kind") == "tv":
             if tv_item_should_be_movie(next_item, settings):
                 movie_title = next_item.get("episode_title") or next_item.get("title") or Path(str(next_item.get("path") or "")).stem
