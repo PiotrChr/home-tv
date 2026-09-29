@@ -107,6 +107,7 @@ from .media import (
     playback_optimization_reason,
     probe_media,
     repair_catalog_metadata,
+    source_fingerprints_match,
     upsert_media,
     upsert_subtitle,
     utcnow,
@@ -6820,7 +6821,7 @@ def rebind_moved_stage_media(
         old_path = str(live_row["path"])
         if old_path == stage_path or old_path not in pruned_paths:
             continue
-        if str(live_row["source_fingerprint"] or "") != stage_fingerprint:
+        if not source_fingerprints_match(live_row["source_fingerprint"], stage_fingerprint):
             continue
         path_owner = live_conn.execute("SELECT id FROM media WHERE path = ?", (stage_path,)).fetchone()
         if path_owner and int(path_owner["id"]) != stage_id:
