@@ -17,6 +17,7 @@ from hometv.media import (
     parse_episode_filename,
     probe_media,
     repair_catalog_metadata,
+    source_fingerprints_match,
     upsert_media,
     upsert_subtitle,
 )
@@ -455,6 +456,40 @@ def test_upsert_changed_fingerprint_invalidates_published_hls_state() -> None:
 
     assert tuple(row) == ("pending", None, None)
     conn.close()
+
+
+@pytest.mark.parametrize("original,current", [
+    ("1506014295:1790534322785281601", "1506014295:1790534322785281600"),
+    ("1506014295:1790534322785281600", "1506014295:1790534322785281699"),
+])
+def test_rescan_preserves_conversion_across_smb_timestamp_precision(original, current) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    item = parse_media_file(Path("/downloads/Limitless.mp4"), "Downloads", "download")
+    item.update(source_fingerprint=original, hls_status="ready", hls_version="v0123456789abcdef",
+                playback_optimized_at="2026-09-27T19:19:03+00:00")
+    media_id = upsert_media(conn, item)
+    conn.execute("UPDATE media SET playback_optimized_at='2026-09-27T19:19:03+00:00' WHERE id=?", (media_id,))
+    conn.execute("INSERT INTO playback_conversion_jobs (media_id,status,created_at,updated_at) VALUES (?, 'ready', 'before', 'before')", (media_id,))
+    for fingerprint in (current, original, current):
+        upsert_media(conn, {**item, "source_fingerprint": fingerprint, "hls_status": "pending"})
+        row = conn.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
+        assert (row["hls_status"], row["hls_version"], row["playback_optimized_at"]) == (
+            "ready", "v0123456789abcdef", "2026-09-27T19:19:03+00:00")
+        assert app_module.playback_conversion_candidate_rows(conn) == []
+        assert conn.execute("SELECT status FROM playback_conversion_jobs WHERE media_id=?", (media_id,)).fetchone()[0] == "ready"
+    conn.close()
+
+
+@pytest.mark.parametrize("first,second", [
+    ("100:1790534322785281699", "100:1790534322785281700"),
+    ("100:1790534322785281600", "101:1790534322785281600"),
+    (None, "100:1790534322785281600"),
+    ("bad", "100:1790534322785281600"),
+])
+def test_fingerprint_comparison_rejects_actual_changes_and_unknown_identity(first, second) -> None:
+    assert not source_fingerprints_match(first, second)
 
 
 def test_parse_media_file_uses_release_folder_year_when_title_matches() -> None:
@@ -1218,7 +1253,8 @@ def test_mark_duplicate_media_prefers_playable_copy_and_inherits_proper_metadata
     assert duplicate["duplicate_of_id"] == ready_id
 
 
-def test_upsert_media_reuses_identity_and_hls_when_fingerprinted_file_moves(tmp_path: Path) -> None:
+@pytest.mark.parametrize("smb_precision", [False, True])
+def test_upsert_media_reuses_identity_and_hls_when_fingerprinted_file_moves(tmp_path: Path, smb_precision: bool) -> None:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -1252,7 +1288,8 @@ def test_upsert_media_reuses_identity_and_hls_when_fingerprinted_file_moves(tmp_
     )
     old_path.rename(new_path)
 
-    moved_id = upsert_media(conn, {**base, "path": str(new_path)})
+    moved_fingerprint = f"{stat.st_size}:{stat.st_mtime_ns // 100 * 100}" if smb_precision else fingerprint
+    moved_id = upsert_media(conn, {**base, "path": str(new_path), "source_fingerprint": moved_fingerprint})
 
     assert moved_id == original_id
     assert conn.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1

@@ -1552,6 +1552,25 @@ def media_rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     return [media_item_to_dict(row) or {} for row in rows]
 
 
+def source_fingerprints_match(first: Any, second: Any) -> bool:
+    """Compare size/mtime identities at SMB's 100 ns timestamp precision.
+
+    Existing catalogs retain native nanoseconds. SMB truncates the last two
+    digits, so changing mounts must not invalidate a published conversion.
+    Compare timestamp buckets, not a sliding tolerance that could accumulate.
+    """
+    if not first or not second:
+        return False
+    if str(first) == str(second):
+        return True
+    try:
+        first_size, first_time = (int(part) for part in str(first).split(":"))
+        second_size, second_time = (int(part) for part in str(second).split(":"))
+    except (TypeError, ValueError):
+        return False
+    return first_size == second_size and first_time // 100 == second_time // 100
+
+
 def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
     payload = sanitize_media_item(dict(item))
@@ -1562,14 +1581,17 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
             """
             SELECT *
               FROM media
-             WHERE source_fingerprint = ?
-               AND size_bytes = ?
+             WHERE size_bytes = ?
                AND kind = ?
                AND path != ?
             """,
-            (fingerprint, int(payload.get("size_bytes") or 0), payload.get("kind"), payload["path"]),
+            (int(payload.get("size_bytes") or 0), payload.get("kind"), payload["path"]),
         ).fetchall()
-        missing_candidates = [row for row in moved_candidates if not Path(str(row["path"])).exists()]
+        missing_candidates = [
+            row for row in moved_candidates
+            if source_fingerprints_match(row["source_fingerprint"], fingerprint)
+            and not Path(str(row["path"])).exists()
+        ]
         if len(missing_candidates) == 1:
             moved = missing_candidates[0]
             conn.execute(
@@ -1582,10 +1604,14 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     clear_fields = set(payload.get("_clear_fields") or [])
     if existing:
         if payload.get("source_fingerprint"):
-            unchanged_source = str(existing["source_fingerprint"] or "") == str(payload["source_fingerprint"])
+            unchanged_source = source_fingerprints_match(existing["source_fingerprint"], payload["source_fingerprint"])
             if unchanged_source:
                 for field in ["hls_status", "hls_version", "hls_error", "hls_updated_at", "processing_plan"]:
                     payload.pop(field, None)
+                # Probing browser-safe audio can remove the optimization reason;
+                # it does not undo a completed HLS package for the same source.
+                payload.pop("playback_optimized_at", None)
+                clear_fields.discard("playback_optimized_at")
             else:
                 payload["hls_status"] = "pending"
                 payload["hls_version"] = None
