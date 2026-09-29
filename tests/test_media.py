@@ -12,6 +12,7 @@ from hometv.database import SCHEMA, backfill_media_album_ids, init_db, reconcile
 from hometv.media import (
     MediaScanner,
     clean_title,
+    clean_video_release_annotations,
     mark_duplicate_media,
     parse_media_file,
     parse_episode_filename,
@@ -33,6 +34,44 @@ def make_sparse_file(path: Path, size: int) -> None:
 def test_clean_title_extracts_year_and_noise() -> None:
     assert clean_title("The.Matrix.1999.1080p.bluray")[0] == "The Matrix"
     assert clean_title("The.Matrix.1999.1080p.bluray")[1] == 1999
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("[NoobSubs] Psycho-Pass The Movie (720p Blu-ray 8bit AAC)", "Psycho-Pass The Movie"),
+    ("2001: A Space Odyssey (1080p Blu-ray)", "2001: A Space Odyssey"),
+    ("[REC] Apocalypse (720p Blu-ray)", "[REC] Apocalypse"),
+    ("Birdman (The Unexpected Virtue of Ignorance)", "Birdman (The Unexpected Virtue of Ignorance)"),
+    ("[NoobSubs] Ambiguous Title", "[NoobSubs] Ambiguous Title"),
+])
+def test_video_annotations_preserve_title_identity(raw, expected) -> None:
+    assert clean_video_release_annotations(raw) == expected
+
+
+def test_embedded_video_release_title_is_cleaned_and_existing_rows_repaired(monkeypatch) -> None:
+    raw = "[NoobSubs] Psycho-Pass The Movie (720p Blu-ray 8bit AAC)"
+    payload = {"format": {"tags": {"title": raw}}, "streams": []}
+    monkeypatch.setattr("hometv.media.shutil.which", lambda _name: "/usr/bin/ffprobe")
+    monkeypatch.setattr("hometv.media.subprocess.run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, stdout=json.dumps(payload), stderr=""))
+    assert probe_media(Path("/downloads/movie.mkv"))["title"] == "Psycho-Pass The Movie"
+    assert probe_media(Path("/music/track.flac"))["title"] == raw
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    item = {"path": "/downloads/movie.mkv", "title": raw, "sort_title": raw.lower(),
+            "kind": "video", "library": "Downloads", "container": "mkv",
+            "mime_type": "video/x-matroska", "size_bytes": 100, "source": "scan",
+            "source_fingerprint": "100:100", "hls_status": "ready",
+            "hls_version": "v0123456789abcdef"}
+    media_id = upsert_media(conn, item)
+    assert repair_catalog_metadata(conn) == 1
+    assert repair_catalog_metadata(conn) == 0
+    upsert_media(conn, {**item, **probe_media(Path(item["path"]))})
+    row = conn.execute("SELECT title,sort_title,hls_status,hls_version FROM media WHERE id=?", (media_id,)).fetchone()
+    assert tuple(row) == ("Psycho-Pass The Movie", "psycho-pass the movie", "ready", "v0123456789abcdef")
+    conn.execute("UPDATE media SET title=?,label_cleaned_at='2026-09-01' WHERE id=?", (raw, media_id))
+    assert repair_catalog_metadata(conn) == 0
+    conn.close()
 
 
 def test_parse_media_file_catalogs_episode_names() -> None:

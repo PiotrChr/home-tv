@@ -749,6 +749,12 @@ def reconcile_published_playback_conversions(
                 """,
                 (json.dumps({"stage": "ready", "percent": 100.0}), now, now, media_id),
             )
+            with PLAYBACK_CONVERSION_JOB_LOCK:
+                cached = PLAYBACK_CONVERSION_JOBS.get(media_id)
+                if cached and cached.get("status") != "running":
+                    PLAYBACK_CONVERSION_JOBS.pop(media_id, None)
+                    PLAYBACK_CONVERSION_QUEUE_TOKENS.pop(media_id, None)
+                    PLAYBACK_CONVERSION_QUEUE_PRIORITIES.pop(media_id, None)
         repaired += changed
     return repaired
 
@@ -807,9 +813,9 @@ def startup() -> None:
     with connect(settings.db_path) as conn:
         apply_configured_admins(conn)
         repair_catalog_metadata(conn, settings)
-        mark_duplicate_media(conn)
         recovery = recover_interrupted_playback_conversions(conn)
         reconciled = reconcile_published_playback_conversions(conn)
+        mark_duplicate_media(conn)
         conn.commit()
     if recovery["reset"] or recovery["removed"]:
         emit_backend_event(
@@ -7242,6 +7248,7 @@ def run_scan_job(job_id: str) -> None:
         result.update(publish_result)
         with connect(settings.db_path) as conn:
             result["playback_conversions_reconciled"] = reconcile_published_playback_conversions(conn)
+            result["duplicates"] = mark_duplicate_media(conn)
             conn.commit()
         result["playback_conversion_candidates"] = playback_conversion_candidate_count()
         result["playback_conversions_queued"] = (

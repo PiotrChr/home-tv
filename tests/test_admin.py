@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from hometv import app as app_module
 from hometv.config import Settings
 from hometv.database import SCHEMA, connect, init_db
-from hometv.media import upsert_media
+from hometv.media import mark_duplicate_media, upsert_media
 from hometv.transcode import HlsManager
 
 
@@ -955,6 +955,7 @@ def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, 
                 "path": "/movies/already-converted.mkv",
                 "title": "Already Converted",
                 "sort_title": "already converted",
+                "year": 2023,
                 "kind": "movie",
                 "library": "Movies",
                 "container": "mkv",
@@ -968,6 +969,12 @@ def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, 
                 "source": "scan",
             },
         )
+        alternate_id = upsert_media(conn, {
+            "path": "/movies/larger-unconverted-copy.mkv", "title": "Already Converted",
+            "sort_title": "already converted", "year": 2023, "kind": "movie", "library": "Movies",
+            "container": "mkv", "mime_type": "video/x-matroska", "size_bytes": 200,
+            "source_fingerprint": "200:1", "source": "scan",
+        })
         conn.commit()
     package = test_settings.transcode_dir / str(media_id) / version
     package.mkdir(parents=True)
@@ -985,6 +992,7 @@ def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, 
                     "path": "/movies/already-converted.mkv",
                     "title": "Already Converted",
                     "sort_title": "already converted",
+                    "year": 2023,
                     "kind": "movie",
                     "library": "Movies",
                     "container": "mkv",
@@ -995,6 +1003,7 @@ def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, 
                     "source": "scan",
                 },
             )
+            mark_duplicate_media(scan_conn)
             if commit:
                 scan_conn.commit()
             return {"media": 1, "subtitles": 0, "pruned": 0, "repairs": 0, "episode_titles": 0, "duplicates": 0}
@@ -1037,6 +1046,9 @@ def test_library_scan_reconciles_published_packages_before_auto_queue(tmp_path, 
             ).fetchone()
         assert (media["hls_status"], media["hls_version"]) == ("ready", version)
         assert media["playback_optimized_at"] is not None
+        with connect(test_settings.db_path) as conn:
+            alternate = conn.execute("SELECT duplicate_of_id FROM media WHERE id=?", (alternate_id,)).fetchone()
+            assert alternate["duplicate_of_id"] == media_id
     finally:
         with app_module.SCAN_JOB_LOCK:
             app_module.SCAN_JOBS.clear()
