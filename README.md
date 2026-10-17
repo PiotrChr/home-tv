@@ -71,6 +71,9 @@ make run
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
 
+The homelab deployment's [storage and mount contract](docs/homelab-storage.md)
+records which host mounts provide the media paths and where local SQLite lives.
+
 ## Account recovery and email notifications
 
 Home TV can send email through Resend's HTTPS API or an authenticated SMTP
