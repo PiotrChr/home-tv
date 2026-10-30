@@ -426,10 +426,18 @@ docker run --rm -p 8099:8099 \
   home-tv:local
 ```
 
-After the first run or library path changes, run a scan from the UI. A scan
-catalogs new files, discovers sidecar subtitles, imports music covers from album
-folders, reconciles albums, and marks duplicate movie rows so they do not appear
-as duplicate cards.
+After the first run or library path changes, run a scan from the UI. Normal
+scans check file size and modification time, process only new or changed media,
+and reuse cached metadata for unchanged files. They still discover new sidecar
+subtitles. Metadata repair, episode lookup, and AI classification are limited to
+the affected media or release groups; existing playback packages are preserved
+when their source is unchanged. Failed probes are retried on the next scan.
+
+Use **Settings → Library scans → Full rescan** to refresh metadata for all media
+files. The API defaults to incremental scanning with `POST /api/libraries/scan`;
+pass `?full=true` for a full rescan. Both modes honor `HOME_TV_PROBE_ON_SCAN` and
+report how many files were processed and how many reused cached metadata. Folder
+discovery still visits all configured library roots to find additions.
 
 ### Series filenames
 
@@ -443,6 +451,12 @@ for every naming format.
 Startup and scans repair previously unclassified videos with recognized episode
 names in place, preserving media IDs and playback packages. Explicit season and
 episode markers avoid relying on guesses from generic video filenames.
+
+Polish episode names such as `26 - odc. 1 – Chrzest Polski.mp4` use their parent
+folder as the show name and the number after `odc.` as the episode number. For
+example, files in `Historia kuchni polskiej/` are grouped as one series, even
+inside the Movies library. A `Sezon 2/` subfolder supplies the season number;
+otherwise season 1 is used.
 
 Anime openings and endings with OP/ED markers, including `TV OP`/`TV ED` files
 inside nested extras folders, appear as separate playable entries in the show's
@@ -470,8 +484,9 @@ is configured. Existing accepted classifications survive disabling AI and later
 metadata enrichment. Each scan makes at most
 `HOME_TV_AI_CLASSIFICATION_MAX_GROUPS` requests (default 10), within an AI request
 time budget of `HOME_TV_AI_CLASSIFICATION_BUDGET_SECONDS` (default 120).
-Uncertain results are retried after seven days, failures after one hour, or when
-filenames change. Deferred groups are considered on subsequent scans. The scan
+Uncertain results have a seven-day retry delay and failures a one-hour delay,
+unless filenames change. Normal scans revisit groups containing new or changed
+media; a full rescan also revisits unchanged unresolved and deferred groups. The scan
 Events log reports accepted, skipped, deferred, and failed classifications.
 No AI calls are made during startup or playback.
 

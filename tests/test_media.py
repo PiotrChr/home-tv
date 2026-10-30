@@ -1667,7 +1667,7 @@ def test_scan_merges_duplicate_album_rows_with_same_clean_identity(tmp_path: Pat
     assert before == 2
 
     settings = Settings(data_dir=tmp_path / "data", music_dir=tmp_path / "music")
-    result = MediaScanner(settings).scan(conn)
+    result = MediaScanner(settings).scan(conn, full=True)
 
     assert result["album_repairs"] == 1
     albums = conn.execute(
@@ -2013,6 +2013,7 @@ def test_init_db_migrates_catalog_columns(tmp_path: Path) -> None:
     assert "duplicate_of_id" in columns
     assert "external_ratings" in columns
     assert "audio_tracks" in columns
+    assert "scan_fingerprint" in columns
     assert "label_dirty" in columns
     assert "label_cleaned_at" in columns
     assert "art_source" in columns

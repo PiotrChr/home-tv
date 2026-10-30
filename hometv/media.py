@@ -71,6 +71,7 @@ MEDIA_OPTIONAL_COLUMNS = [
     "media_probe",
     "processing_plan",
     "source_fingerprint",
+    "scan_fingerprint",
     "hls_status",
     "hls_version",
     "hls_error",
@@ -757,6 +758,34 @@ def grouped_episode_show_title(raw: str) -> str | None:
     return canonical_show_title(text)
 
 
+def parse_folder_episode(path: Path) -> dict[str, Any] | None:
+    """Read Polish episode markers with the show identity supplied by a folder."""
+    if path.suffix.lower() not in VIDEO_EXTENSIONS:
+        return None
+    match = re.fullmatch(
+        r"(?:\d{1,4}\s*[-–—]\s*)?odc(?:inek)?\.?\s*(?P<episode>\d{1,3})"
+        r"\s*[-–—]\s*(?P<title>.+)",
+        path.stem, flags=re.I,
+    )
+    if not match or int(match.group("episode")) < 1:
+        return None
+    parent = path.parent
+    season = re.fullmatch(r"(?:season|sezon|s)\s*(\d{1,2})", parent.name, flags=re.I)
+    show_folder = parent.parent if season else parent
+    if show_folder.name.lower() in {"movies", "tv", "downloads", "videos", "seriale", "filmy"}:
+        return None
+    show_title = grouped_episode_show_title(show_folder.name)
+    if not show_title:
+        return None
+    return {
+        "show_title": show_title,
+        "season_number": int(season.group(1)) if season else 1,
+        "episode_number": int(match.group("episode")),
+        "episode_title": clean_episode_title(match.group("title")),
+        "classification_source": "filename-folder-episode",
+    }
+
+
 def grouped_episode_key(path: Path, show_title: str) -> tuple[str, str]:
     return str(path.parent), normalized_folder_key(show_title)
 
@@ -957,7 +986,7 @@ def parse_media_file(
     title, year = clean_title(path.stem)
     kind = media_kind_for_path(path, default_kind)
     episode = parse_episode_filename(path.stem) if path.suffix.lower() in VIDEO_EXTENSIONS else None
-    episode = episode or episode_hint
+    episode = episode or parse_folder_episode(path) or episode_hint
     if episode:
         kind = "tv"
         title = episode["episode_title"] or f"S{episode['season_number']:02d}E{episode['episode_number']:02d}"
@@ -1392,7 +1421,7 @@ def mark_duplicate_media(conn: sqlite3.Connection) -> int:
     for item in items:
         groups.setdefault(media_duplicate_key(item), []).append(item)
 
-    conn.execute("UPDATE media SET duplicate_of_id = NULL WHERE duplicate_of_id IS NOT NULL")
+    desired_duplicates: dict[int, int] = {}
     marked = 0
     for group in groups.values():
         if len(group) < 2:
@@ -1404,8 +1433,12 @@ def mark_duplicate_media(conn: sqlite3.Connection) -> int:
             media_id = int(item["id"])
             if media_id == keeper_id:
                 continue
-            conn.execute("UPDATE media SET duplicate_of_id = ?, updated_at = ? WHERE id = ?", (keeper_id, utcnow(), media_id))
+            desired_duplicates[media_id] = keeper_id
             marked += 1
+    for row in rows:
+        desired = desired_duplicates.get(int(row["id"]))
+        if row["duplicate_of_id"] != desired:
+            conn.execute("UPDATE media SET duplicate_of_id = ?, updated_at = ? WHERE id = ?", (desired, utcnow(), row["id"]))
     # A hidden alternate must not consume conversion capacity. Ready packages
     # remain durable in case that exact file later becomes canonical again.
     conn.execute(
@@ -1420,6 +1453,7 @@ def mark_duplicate_media(conn: sqlite3.Connection) -> int:
         UPDATE playback_conversion_jobs
            SET cancel_requested = 1, updated_at = ?
          WHERE status = 'running'
+           AND cancel_requested != 1
            AND media_id IN (SELECT id FROM media WHERE duplicate_of_id IS NOT NULL)
         """,
         (utcnow(),),
@@ -1743,7 +1777,11 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     return int(cur.lastrowid)
 
 
-def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None = None) -> int:
+def repair_catalog_metadata(
+    conn: sqlite3.Connection, settings: Settings | None = None, media_ids: set[int] | None = None,
+) -> int:
+    if media_ids is not None and not media_ids:
+        return 0
     rows = conn.execute("SELECT * FROM media WHERE kind IN ('music', 'movie', 'video', 'tv')").fetchall()
     grouped_episode_hints = infer_grouped_episode_hints(
         [
@@ -1773,10 +1811,12 @@ def repair_catalog_metadata(conn: sqlite3.Connection, settings: Settings | None 
     ]
     now = utcnow()
     for row in rows:
+        if media_ids is not None and int(row["id"]) not in media_ids:
+            continue
         item = media_item_to_dict(row) or {}
         path = Path(str(item.get("path") or ""))
         episode_hint = (
-            parse_episode_filename(path.stem)
+            (parse_episode_filename(path.stem) or parse_folder_episode(path))
             if item.get("kind") in MOVIE_LIKE_KINDS
             and item.get("source") != "plex"
             and item.get("metadata_source") != "plex"
@@ -1894,10 +1934,19 @@ def upsert_subtitle(
     return int(row["id"])
 
 
-def discover_subtitles(conn: sqlite3.Connection, media_id: int, media_path: Path, settings: Settings) -> int:
+def discover_subtitles(
+    conn: sqlite3.Connection, media_id: int, media_path: Path, settings: Settings,
+    directory_entries: dict[Path, list[Path]] | None = None,
+    known_paths: set[str] | None = None,
+) -> int:
     count = 0
     candidates: list[Path] = []
-    if media_path.parent.exists():
+    if directory_entries is not None and media_path.parent in directory_entries:
+        candidates.extend(
+            path for path in directory_entries[media_path.parent]
+            if path.name.startswith(media_path.stem) and path.suffix.lower() in SUBTITLE_EXTENSIONS
+        )
+    elif media_path.parent.exists():
         for candidate in media_path.parent.glob(f"{media_path.stem}*"):
             if candidate.suffix.lower() in SUBTITLE_EXTENSIONS:
                 candidates.append(candidate)
@@ -1905,8 +1954,12 @@ def discover_subtitles(conn: sqlite3.Connection, media_id: int, media_path: Path
         if root.exists():
             candidates.extend(path for path in root.iterdir() if path.suffix.lower() in SUBTITLE_EXTENSIONS)
     for candidate in candidates:
-        if candidate.exists():
+        if known_paths is not None and str(candidate) in known_paths:
+            count += 1
+        elif candidate.exists():
             upsert_subtitle(conn, media_id, candidate)
+            if known_paths is not None:
+                known_paths.add(str(candidate))
             count += 1
     return count
 
@@ -1920,15 +1973,25 @@ class MediaScanner:
         conn: sqlite3.Connection,
         progress: ScanProgressCallback | None = None,
         commit: bool = True,
+        full: bool = False,
     ) -> dict[str, int]:
         def report(step: str, detail: str | None = None, current: int | None = None, total: int | None = None) -> None:
             if progress:
                 progress(step, detail, current, total)
 
         scanned = 0
+        processed = 0
+        unchanged = 0
+        errors = 0
+        changed_ids: set[int] = set()
         subtitles = 0
         report("pruning", "Removing ignored catalog entries")
         pruned = prune_ignored_media(conn)
+        cached_media = {str(row["path"]): row for row in conn.execute("SELECT * FROM media")}
+        known_subtitles: dict[int, set[str]] = {}
+        for row in conn.execute("SELECT media_id, path FROM subtitles"):
+            known_subtitles.setdefault(int(row["media_id"]), set()).add(str(row["path"]))
+        directory_entries: dict[Path, list[Path]] = {}
         media_paths: list[tuple[str, str, Path]] = []
         report("discovering", "Finding media files")
         for library, default_kind, root in self.settings.libraries:
@@ -1936,6 +1999,7 @@ class MediaScanner:
                 continue
             report("discovering", f"Reading {library}")
             for dirpath, _, filenames in os.walk(root):
+                directory_entries[Path(dirpath)] = [Path(dirpath) / name for name in filenames]
                 for filename in filenames:
                     path = Path(dirpath) / filename
                     if not supported_media(path):
@@ -1943,17 +2007,60 @@ class MediaScanner:
                     media_paths.append((library, default_kind, path))
         episode_hints = infer_grouped_episode_hints([path for _, _, path in media_paths])
         total = len(media_paths)
+        report("checking", "Checking for new or changed media", 0, total)
         for index, (library, default_kind, path) in enumerate(media_paths, start=1):
+            try:
+                stat = path.stat()
+            except OSError:
+                errors += 1
+                continue
+            fingerprint = f"{stat.st_size}:{stat.st_mtime_ns}"
+            existing = cached_media.get(str(path))
+            cached_fingerprint = None
+            if existing:
+                # Probe results are reusable immediately after upgrading; a
+                # stat-only scan must never masquerade as a successful probe.
+                if self.settings.probe_on_scan:
+                    if existing["media_probe"] and existing["scan_fingerprint"] != "":
+                        cached_fingerprint = existing["source_fingerprint"]
+                else:
+                    cached_fingerprint = existing["scan_fingerprint"] or existing["source_fingerprint"]
+            if not full and existing and source_fingerprints_match(cached_fingerprint, fingerprint):
+                media_id = int(existing["id"])
+                # Newly understood episode names can be repaired from cached
+                # metadata, without reopening their media or resetting HLS.
+                if existing["kind"] in MOVIE_LIKE_KINDS and (
+                    parse_episode_filename(path.stem) or parse_folder_episode(path) or episode_hints.get(str(path))
+                ):
+                    changed_ids.add(media_id)
+                subtitles += discover_subtitles(
+                    conn, media_id, path, self.settings, directory_entries,
+                    known_subtitles.setdefault(media_id, set()),
+                )
+                unchanged += 1
+                scanned += 1
+                if index == total or index % 100 == 0:
+                    report("checking", "Reusing unchanged media", index, total)
+                continue
             report("cataloging", f"{library}: {path.name}", index, total)
             item = parse_media_file(path, library, default_kind, episode_hint=episode_hints.get(str(path)))
+            item["scan_fingerprint"] = fingerprint
             if self.settings.probe_on_scan:
-                item.update(probe_media(path))
+                probe = probe_media(path)
+                item.update(probe)
+                if not probe.get("media_probe"):
+                    # Empty means the latest probe failed; NULL means a
+                    # pre-cache catalog whose successful probe can be reused.
+                    item["scan_fingerprint"] = ""
+                    errors += 1
+            processed += 1
             duration = item.get("duration_seconds")
             if item["kind"] != "music" and duration is not None and float(duration) < 60:
                 removed = conn.execute("DELETE FROM media WHERE path = ?", (str(path),)).rowcount
                 pruned += max(0, int(removed or 0))
                 continue
             media_id = upsert_media(conn, item)
+            changed_ids.add(media_id)
             if item["kind"] == "music":
                 current = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
                 if current and current["art_path"]:
@@ -1965,26 +2072,37 @@ class MediaScanner:
                         "UPDATE media SET art_path = COALESCE(art_path, ?), art_source = COALESCE(art_source, ?), updated_at = ? WHERE id = ?",
                         (art_path, "local", utcnow(), media_id),
                     )
-            subtitles += discover_subtitles(conn, media_id, path, self.settings)
+            subtitles += discover_subtitles(
+                conn, media_id, path, self.settings, directory_entries,
+                known_subtitles.setdefault(media_id, set()),
+            )
             scanned += 1
         report("repairing", "Repairing catalog metadata")
-        repairs = repair_catalog_metadata(conn, self.settings)
+        scope = None if full else changed_ids
+        repairs = repair_catalog_metadata(conn, self.settings, media_ids=scope)
         from .classification import classify_downloads
 
-        classification = classify_downloads(conn, self.settings, progress=progress)
+        classification = classify_downloads(conn, self.settings, progress=progress, media_ids=scope)
         report("albums", "Reconciling album groups")
-        album_repairs = reconcile_music_albums(conn)
+        album_repairs = reconcile_music_albums(conn) if full or changed_ids else 0
         report("episodes", "Looking up episode names")
-        episode_titles = enrich_tv_episode_metadata(conn, self.settings)
+        episode_titles = enrich_tv_episode_metadata(conn, self.settings, media_ids=scope)
         report("artwork", "Propagating album artwork")
-        propagate_music_album_art(conn)
+        if full or changed_ids:
+            propagate_music_album_art(conn)
         report("deduplicating", "Finding duplicate movies")
-        duplicates = mark_duplicate_media(conn)
+        duplicates = (
+            mark_duplicate_media(conn) if full or changed_ids or pruned else
+            int(conn.execute("SELECT COUNT(*) FROM media WHERE duplicate_of_id IS NOT NULL").fetchone()[0])
+        )
         if commit:
             conn.commit()
         report("cataloged", "Catalog scan complete", total, total)
         return {
             "media": scanned,
+            "processed": processed,
+            "unchanged": unchanged,
+            "errors": errors,
             "subtitles": subtitles,
             "pruned": pruned,
             "repairs": repairs,
@@ -2204,8 +2322,10 @@ def fetch_tvmaze_episodes(settings: Settings, show_title: str) -> dict[tuple[int
     return keyed
 
 
-def enrich_tv_episode_metadata(conn: sqlite3.Connection, settings: Settings) -> int:
-    if not settings.tvmaze_enabled:
+def enrich_tv_episode_metadata(
+    conn: sqlite3.Connection, settings: Settings, media_ids: set[int] | None = None,
+) -> int:
+    if not settings.tvmaze_enabled or (media_ids is not None and not media_ids):
         return 0
     rows = conn.execute(
         """
@@ -2218,11 +2338,13 @@ def enrich_tv_episode_metadata(conn: sqlite3.Connection, settings: Settings) -> 
            AND episode_number IS NOT NULL
            AND COALESCE(source, '') != 'plex'
            AND COALESCE(metadata_source, '') != 'plex'
-           AND COALESCE(classification_source, '') != 'filename-special'
+           AND COALESCE(classification_source, '') NOT IN ('filename-special', 'filename-folder-episode')
         """
     ).fetchall()
     by_show: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
+        if media_ids is not None and int(row["id"]) not in media_ids:
+            continue
         by_show.setdefault(row["show_title"], []).append(row)
     updated = 0
     now = utcnow()

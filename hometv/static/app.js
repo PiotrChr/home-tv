@@ -1566,6 +1566,9 @@ function bindEvents() {
   el("scan").addEventListener("click", () => {
     runLibraryJob("/api/libraries/scan", "Scan complete");
   });
+  el("full-rescan").addEventListener("click", () => {
+    runLibraryJob("/api/libraries/scan", "Full rescan complete", { full: true });
+  });
   el("events-refresh").addEventListener("click", () => loadBackendEvents({ reset: true }).catch((error) => {
     showToast("Events refresh failed", error.message, 8000);
   }));
@@ -9375,21 +9378,24 @@ function revealWithinScroller(scroller, target) {
   scroller.scrollTo({ top: nextTop, behavior: "smooth" });
 }
 
-async function runLibraryJob(path, label) {
+async function runLibraryJob(path, label, { full = false } = {}) {
   if (state.libraryScanJobId) {
     showToast("Scan already running", "Wait for the current library scan to finish.", 5200);
     return;
   }
   const scanButton = el("scan");
-  const progressToast = showToast("Scanning libraries", "Queued scan", 0);
+  const fullRescanButton = el("full-rescan");
+  const progressToast = showToast(full ? "Full library rescan" : "Scanning libraries", "Queued scan", 0);
   progressToast?.setProgress(null);
   const restoreScanButton = () => {
+    if (fullRescanButton) fullRescanButton.disabled = false;
     if (!scanButton) return;
     scanButton.disabled = false;
     scanButton.classList.remove("is-loading");
     scanButton.innerHTML = '<i data-lucide="scan-line"></i>';
     icons();
   };
+  if (fullRescanButton) fullRescanButton.disabled = true;
   if (scanButton) {
     scanButton.disabled = true;
     scanButton.classList.add("is-loading");
@@ -9397,7 +9403,7 @@ async function runLibraryJob(path, label) {
     icons();
   }
   try {
-    const started = await api(`${path}?background=true`, { method: "POST" });
+    const started = await api(`${path}?background=true&full=${full}`, { method: "POST" });
     state.libraryScanJobId = started.job_id || null;
     const result = started.job_id ? await pollLibraryJob(started.job_id, progressToast) : started;
     const summary = libraryJobSummary(result);
@@ -9446,6 +9452,7 @@ function scanStepLabel(step) {
     starting: "Starting scan",
     pruning: "Cleaning catalog",
     discovering: "Finding media",
+    checking: "Checking for changes",
     cataloging: "Cataloging media",
     repairing: "Repairing metadata",
     albums: "Merging album splits",
@@ -9483,6 +9490,11 @@ function scanProgressDetail(job) {
 function libraryJobSummary(result) {
   const mediaCount = result.media ?? result.imported ?? 0;
   const parts = [`${pluralize(mediaCount, "media", "media")}`];
+  if (Object.prototype.hasOwnProperty.call(result, "processed")) {
+    parts.push(`${Number(result.processed || 0)} processed`);
+    parts.push(`${Number(result.unchanged || 0)} unchanged reused`);
+  }
+  if (Number(result.errors || 0) > 0) parts.push(`${pluralize(result.errors, "file")} to retry`);
   if (Object.prototype.hasOwnProperty.call(result, "new_movies")) {
     parts.push(`${pluralize(Number(result.new_movies || 0), "new movie")} added`);
   }

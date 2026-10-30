@@ -196,6 +196,7 @@ def apply_items(conn: sqlite3.Connection, items: dict[str, dict], entries: list[
 def classify_downloads(
     conn: sqlite3.Connection, settings: Settings,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+    media_ids: set[int] | None = None,
 ) -> dict[str, int]:
     from .media import VIDEO_EXTENSIONS
 
@@ -217,7 +218,11 @@ def classify_downloads(
         group = settings.downloads_dir / relative.parts[0]
         name = path.name if len(relative.parts) == 1 else path.relative_to(group).as_posix()
         groups.setdefault(group, []).append((name, item))
-    pending = [(group, sorted(entries)) for group, entries in groups.items() if any(eligible(row) for _, row in entries)]
+    pending = [
+        (group, sorted(entries)) for group, entries in groups.items()
+        if any(eligible(row) for _, row in entries)
+        and (media_ids is None or any(int(row["id"]) in media_ids for _, row in entries))
+    ]
     deadline = time.monotonic() + max(0, settings.ai_classification_budget_seconds)
     for index, (group, entries) in enumerate(sorted(pending), 1):
         def report(detail: str) -> None:
