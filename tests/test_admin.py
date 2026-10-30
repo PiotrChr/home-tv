@@ -316,7 +316,7 @@ def test_scan_endpoint_allows_regular_users(monkeypatch) -> None:
         yield conn
 
     app_module.app.dependency_overrides[app_module.db] = override_db
-    monkeypatch.setattr(app_module, "start_scan_job", lambda: {"status": "running", "job_id": "scan"})
+    monkeypatch.setattr(app_module, "start_scan_job", lambda **_kwargs: {"status": "running", "job_id": "scan"})
     try:
         client = TestClient(app_module.app)
         owner = client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"})

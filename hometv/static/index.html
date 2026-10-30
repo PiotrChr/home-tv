@@ -143,7 +143,7 @@
               </label>
               <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
             </div>
-            <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan media folders" title="Scan media folders" aria-label="Scan media folders">
+            <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan new or changed media" title="Scan new or changed media" aria-label="Scan new or changed media">
               <i data-lucide="scan-line"></i>
             </button>
             <button id="feedback-open" class="icon-button topbar-icon-action" type="button" data-tooltip="Leave feedback" title="Leave feedback" aria-label="Leave feedback">
@@ -485,6 +485,15 @@
               <div id="iptv-source-list" class="iptv-source-list"></div>
               <div id="iptv-source-empty" class="empty compact-empty hidden">No IPTV sources configured.</div>
               <p id="iptv-settings-status" class="subtitle-search-state"></p>
+            </section>
+            <section class="dashboard-section settings-panel">
+              <div class="section-heading">
+                <div>
+                  <h3>Library scans</h3>
+                  <p class="section-subtitle">Normal scans update new or changed media and reuse cached metadata. A full rescan refreshes metadata for every media file and takes longer.</p>
+                </div>
+              </div>
+              <button id="full-rescan" type="button"><i data-lucide="scan-line"></i><span>Full rescan</span></button>
             </section>
             <section class="dashboard-section settings-panel metadata-cleanup-panel" data-admin-only="true">
               <div class="section-heading">

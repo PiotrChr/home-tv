@@ -6742,13 +6742,19 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
     }
 
 
-def scanner_scan(conn: sqlite3.Connection, progress: Callable[[str, str | None, int | None, int | None], None] | None = None) -> dict[str, int]:
+def scanner_scan(
+    conn: sqlite3.Connection,
+    progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+    full: bool = False,
+) -> dict[str, int]:
     parameters = inspect.signature(scanner.scan).parameters
     kwargs: dict[str, Any] = {}
     if "progress" in parameters:
         kwargs["progress"] = progress
     if "commit" in parameters:
         kwargs["commit"] = False
+    if "full" in parameters:
+        kwargs["full"] = full
     if kwargs:
         return scanner.scan(conn, **kwargs)
     return scanner.scan(conn)
@@ -6757,11 +6763,13 @@ def scanner_scan(conn: sqlite3.Connection, progress: Callable[[str, str | None, 
 def run_library_scan(
     conn: sqlite3.Connection,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
     started_at = utcnow()
     if progress:
         progress("starting", "Starting library scan", None, None)
-    result: dict[str, Any] = dict(scanner_scan(conn, progress=progress))
+    result: dict[str, Any] = dict(scanner_scan(conn, progress=progress, full=full))
+    result["mode"] = "full" if full else "incremental"
     result["new_movies"] = int(
         conn.execute(
             """
@@ -6845,6 +6853,7 @@ def publish_staged_catalog(
     pruned_paths: set[str],
     started_at: str,
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
+    changed_paths: set[str] | None = None,
 ) -> dict[str, int]:
     with connect(stage_path) as stage_conn, connect(settings.db_path) as live_conn:
         media_rows = stage_conn.execute("SELECT * FROM media ORDER BY id").fetchall()
@@ -6858,6 +6867,7 @@ def publish_staged_catalog(
         ).fetchall()
         total = max(len(media_rows) + len(subtitle_rows) + 1, 1)
         current = 0
+        published = 0
         if progress:
             progress("publishing", "Publishing updated catalog", current, total)
         live_conn.execute("BEGIN IMMEDIATE")
@@ -6867,26 +6877,45 @@ def publish_staged_catalog(
                 live_conn.execute("DELETE FROM media WHERE path = ?", (path,))
             stage_to_live_media_ids: dict[int, int] = {}
             path_to_live_media_ids: dict[str, int] = {}
+            live_media = {str(row["path"]): row for row in live_conn.execute("SELECT * FROM media")}
             for row in media_rows:
+                live_row = live_media.get(str(row["path"]))
+                if changed_paths is not None and str(row["path"]) not in changed_paths:
+                    if live_row:
+                        stage_to_live_media_ids[int(row["id"])] = int(live_row["id"])
+                        path_to_live_media_ids[str(row["path"])] = int(live_row["id"])
+                    current += 1
+                    continue
                 item = media_item_to_dict(row) or {}
                 item.pop("id", None)
                 item.pop("album_id", None)
-                live_row = live_conn.execute("SELECT * FROM media WHERE path = ?", (item["path"],)).fetchone()
                 if live_row and str(live_row["updated_at"] or "") > started_at:
                     live_item = media_item_to_dict(live_row) or {}
                     item["genres"] = live_item.get("genres")
                     item["tags"] = live_item.get("tags")
                 live_media_id = upsert_media(live_conn, item)
+                published += 1
                 stage_to_live_media_ids[int(row["id"])] = live_media_id
                 path_to_live_media_ids[str(row["path"])] = live_media_id
                 current += 1
                 if progress and (current == len(media_rows) or current % 100 == 0):
                     progress("publishing", "Publishing media catalog", current, total)
+            live_subtitles = {
+                (int(row["media_id"]), str(row["path"])): row
+                for row in live_conn.execute("SELECT * FROM subtitles")
+            }
             for row in subtitle_rows:
                 media_id = path_to_live_media_ids.get(str(row["media_path"]))
                 if not media_id:
                     media_id = stage_to_live_media_ids.get(int(row["media_id"]))
                 if not media_id:
+                    continue
+                existing_subtitle = live_subtitles.get((media_id, str(row["path"])))
+                if existing_subtitle and all(
+                    existing_subtitle[field] == row[field]
+                    for field in ("language", "label", "format", "source")
+                ):
+                    current += 1
                     continue
                 live_conn.execute(
                     """
@@ -6911,8 +6940,11 @@ def publish_staged_catalog(
                 current += 1
                 if progress and (current == len(media_rows) + len(subtitle_rows) or current % 100 == 0):
                     progress("publishing", "Publishing subtitles", current, total)
-            album_repairs = reconcile_music_albums(live_conn)
-            duplicates = mark_duplicate_media(live_conn)
+            album_repairs = reconcile_music_albums(live_conn) if published or pruned_paths else 0
+            duplicates = (
+                mark_duplicate_media(live_conn) if published or pruned_paths else
+                int(live_conn.execute("SELECT COUNT(*) FROM media WHERE duplicate_of_id IS NOT NULL").fetchone()[0])
+            )
             live_conn.execute("ANALYZE")
             current = total
             if progress:
@@ -6921,7 +6953,7 @@ def publish_staged_catalog(
         except Exception:
             live_conn.rollback()
             raise
-    return {"published": len(media_rows), "album_repairs": album_repairs, "duplicates": duplicates}
+    return {"published": published, "album_repairs": album_repairs, "duplicates": duplicates}
 
 
 def playback_conversion_candidate_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -7232,7 +7264,7 @@ def scan_job_progress(job_id: str) -> Callable[[str, str | None, int | None, int
     return progress
 
 
-def run_scan_job(job_id: str) -> None:
+def run_scan_job(job_id: str, full: bool = False) -> None:
     stage_path: Path | None = None
     try:
         emit_backend_event("scan", "Scan started", detail="Preparing library scan.", data={"job_id": job_id})
@@ -7241,14 +7273,19 @@ def run_scan_job(job_id: str) -> None:
         progress("staging", "Preparing scan workspace", None, None)
         stage_path = create_scan_stage_db()
         with connect(stage_path) as scan_conn:
-            initial_paths = media_paths(scan_conn)
-            result = run_library_scan(scan_conn, progress=progress)
-            final_paths = media_paths(scan_conn)
-        publish_result = publish_staged_catalog(stage_path, initial_paths - final_paths, started_at, progress=progress)
+            initial_media = {str(row["path"]): tuple(row) for row in scan_conn.execute("SELECT * FROM media")}
+            result = run_library_scan(scan_conn, progress=progress, full=full)
+            final_media = {str(row["path"]): tuple(row) for row in scan_conn.execute("SELECT * FROM media")}
+            changed_paths = {path for path, row in final_media.items() if initial_media.get(path) != row}
+        publish_result = publish_staged_catalog(
+            stage_path, initial_media.keys() - final_media.keys(), started_at,
+            progress=progress, changed_paths=changed_paths,
+        )
         result.update(publish_result)
         with connect(settings.db_path) as conn:
             result["playback_conversions_reconciled"] = reconcile_published_playback_conversions(conn)
-            result["duplicates"] = mark_duplicate_media(conn)
+            if result["playback_conversions_reconciled"] or result["published"] or result.get("pruned"):
+                result["duplicates"] = mark_duplicate_media(conn)
             conn.commit()
         result["playback_conversion_candidates"] = playback_conversion_candidate_count()
         result["playback_conversions_queued"] = (
@@ -7295,7 +7332,7 @@ def active_scan_job_locked() -> dict[str, Any] | None:
     return None
 
 
-def start_scan_job() -> dict[str, Any]:
+def start_scan_job(full: bool = False) -> dict[str, Any]:
     job_id = secrets.token_urlsafe(12)
     now = utcnow()
     with SCAN_JOB_LOCK:
@@ -7311,6 +7348,7 @@ def start_scan_job() -> dict[str, Any]:
             )
         SCAN_JOBS[job_id] = {
             "id": job_id,
+            "mode": "full" if full else "incremental",
             "status": "queued",
             "step": "queued",
             "detail": "Queued library scan",
@@ -7321,17 +7359,18 @@ def start_scan_job() -> dict[str, Any]:
             "result": None,
             "error": None,
         }
-    thread = threading.Thread(target=run_scan_job, args=(job_id,), name=f"home-tv-scan-{job_id}", daemon=True)
+    thread = threading.Thread(target=run_scan_job, args=(job_id, full), name=f"home-tv-scan-{job_id}", daemon=True)
     thread.start()
-    return {"status": "running", "job_id": job_id}
+    return {"status": "running", "job_id": job_id, "mode": "full" if full else "incremental"}
 
 
 @app.post("/api/libraries/scan")
 def scan_libraries(
     user: User,
     background: bool = Query(True),
+    full: bool = Query(False),
 ) -> dict[str, Any]:
-    return start_scan_job()
+    return start_scan_job(full=full)
 
 
 @app.get("/api/libraries/scan/jobs/{job_id}")
