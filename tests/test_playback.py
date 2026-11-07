@@ -1052,3 +1052,60 @@ def test_admin_can_poll_single_title_playback_conversion_status() -> None:
             app_module.PLAYBACK_CONVERSION_JOBS.clear()
         app_module.app.dependency_overrides.clear()
         conn.close()
+
+
+@pytest.mark.parametrize("artwork", ["missing", "imported", "legacy", "package"])
+def test_artwork_requests_only_serve_saved_files(tmp_path, monkeypatch, artwork) -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    media_id = upsert_media(conn, {
+        "path": str(tmp_path / "unavailable-source.mkv"), "title": "Saved artwork",
+        "sort_title": "saved artwork", "kind": "movie", "library": "Movies",
+        "container": "mkv", "mime_type": "video/x-matroska", "size_bytes": 10,
+        "source": "scan",
+    })
+    settings = Settings(data_dir=tmp_path / "data", generate_art=True)
+    manager = HlsManager(settings)
+    expected = b"saved image"
+    if artwork == "imported":
+        path = tmp_path / "poster.jpg"
+        path.write_bytes(expected)
+        conn.execute("UPDATE media SET art_path = ? WHERE id = ?", (str(path), media_id))
+    elif artwork == "legacy":
+        settings.art_dir.mkdir(parents=True)
+        (settings.art_dir / f"{media_id}-thumb.jpg").write_bytes(expected)
+    elif artwork == "package":
+        version = "v" + "a" * 16
+        package = manager.version_dir(media_id, version)
+        package.mkdir(parents=True)
+        (package / "thumbnail.jpg").write_bytes(expected)
+        manager._publish_current(media_id, version)
+    else:
+        conn.execute("UPDATE media SET art_path = ? WHERE id = ?", (str(tmp_path / "missing.jpg"), media_id))
+    conn.commit()
+    changes_before = conn.total_changes
+    monkeypatch.setattr(app_module, "settings", settings)
+    monkeypatch.setattr(app_module, "hls", manager)
+
+    def unexpected_subprocess(*args, **kwargs):
+        raise AssertionError("Browsing artwork must never launch FFmpeg or FFprobe")
+
+    monkeypatch.setattr("subprocess.run", unexpected_subprocess)
+    monkeypatch.setattr("subprocess.Popen", unexpected_subprocess)
+
+    def override_db():
+        yield conn
+
+    app_module.app.dependency_overrides[app_module.db] = override_db
+    app_module.app.dependency_overrides[app_module.current_user] = lambda: {"id": 1}
+    try:
+        response = TestClient(app_module.app).get(f"/api/media/{media_id}/art")
+        assert response.status_code == (204 if artwork == "missing" else 200)
+        if artwork != "missing":
+            assert response.content == expected
+            assert response.headers["content-type"] == "image/jpeg"
+        assert conn.total_changes == changes_before
+    finally:
+        app_module.app.dependency_overrides.clear()
+        conn.close()

@@ -512,6 +512,15 @@ def test_package_builds_shared_video_alternate_audio_master_and_atomic_version(t
     assert all(probe_codecs(playlist) == ["aac"] for playlist in audio_playlists)
     assert probe_codecs(root / "video" / "source" / "index.m3u8") == ["h264"]
     assert manager.validate_package(root)["playlists"] == 4
+    thumbnail = root / "thumbnail.jpg"
+    assert manager.thumbnail_path(7) == thumbnail
+    assert probe_codecs(thumbnail) == ["mjpeg"]
+    dimensions = json.loads(run([
+        "ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+        "-of", "json", str(thumbnail),
+    ]).stdout)["streams"][0]
+    assert dimensions["width"] == 480
+    assert dimensions["height"] > 0
 
 
 def test_copied_main_profile_video_declares_exact_avc_decoder_configuration(tmp_path: Path) -> None:
@@ -899,6 +908,7 @@ def test_audio_only_source_is_fragmented_as_hls(tmp_path) -> None:
     assert root is not None
     assert result["status"] == "ready"
     assert result["plan"]["hls"]["video"] is None
+    assert manager.thumbnail_path(10) is None
     assert probe_codecs(next((root / "audio").glob("*/index.m3u8"))) == ["aac"]
     assert "video/source" not in (root / "master.m3u8").read_text(encoding="utf-8")
 
@@ -1067,3 +1077,66 @@ def test_keyframe_probe_recovers_zero_mode_source_before_planning(tmp_path):
 
     assert source.stat().st_mode & 0o777 == 0o400
     assert plan['hls']['video']['action'] == 'copy'
+
+
+def test_cached_package_does_not_regenerate_thumbnail(tmp_path, monkeypatch) -> None:
+    source = make_source(tmp_path / "cached.mkv", duration=3, audio_codecs=("aac",))
+    manager = HlsManager(DummySettings(tmp_path / "hls"))
+    result = manager.package(71, source)
+    thumbnail = manager.thumbnail_path(71)
+    assert thumbnail and thumbnail.is_file()
+    before = thumbnail.stat().st_mtime_ns
+
+    def unexpected_ffmpeg(*args, **kwargs):
+        raise AssertionError("Cached conversion must not run FFmpeg")
+
+    monkeypatch.setattr(manager, "_run_ffmpeg", unexpected_ffmpeg)
+    cached = manager.package(71, source, plan=result["plan"], probe={"cached": True})
+    assert cached["mode"] == "cached"
+    assert cached["version"] == result["version"]
+    assert thumbnail.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("generate_art", [True, False])
+def test_thumbnail_failure_or_disabled_art_does_not_break_playback(tmp_path, monkeypatch, generate_art) -> None:
+    source = make_source(tmp_path / "optional-art.mkv", duration=3, audio_codecs=("aac",))
+    settings = DummySettings(tmp_path / "hls")
+    settings.generate_art = generate_art
+    manager = HlsManager(settings)
+    run_ffmpeg = manager._run_ffmpeg
+    thumbnail_attempts = []
+
+    def fail_thumbnail(media_id, command, log_path, **kwargs):
+        if log_path.name == "thumbnail.log":
+            thumbnail_attempts.append(command)
+            Path(command[-1]).write_bytes(b"partial")
+            raise RuntimeError("thumbnail decoder failed")
+        return run_ffmpeg(media_id, command, log_path, **kwargs)
+
+    monkeypatch.setattr(manager, "_run_ffmpeg", fail_thumbnail)
+    result = manager.package(72, source)
+    assert result["status"] == "ready"
+    assert manager.package_ready(72)
+    assert manager.thumbnail_path(72) is None
+    assert len(thumbnail_attempts) == int(generate_art)
+
+
+def test_thumbnail_timeout_kills_and_reaps_ffmpeg(tmp_path, monkeypatch) -> None:
+    manager = HlsManager(DummySettings(tmp_path))
+    actions = []
+
+    class StuckProcess:
+        def wait(self, timeout=None):
+            actions.append(("wait", timeout))
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("ffmpeg", timeout)
+            return -9
+
+        def kill(self):
+            actions.append(("kill", None))
+
+    monkeypatch.setattr("hometv.transcode.subprocess.Popen", lambda *args, **kwargs: StuckProcess())
+    with pytest.raises(RuntimeError, match="timed out"):
+        manager._run_ffmpeg(7, ["ffmpeg"], tmp_path / "thumbnail.log", timeout=25)
+    assert actions == [("wait", 25), ("kill", None), ("wait", None)]
+    assert not manager.processes

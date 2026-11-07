@@ -8974,91 +8974,19 @@ def download_media(media_id: int, user: User, conn: Db) -> Response:
 
 @app.get("/api/media/{media_id}/art")
 def media_art(media_id: int, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT path, kind, art_path, art_source, duration_seconds FROM media WHERE id = ?", (media_id,)).fetchone()
+    row = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     if row["art_path"]:
         imported_art = Path(row["art_path"])
         if imported_art.exists():
             return FileResponse(imported_art, media_type=mimetypes.guess_type(imported_art.name)[0] or "image/jpeg")
-    art_path = settings.art_dir / f"{media_id}-thumb.jpg"
-    if not art_path.exists() and settings.generate_art and row["kind"] != "music":
-        _generate_art(Path(row["path"]), art_path, row["duration_seconds"])
-    if art_path.exists():
-        conn.execute(
-            "UPDATE media SET art_path = ?, art_source = ?, updated_at = ? WHERE id = ?",
-            (str(art_path), GENERATED_ART_SOURCE, utcnow(), media_id),
-        )
-        conn.commit()
-        return FileResponse(art_path, media_type="image/jpeg")
+    # Browsing only serves saved artwork. FFmpeg belongs to conversion workers.
+    for art_path in (hls.thumbnail_path(media_id), settings.art_dir / f"{media_id}-thumb.jpg"):
+        if art_path and art_path.is_file():
+            return FileResponse(art_path, media_type="image/jpeg")
     return PlainTextResponse("", status_code=204)
 
-
-def video_duration_for_thumbnail(source: Path) -> float | None:
-    import shutil
-    import subprocess
-
-    if not shutil.which("ffprobe"):
-        return None
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(source),
-    ]
-    try:
-        proc = subprocess.run(cmd, timeout=12, check=False, capture_output=True, text=True)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    try:
-        duration = float((proc.stdout or "").strip())
-    except ValueError:
-        return None
-    return duration if duration > 0 else None
-
-
-def thumbnail_seek_seconds(source: Path, duration_seconds: Any = None) -> float:
-    duration = clean_ai_float(duration_seconds, 1)
-    if duration is None:
-        duration = video_duration_for_thumbnail(source)
-    if duration:
-        if duration <= 40:
-            return max(1.0, duration * 0.5)
-        return max(30.0, min(duration * 0.28, duration - 10.0))
-    return 90.0
-
-
-def _generate_art(source: Path, destination: Path, duration_seconds: Any = None) -> None:
-    import shutil
-    import subprocess
-
-    if not shutil.which("ffmpeg"):
-        return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        f"{thumbnail_seek_seconds(source, duration_seconds):.3f}",
-        "-i",
-        str(source),
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=480:-1",
-        "-y",
-        str(destination),
-    ]
-    try:
-        subprocess.run(cmd, timeout=25, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        destination.unlink(missing_ok=True)
 
 
 def embedded_subtitle_items(row: sqlite3.Row | dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -9334,6 +9262,7 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
             "volume_id": ensure_volume_identity(settings.transcode_dir),
             "hls": {
                 "ffmpeg_threads": max(1, int(settings.playback_ffmpeg_threads)),
+                "generate_art": settings.generate_art,
                 "x264_preset": settings.hls_x264_preset,
                 "x264_crf": settings.hls_x264_crf,
             },
@@ -9986,6 +9915,7 @@ def optimize_playback_row(row: sqlite3.Row) -> None:
                     "video": "Video rendition packaged.",
                     "audio": "Audio rendition packaged.",
                     "subtitles": "Subtitle rendition packaged.",
+                    "thumbnail": "Thumbnail generated.",
                     "ready": "Validating and publishing HLS package.",
                 }.get(stage, "Building HLS package.")
                 detail = f"{detail} {current}/{total}"

@@ -1007,6 +1007,18 @@ def test_remote_worker_packages_multilingual_media_end_to_end(
         version = test_hls.current_version(media_id)
         assert version
         assert test_hls.package_ready(media_id, version)
+        thumbnail = test_hls.thumbnail_path(media_id)
+        assert thumbnail and thumbnail.read_bytes().startswith(b"\xff\xd8")
+
+        def unexpected_subprocess(*args, **kwargs):
+            raise AssertionError("Artwork requests must not launch a process")
+
+        with monkeypatch.context() as artwork_patch:
+            artwork_patch.setattr("subprocess.run", unexpected_subprocess)
+            artwork_patch.setattr("subprocess.Popen", unexpected_subprocess)
+            art_response = browser.get(f"/api/media/{media_id}/art")
+        assert art_response.status_code == 200
+        assert art_response.content == thumbnail.read_bytes()
         master = test_hls.version_dir(media_id, version) / "master.m3u8"
         master_text = master.read_text(encoding="utf-8")
         assert 'LANGUAGE="eng"' in master_text

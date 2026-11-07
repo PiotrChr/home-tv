@@ -259,6 +259,11 @@ class HlsManager:
         root = self.published_root(media_id, version)
         return root / "master.m3u8" if root else None
 
+    def thumbnail_path(self, media_id: int) -> Path | None:
+        root = self.published_root(media_id)
+        thumbnail = root / "thumbnail.jpg" if root else None
+        return thumbnail if thumbnail and thumbnail.is_file() else None
+
     def package_ready(self, media_id: int, version: str | None = None) -> bool:
         root = self.published_root(media_id, version)
         if not root:
@@ -677,6 +682,7 @@ class HlsManager:
         log_path: Path,
         *,
         progress: FfmpegProgressCallback | None = None,
+        timeout: float | None = None,
     ) -> None:
         self._raise_if_cancelled(media_id)
         key = (int(media_id), 0, 0, "package")
@@ -714,16 +720,46 @@ class HlsManager:
                     except Exception:
                         # Progress reporting must never interrupt an otherwise healthy transcode.
                         continue
-            return_code = process.wait()
-            with self._process_lock:
-                if self.processes.get(key) is process:
-                    self.processes.pop(key, None)
+            try:
+                return_code = process.wait() if timeout is None else process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                process.kill()
+                process.wait()
+                raise RuntimeError(f"FFmpeg timed out after {timeout} seconds") from exc
+            finally:
+                with self._process_lock:
+                    if self.processes.get(key) is process:
+                        self.processes.pop(key, None)
         if return_code != 0:
             try:
                 detail = log_path.read_text(errors="ignore")[-3000:]
             except OSError:
                 detail = ""
             raise RuntimeError(f"FFmpeg exited with code {return_code}: {detail.strip()}")
+
+    def _package_thumbnail(self, media_id: int, root: Path, duration: float) -> None:
+        """Generate artwork inside the conversion slot, before atomic publication."""
+        destination = root / "thumbnail.jpg"
+        # Decode the completed H.264 rendition with bounded decoder/filter threads.
+        seek = duration * 0.5 if duration <= 40 else max(30.0, min(duration * 0.28, duration - 10))
+        command = [
+            "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-threads", "1", "-filter_threads", "1", "-ss", f"{max(0.0, seek):.3f}",
+            "-i", str(root / "video" / "source" / "index.m3u8"),
+            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn",
+            "-vf", "scale=480:-2", "-threads", "1", "-y", str(destination),
+        ]
+        try:
+            self._run_ffmpeg(media_id, command, root / "logs" / "thumbnail.log", timeout=25)
+            if not destination.is_file() or destination.stat().st_size == 0:
+                raise RuntimeError("FFmpeg produced no thumbnail")
+        except (OSError, RuntimeError):
+            destination.unlink(missing_ok=True)
+            self._raise_if_cancelled(media_id)
+            # Missing artwork must not prevent an otherwise valid playback package.
+            logging.getLogger(__name__).warning(
+                "Thumbnail generation failed for media %s", media_id, exc_info=True
+            )
 
     def _hls_output_args(self, output_dir: Path) -> list[str]:
         return [
@@ -1353,9 +1389,10 @@ class HlsManager:
             temporary_root = processing_root / f"{media_id}-{version}-{uuid.uuid4().hex}"
             temporary_root.mkdir(parents=True)
             hls_plan = processing_plan["hls"]
+            generate_thumbnail = bool(hls_plan.get("video") and getattr(self.settings, "generate_art", True))
             work_items = (1 if hls_plan.get("video") else 0) + len(hls_plan.get("audio", [])) + len(
                 [item for item in hls_plan.get("subtitles", []) if item.get("kind") == "text" and item.get("action") != "unsupported"]
-            )
+            ) + int(generate_thumbnail)
             duration = float(processing_plan["source"].get("duration_seconds") or 0)
             completed = 0
 
@@ -1408,6 +1445,11 @@ class HlsManager:
                     if progress:
                         progress("subtitles", completed, work_items, None, None)
                 self._write_master(temporary_root, processing_plan, audio_names, subtitle_names)
+                if generate_thumbnail:
+                    self._package_thumbnail(media_id, temporary_root, duration)
+                    completed += 1
+                    if progress:
+                        progress("thumbnail", completed, work_items, None, None)
                 (temporary_root / "probe.json").write_text(
                     json.dumps(source_probe, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
                 )
