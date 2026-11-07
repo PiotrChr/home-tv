@@ -24,7 +24,7 @@ def test_admin_only_routes_reject_regular_users() -> None:
         assert owner.status_code == 200
         assert owner.json()["role"] == "admin"
 
-        regular = client.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple"})
+        regular = client.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple", "invitation_token": client.post("/api/admin/invitations", json={}).json()["token"]})
         assert regular.status_code == 200
         assert regular.json()["role"] == "user"
 
@@ -88,7 +88,7 @@ def test_admin_can_list_users_and_reset_a_password() -> None:
         ).status_code == 200
         created = regular.post(
             "/api/auth/register",
-            json={"username": "regular", "password": "correct horse battery staple"},
+            json={"username": "regular", "password": "correct horse battery staple", "invitation_token": admin.post("/api/admin/invitations", json={}).json()["token"]},
         )
         assert created.status_code == 200
         regular_id = created.json()["id"]
@@ -321,7 +321,7 @@ def test_scan_endpoint_allows_regular_users(monkeypatch) -> None:
         client = TestClient(app_module.app)
         owner = client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"})
         assert owner.status_code == 200
-        regular = client.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple"})
+        regular = client.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple", "invitation_token": client.post("/api/admin/invitations", json={}).json()["token"]})
         assert regular.status_code == 200
 
         response = client.post("/api/libraries/scan")
@@ -1199,7 +1199,7 @@ def test_configured_admin_usernames_are_promoted() -> None:
         owner = client.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"})
         assert owner.status_code == 200
 
-        named = client.post("/api/auth/register", json={"username": "namedadmin", "password": "correct horse battery staple"})
+        named = client.post("/api/auth/register", json={"username": "namedadmin", "password": "correct horse battery staple", "invitation_token": client.post("/api/admin/invitations", json={}).json()["token"]})
         assert named.status_code == 200
         assert named.json()["role"] == "admin"
     finally:

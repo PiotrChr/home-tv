@@ -71,6 +71,14 @@ make run
 
 Open `http://localhost:8099`, register the first account, then scan libraries.
 
+Home TV is invite only after the first administrator is created. Administrators
+create single-use links in **Settings → Invitations**, choose an expiry of
+1–30 days, and can revoke pending invitations there. Copy and privately share
+the generated link; Home TV does not send it automatically. Each accepted
+invitation records who created it and which account used it. Expired, revoked,
+and previously used links cannot create accounts. The legacy
+`HOME_TV_OPEN_REGISTRATION` environment variable cannot enable public signups.
+
 The homelab deployment's [storage and mount contract](docs/homelab-storage.md)
 records which host mounts provide the media paths and where local SQLite lives.
 

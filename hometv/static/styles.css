@@ -2214,6 +2214,22 @@ nav {
   background: #211d14;
 }
 
+.social-row.invitation-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.invitation-row small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+#invitation-link-row {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+
 .social-row[role="button"] {
   cursor: pointer;
 }

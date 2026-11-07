@@ -19,7 +19,7 @@ TEMPLATE=${1:-"$REPO_DIR/deploy/nomad/home-tv.nomad.hcl.tpl"}
 : "${HOME_TV_NOMAD_NODE_CLASS_REGEX:=.*}"
 : "${HOME_TV_PORT:=8099}"
 : "${HOME_TV_SECRET_KEY:?Set HOME_TV_SECRET_KEY before rendering the Nomad job.}"
-: "${HOME_TV_OPEN_REGISTRATION:=true}"
+: "${HOME_TV_OPEN_REGISTRATION:=false}"
 : "${HOME_TV_ADMIN_USERS:=}"
 : "${HOME_TV_PROBE_ON_SCAN:=true}"
 : "${HOME_TV_GENERATE_ART:=true}"

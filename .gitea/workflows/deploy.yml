@@ -158,6 +158,7 @@ jobs:
           task.Config.image = process.env.HOME_TV_IMAGE;
           task.Config.force_pull = process.env.HOME_TV_FORCE_PULL === "true";
           task.Env ??= {};
+          task.Env.HOME_TV_OPEN_REGISTRATION = "false";
           const managedSecrets = [
             "HOME_TV_SECRET_KEY",
             "OPENSUBTITLES_API_KEY",

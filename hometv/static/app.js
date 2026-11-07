@@ -1,6 +1,9 @@
 const state = {
   user: null,
   authMode: "login",
+  invitationToken: "",
+  setupRequired: false,
+  invitations: [],
   authResetToken: "",
   view: "dashboard",
   kind: "all",
@@ -1392,6 +1395,15 @@ async function optimizePlaybackSeries(series, options = {}) {
 }
 
 async function boot() {
+  // A fragment keeps the bearer invitation out of HTTP request/access logs.
+  state.invitationToken = new URLSearchParams(window.location.hash.slice(1)).get("invite") || "";
+  try {
+    const config = await api("/api/auth/config");
+    state.setupRequired = config.setup_required === true;
+  } catch (error) {
+    showBootError(error);
+    return;
+  }
   const authParams = new URLSearchParams(window.location.search);
   const resetToken = authParams.get("token") || "";
   if (authParams.get("reset-password") === "1" && resetToken) {
@@ -1681,6 +1693,23 @@ function bindEvents() {
   el("settings-avatar-clear").addEventListener("click", clearAvatar);
   el("settings-save-taste").addEventListener("click", saveMovieTaste);
   el("admin-password-form").addEventListener("submit", resetUserPassword);
+  el("invitation-form").addEventListener("submit", createInvitation);
+  el("invitation-link").addEventListener("click", (event) => event.target.select());
+  el("invitation-list").addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-revoke-invitation]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await api(`/api/admin/invitations/${Number(button.dataset.revokeInvitation)}`, { method: "DELETE" });
+      el("invitation-link-row").classList.add("hidden");
+      el("invitation-link").value = "";
+      await loadInvitations();
+      el("invitation-status").textContent = "Invitation revoked.";
+    } catch (error) {
+      el("invitation-status").textContent = error.message;
+      button.disabled = false;
+    }
+  });
   el("iptv-settings-enabled").addEventListener("change", () => saveIptvConfigField("enabled", el("iptv-settings-enabled").checked));
   el("iptv-settings-proxy").addEventListener("change", () => saveIptvConfigField("proxy_streams", el("iptv-settings-proxy").checked));
   el("iptv-settings-private").addEventListener("change", () => saveIptvConfigField("allow_private_hosts", el("iptv-settings-private").checked));
@@ -1732,15 +1761,19 @@ function bindPlaybackControlClickIsolation() {
 }
 
 function setAuthMode(mode) {
-  state.authMode = mode === "register" ? "register" : "login";
+  const canCreate = Boolean(state.invitationToken || state.setupRequired);
+  state.authMode = mode === "register" && canCreate ? "register" : "login";
   const isRegister = state.authMode === "register";
   state.authResetToken = "";
   el("auth-form").classList.remove("hidden");
   el("forgot-password-form").classList.add("hidden");
   el("reset-password-form").classList.add("hidden");
-  document.querySelector(".auth-mode-switch")?.classList.remove("hidden");
+  document.querySelector(".auth-mode-switch")?.classList.toggle("hidden", !canCreate);
+  el("auth-register-tab").classList.toggle("hidden", !canCreate);
   el("auth-title").textContent = isRegister ? "Create account" : "Sign in";
-  el("auth-subtitle").textContent = isRegister ? "Open registration is enabled." : "Use your Home TV account.";
+  el("auth-subtitle").textContent = isRegister
+    ? state.invitationToken ? "Use your invitation to join Home TV." : "Create the first administrator account."
+    : "Home TV is invite only. Sign in with your account.";
   el("password").autocomplete = isRegister ? "new-password" : "current-password";
   el("auth-email-row").classList.toggle("hidden", !isRegister);
   el("forgot-password-open").classList.toggle("hidden", isRegister);
@@ -1838,7 +1871,10 @@ async function authenticate(mode) {
     username: el("username").value.trim(),
     password: el("password").value,
   };
-  if (mode === "register") payload.email = el("auth-email").value.trim() || null;
+  if (mode === "register") {
+    payload.email = el("auth-email").value.trim() || null;
+    payload.invitation_token = state.invitationToken || null;
+  }
   const validationError = validateAuthPayload(payload);
   if (validationError) {
     el("auth-error").textContent = validationError;
@@ -1849,6 +1885,9 @@ async function authenticate(mode) {
       method: "POST",
       body: JSON.stringify(payload),
     });
+    if (state.invitationToken) window.history.replaceState({}, "", window.location.pathname + window.location.search);
+    state.invitationToken = "";
+    state.setupRequired = false;
     showApp();
     restoreSidebarState();
     applyRouteFromLocation();
@@ -1873,7 +1912,7 @@ function showAuth() {
   document.body.classList.remove("overlay-scroll-lock");
   closeGlobalSearchPanel();
   closeNotificationPanel();
-  setAuthMode("login");
+  setAuthMode(state.invitationToken || state.setupRequired ? "register" : "login");
   el("boot").classList.add("hidden");
   el("auth").classList.remove("hidden");
   el("app").classList.add("hidden");
@@ -4247,17 +4286,19 @@ function profileActivityStatus(item) {
 
 async function loadSettings() {
   return withLoading("Loading settings", async () => {
-    const [settings, tokens, iptvSettings, adminUsers, conversionWorkers] = await Promise.all([
+    const [settings, tokens, iptvSettings, adminUsers, conversionWorkers, invitations] = await Promise.all([
       api("/api/settings"),
       api("/api/tokens"),
       isAdmin() ? api("/api/admin/iptv") : Promise.resolve(null),
       isAdmin() ? api("/api/admin/users") : Promise.resolve({ items: [] }),
       isAdmin() ? api("/api/admin/conversion-workers") : Promise.resolve({ items: [] }),
+      isAdmin() ? api("/api/admin/invitations") : Promise.resolve({ items: [] }),
     ]);
     state.settings = settings;
     state.iptvSettings = iptvSettings;
     state.adminUsers = adminUsers.items || [];
     state.conversionWorkers = conversionWorkers.items || [];
+    state.invitations = invitations.items || [];
     window.localStorage.setItem("home_tv_language", normalizeUiLanguage(settings.language));
     state.apiTokens = tokens.items || [];
     renderSettings();
@@ -4295,6 +4336,7 @@ function renderSettings() {
   if (!isAdmin() && el("api-token-scope")) el("api-token-scope").value = "api";
   renderBrandMark();
   renderAdminPasswordReset();
+  renderInvitations();
   renderConversionWorkers();
   renderIptvAdminSettings();
   renderMetadataCleanup();
@@ -4327,6 +4369,50 @@ function renderConversionWorkers() {
     `;
   }).join("");
   el("conversion-worker-empty").classList.toggle("hidden", workers.length > 0);
+}
+
+function renderInvitations() {
+  if (!isAdmin()) return;
+  el("invitation-list").innerHTML = state.invitations.map((invite) => {
+    const status = invite.used_at ? `Accepted${invite.used_by ? ` by ${invite.used_by}` : ""}`
+      : invite.revoked_at ? "Revoked"
+      : new Date(invite.expires_at).getTime() <= Date.now() ? "Expired" : "Pending";
+    return `<article class="social-row invitation-row">
+      <span><strong>Invite #${Number(invite.id)} · ${escapeHtml(status)}</strong>
+      <small>Created by ${escapeHtml(invite.created_by)} · expires ${escapeHtml(formatDateTime(invite.expires_at))}</small></span>
+      ${status === "Pending" ? `<button type="button" data-revoke-invitation="${Number(invite.id)}">Revoke</button>` : ""}
+    </article>`;
+  }).join("") || '<p class="section-subtitle">No invitations yet.</p>';
+}
+
+async function loadInvitations() {
+  const data = await api("/api/admin/invitations");
+  state.invitations = data.items || [];
+  renderInvitations();
+}
+
+async function createInvitation(event) {
+  event.preventDefault();
+  if (!isAdmin()) return;
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  el("invitation-link-row").classList.add("hidden");
+  el("invitation-link").value = "";
+  try {
+    const invite = await api("/api/admin/invitations", {
+      method: "POST", body: JSON.stringify({ expires_in_days: Number(el("invitation-expiry").value) }),
+    });
+    const url = new URL("/", window.location.origin);
+    url.hash = new URLSearchParams({ invite: invite.token }).toString();
+    el("invitation-link").value = url.href;
+    el("invitation-link-row").classList.remove("hidden");
+    el("invitation-status").textContent = "Copy the link above and share it with your guest.";
+    await loadInvitations();
+  } catch (error) {
+    el("invitation-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderAdminPasswordReset() {

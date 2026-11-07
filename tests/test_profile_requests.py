@@ -78,7 +78,7 @@ def test_movie_requests_can_be_created_and_marked_by_admin() -> None:
         admin = TestClient(app_module.app)
         regular = TestClient(app_module.app)
         assert admin.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
-        assert regular.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "regular", "password": "correct horse battery staple", "invitation_token": admin.post("/api/admin/invitations", json={}).json()["token"]}).status_code == 200
 
         exists = regular.post("/api/movie-requests", json={"title": "The Matrix", "year": "1999"})
         assert exists.status_code == 409
@@ -143,7 +143,7 @@ def test_user_feedback_can_be_triaged_and_handled_by_admin() -> None:
         admin = TestClient(app_module.app)
         regular = TestClient(app_module.app)
         assert admin.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
-        assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple", "invitation_token": admin.post("/api/admin/invitations", json={}).json()["token"]}).status_code == 200
 
         created = regular.post("/api/feedback", json={"message": "The subtitle button does nothing on my phone."})
         assert created.status_code == 200

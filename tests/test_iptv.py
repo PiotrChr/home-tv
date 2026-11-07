@@ -146,7 +146,7 @@ def test_admin_can_configure_iptv_presets_but_regular_users_cannot() -> None:
         assert owner.post("/api/admin/iptv/sources", json={"preset_id": "country-ch"}).status_code == 409
 
         regular = TestClient(app_module.app)
-        assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "viewer", "password": "correct horse battery staple", "invitation_token": owner.post("/api/admin/invitations", json={}).json()["token"]}).status_code == 200
         assert regular.get("/api/admin/iptv").status_code == 403
         status = regular.get("/api/status").json()
         assert status["iptv"] == {"enabled": True, "source_count": 1, "channel_count": 0}

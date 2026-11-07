@@ -41,11 +41,11 @@ def test_friendship_recommendations_and_activity() -> None:
         ).json()
         bob_user = bob.post(
             "/api/auth/register",
-            json={"username": "bob", "password": "correct horse battery staple"},
+            json={"username": "bob", "password": "correct horse battery staple", "invitation_token": alice.post("/api/admin/invitations", json={}).json()["token"]},
         ).json()
         charlie_user = charlie.post(
             "/api/auth/register",
-            json={"username": "charlie", "password": "correct horse battery staple"},
+            json={"username": "charlie", "password": "correct horse battery staple", "invitation_token": alice.post("/api/admin/invitations", json={}).json()["token"]},
         ).json()
 
         bob.put(

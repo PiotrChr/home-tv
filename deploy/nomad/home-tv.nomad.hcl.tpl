@@ -118,7 +118,7 @@ job "${HOME_TV_NOMAD_JOB_NAME}" {
         HOME_TV_HOST                    = "0.0.0.0"
         HOME_TV_PORT                    = "${HOME_TV_PORT}"
         HOME_TV_SECRET_KEY              = "${HOME_TV_SECRET_KEY}"
-        HOME_TV_OPEN_REGISTRATION       = "${HOME_TV_OPEN_REGISTRATION}"
+        HOME_TV_OPEN_REGISTRATION       = "false"
         HOME_TV_ADMIN_USERS             = "${HOME_TV_ADMIN_USERS}"
         HOME_TV_DATA_DIR                = "/data"
         HOME_TV_TRANSCODE_DIR           = "/transcodes"

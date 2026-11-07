@@ -95,7 +95,7 @@ def test_mcp_tools_manage_lists_and_admin_movie_requests() -> None:
         admin = TestClient(app_module.app)
         regular = TestClient(app_module.app)
         assert admin.post("/api/auth/register", json={"username": "owner", "password": "correct horse battery staple"}).status_code == 200
-        assert regular.post("/api/auth/register", json={"username": "requester", "password": "correct horse battery staple"}).status_code == 200
+        assert regular.post("/api/auth/register", json={"username": "requester", "password": "correct horse battery staple", "invitation_token": admin.post("/api/admin/invitations", json={}).json()["token"]}).status_code == 200
         request_id = regular.post("/api/movie-requests", json={"title": "MCP Wanted", "year": "2026"}).json()["request"]["id"]
         token = admin.post("/api/tokens", json={"name": "MCP"}).json()["token"]
         headers = {"Authorization": f"Bearer {token}"}

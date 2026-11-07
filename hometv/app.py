@@ -320,6 +320,14 @@ class Credentials(BaseModel):
     email: str | None = Field(default=None, max_length=254)
 
 
+class RegistrationRequest(Credentials):
+    invitation_token: str | None = Field(default=None, max_length=256)
+
+
+class InvitationRequest(BaseModel):
+    expires_in_days: int = Field(default=7, ge=1, le=30)
+
+
 class EmailAddressRequest(BaseModel):
     email: str | None = Field(default=None, max_length=254)
 
@@ -1253,7 +1261,7 @@ def is_default_user_list(row: sqlite3.Row | dict[str, Any]) -> bool:
     return any(row["name"] == name and row["kind"] == kind for name, kind in DEFAULT_USER_LISTS)
 
 
-def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int) -> None:
+def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int, *, commit: bool = True) -> None:
     now = utcnow()
     for name, kind in DEFAULT_USER_LISTS:
         conn.execute(
@@ -1263,10 +1271,11 @@ def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int) -> None:
             """,
             (user_id, name, kind, now, now),
         )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
-def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
+def ensure_user_settings(conn: sqlite3.Connection, user_id: int, *, commit: bool = True) -> sqlite3.Row:
     now = utcnow()
     conn.execute(
         """
@@ -1276,7 +1285,8 @@ def ensure_user_settings(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
         (user_id, now, now),
     )
     row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
-    conn.commit()
+    if commit:
+        conn.commit()
     return row
 
 
@@ -5048,46 +5058,62 @@ def api_docs() -> RedirectResponse:
     return RedirectResponse(url="/docs")
 
 
+@app.get("/api/auth/config")
+def auth_config(conn: Db) -> dict[str, Any]:
+    return {"invite_only": True, "setup_required": conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None}
+
+
 @app.post("/api/auth/register")
-def register(credentials: Credentials, response: Response, conn: Db) -> dict[str, Any]:
-    count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
-    if not settings.open_registration and count > 0:
-        raise HTTPException(status_code=403, detail="Registration is closed")
+def register(credentials: RegistrationRequest, response: Response, conn: Db) -> dict[str, Any]:
     username = credentials.username.strip()
+    if len(username) < 2:
+        raise HTTPException(status_code=400, detail="Username must be at least 2 characters")
     try:
         email = normalize_email(credentials.email)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    role = "admin" if count == 0 or is_configured_admin(username) else "user"
+    password_hash = hash_password(credentials.password)
     try:
-        cur = conn.execute(
-            "INSERT INTO users (username, password_hash, email, role, created_at) VALUES (?, ?, ?, ?, ?)",
-            (username, hash_password(credentials.password), email, role, utcnow()),
-        )
-        conn.commit()
+        with conn:
+            # Serialize first-account setup and invite redemption across requests.
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+            invitation = None
+            now = utcnow()
+            if count > 0 or credentials.invitation_token:
+                invitation = conn.execute(
+                    """SELECT i.id FROM user_invitations i JOIN users u ON u.id = i.created_by_user_id
+                       WHERE i.token_hash = ? AND i.used_at IS NULL AND i.revoked_at IS NULL
+                         AND i.expires_at > ? AND u.role = 'admin'""",
+                    (hashlib.sha256((credentials.invitation_token or "").encode()).hexdigest(), now),
+                ).fetchone()
+                if not invitation:
+                    raise HTTPException(status_code=403, detail="A valid invitation is required to create an account")
+            role = "admin" if count == 0 or is_configured_admin(username) else "user"
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash, email, role, created_at) VALUES (?, ?, ?, ?, ?)",
+                (username, password_hash, email, role, now),
+            )
+            user_id = int(cur.lastrowid)
+            if invitation:
+                conn.execute(
+                    "UPDATE user_invitations SET used_at = ?, used_by_user_id = ? WHERE id = ?",
+                    (now, user_id, invitation["id"]),
+                )
+            ensure_default_user_lists(conn, user_id, commit=False)
+            ensure_user_settings(conn, user_id, commit=False)
+            if email and settings.mail_enabled:
+                token = issue_action_token(
+                    conn, user_id=user_id, purpose="verify_email", email=email, ttl_minutes=24 * 60,
+                )
+                enqueue_verification_email(
+                    conn, settings, user_id=user_id, username=username, email=email, token=token,
+                )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Username or email already exists") from None
-    ensure_default_user_lists(conn, int(cur.lastrowid))
-    ensure_user_settings(conn, int(cur.lastrowid))
-    if email and settings.mail_enabled:
-        token = issue_action_token(
-            conn,
-            user_id=int(cur.lastrowid),
-            purpose="verify_email",
-            email=email,
-            ttl_minutes=24 * 60,
-        )
-        enqueue_verification_email(
-            conn,
-            settings,
-            user_id=int(cur.lastrowid),
-            username=username,
-            email=email,
-            token=token,
-        )
-        conn.commit()
-    set_session_cookie(response, int(cur.lastrowid), 0)
-    return {"id": cur.lastrowid, "username": username, "role": role}
+    set_session_cookie(response, user_id, 0)
+    return {"id": user_id, "username": username, "role": role}
 
 
 @app.post("/api/auth/login")
@@ -5326,6 +5352,48 @@ def resend_account_verification(user: User, conn: Db) -> dict[str, str]:
     )
     conn.commit()
     return {"status": "sent"}
+
+
+@app.get("/api/admin/invitations")
+def admin_invitations(user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    rows = conn.execute(
+        """SELECT i.id, i.created_at, i.expires_at, i.used_at, i.revoked_at,
+                  u.username AS created_by, accepted.username AS used_by
+             FROM user_invitations i
+             JOIN users u ON u.id = i.created_by_user_id
+             LEFT JOIN users accepted ON accepted.id = i.used_by_user_id
+            ORDER BY i.id DESC LIMIT 100""",
+    ).fetchall()
+    return {"items": rows_to_dicts(rows)}
+
+
+@app.post("/api/admin/invitations", status_code=201)
+def create_invitation(payload: InvitationRequest, user: User, conn: Db) -> dict[str, Any]:
+    require_admin(user)
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(days=payload.expires_in_days)).isoformat()
+    cur = conn.execute(
+        """INSERT INTO user_invitations (token_hash, created_by_user_id, created_at, expires_at)
+           VALUES (?, ?, ?, ?)""",
+        (hashlib.sha256(token.encode()).hexdigest(), int(user["id"]), now.isoformat(), expires_at),
+    )
+    conn.commit()
+    return {"id": cur.lastrowid, "token": token, "expires_at": expires_at}
+
+
+@app.delete("/api/admin/invitations/{invitation_id}")
+def revoke_invitation(invitation_id: int, user: User, conn: Db) -> dict[str, str]:
+    require_admin(user)
+    cur = conn.execute(
+        "UPDATE user_invitations SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+        (utcnow(), invitation_id),
+    )
+    if not cur.rowcount:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    conn.commit()
+    return {"status": "ok"}
 
 
 @app.get("/api/admin/users")
@@ -6692,7 +6760,8 @@ def app_metrics(user: User, conn: Db) -> dict[str, Any]:
         "generated_at": now.isoformat(),
         "app": {
             "database_size_bytes": int(db_size),
-            "open_registration": settings.open_registration,
+            "open_registration": False,
+            "invite_only": True,
             "direct_downloads_enabled": settings.enable_direct_downloads,
             "generate_art": settings.generate_art,
             "tvmaze_enabled": settings.tvmaze_enabled,

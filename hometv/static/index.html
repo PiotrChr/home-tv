@@ -21,9 +21,9 @@
           <h1 id="auth-title">Sign in</h1>
           <p id="auth-subtitle" class="auth-subtitle">Use your Home TV account.</p>
         </div>
-        <div class="auth-mode-switch" role="tablist" aria-label="Authentication mode">
+        <div class="auth-mode-switch hidden" role="tablist" aria-label="Authentication mode">
           <button id="auth-login-tab" type="button" class="active" role="tab" aria-selected="true">Sign in</button>
-          <button id="auth-register-tab" type="button" role="tab" aria-selected="false">Create account</button>
+          <button id="auth-register-tab" class="hidden" type="button" role="tab" aria-selected="false">Create account</button>
         </div>
         <form id="auth-form" novalidate>
           <label>
@@ -425,6 +425,31 @@
               </div>
               <div id="conversion-worker-list" class="social-list"></div>
               <div id="conversion-worker-empty" class="empty compact-empty hidden">No remote workers registered.</div>
+            </section>
+            <section class="dashboard-section settings-panel" data-admin-only="true">
+              <div class="section-heading">
+                <div>
+                  <h3>Invitations</h3>
+                  <p class="section-subtitle">Home TV is invite only. Each link creates one account.</p>
+                </div>
+              </div>
+              <form id="invitation-form" class="admin-password-form">
+                <label>
+                  <span>Link expires after</span>
+                  <select id="invitation-expiry">
+                    <option value="1">1 day</option>
+                    <option value="7" selected>7 days</option>
+                    <option value="30">30 days</option>
+                  </select>
+                </label>
+                <button type="submit"><i data-lucide="user-plus"></i><span>Create invite link</span></button>
+              </form>
+              <label id="invitation-link-row" class="hidden">
+                <span>Copy this link and share it privately. It is shown only once.</span>
+                <input id="invitation-link" type="text" readonly aria-label="Invitation link" />
+              </label>
+              <p id="invitation-status" class="subtitle-search-state" aria-live="polite"></p>
+              <div id="invitation-list" class="social-list"></div>
             </section>
             <section class="dashboard-section settings-panel admin-password-panel" data-admin-only="true">
               <div class="section-heading">

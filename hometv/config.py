@@ -48,7 +48,6 @@ class Settings:
     host: str = os.getenv("HOME_TV_HOST", "0.0.0.0")
     port: int = _int_env("HOME_TV_PORT", 8099)
     secret_key: str = os.getenv("HOME_TV_SECRET_KEY", "dev-insecure-change-me")
-    open_registration: bool = _bool_env("HOME_TV_OPEN_REGISTRATION", True)
     admin_users: str = os.getenv("HOME_TV_ADMIN_USERS", "")
     enable_direct_downloads: bool = _bool_env("HOME_TV_ENABLE_DIRECT_DOWNLOADS", True)
     repair_download_permissions: bool = _bool_env("HOME_TV_REPAIR_DOWNLOAD_PERMISSIONS", False)
