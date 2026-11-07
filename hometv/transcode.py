@@ -740,26 +740,52 @@ class HlsManager:
     def _package_thumbnail(self, media_id: int, root: Path, duration: float) -> None:
         """Generate artwork inside the conversion slot, before atomic publication."""
         destination = root / "thumbnail.jpg"
-        # Decode the completed H.264 rendition with bounded decoder/filter threads.
+        thumbnail_input = root / ".thumbnail-input.mp4"
         seek = duration * 0.5 if duration <= 40 else max(30.0, min(duration * 0.28, duration - 10))
-        command = [
-            "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
-            "-threads", "1", "-filter_threads", "1", "-ss", f"{max(0.0, seek):.3f}",
-            "-i", str(root / "video" / "source" / "index.m3u8"),
-            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn",
-            "-vf", "scale=480:-2", "-threads", "1", "-y", str(destination),
-        ]
         try:
+            # Read only the H.264 fragment containing the desired frame. HLS input
+            # seeking can silently emit no frames on FFmpeg 6; output seeking over
+            # a whole movie would decode its entire prefix. This bounds work to
+            # one segment and supports both older workers and current FFmpeg.
+            video_root = root / "video" / "source"
+            elapsed = 0.0
+            segment_duration = 0.0
+            segment_start = 0.0
+            segment = None
+            for line in (video_root / "index.m3u8").read_text(encoding="utf-8").splitlines():
+                if line.startswith("#EXTINF:"):
+                    segment_duration = float(line.split(":", 1)[1].split(",", 1)[0])
+                elif line and not line.startswith("#"):
+                    segment = video_root / line
+                    segment_start = elapsed
+                    if seek < elapsed + segment_duration:
+                        break
+                    elapsed += segment_duration
+            if segment is None:
+                raise RuntimeError("Video playlist has no thumbnail source segment")
+            with thumbnail_input.open("wb") as output:
+                for source in (video_root / "init.mp4", segment):
+                    with source.open("rb") as fragment:
+                        shutil.copyfileobj(fragment, output)
+            offset = min(max(0.0, seek - segment_start), max(0.0, segment_duration - 0.1))
+            command = [
+                "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                "-threads", "1", "-filter_threads", "1", "-i", str(thumbnail_input),
+                "-ss", f"{offset:.3f}", "-map", "0:v:0", "-frames:v", "1", "-an", "-sn",
+                "-vf", "scale=480:-2", "-threads", "1", "-y", str(destination),
+            ]
             self._run_ffmpeg(media_id, command, root / "logs" / "thumbnail.log", timeout=25)
             if not destination.is_file() or destination.stat().st_size == 0:
                 raise RuntimeError("FFmpeg produced no thumbnail")
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             destination.unlink(missing_ok=True)
             self._raise_if_cancelled(media_id)
             # Missing artwork must not prevent an otherwise valid playback package.
             logging.getLogger(__name__).warning(
                 "Thumbnail generation failed for media %s", media_id, exc_info=True
             )
+        finally:
+            thumbnail_input.unlink(missing_ok=True)
 
     def _hls_output_args(self, output_dir: Path) -> list[str]:
         return [

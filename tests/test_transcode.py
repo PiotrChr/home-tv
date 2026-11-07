@@ -512,6 +512,7 @@ def test_package_builds_shared_video_alternate_audio_master_and_atomic_version(t
     assert all(probe_codecs(playlist) == ["aac"] for playlist in audio_playlists)
     assert probe_codecs(root / "video" / "source" / "index.m3u8") == ["h264"]
     assert manager.validate_package(root)["playlists"] == 4
+    assert not (root / ".thumbnail-input.mp4").exists()
     thumbnail = root / "thumbnail.jpg"
     assert manager.thumbnail_path(7) == thumbnail
     assert probe_codecs(thumbnail) == ["mjpeg"]
