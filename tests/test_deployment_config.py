@@ -1,3 +1,9 @@
+import copy
+import json
+import os
+import shutil
+
+import pytest
 import plistlib
 import subprocess
 from pathlib import Path
@@ -72,46 +78,56 @@ def test_ci_deploys_main_only_and_preserves_infrastructure_job() -> None:
     assert "      - main\n" in push_branches
     assert "      - staging\n" not in push_branches
     assert 'nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME"' in workflow
-    assert 'nomad job run -json "$job_file"' in workflow
+    assert 'nomad job run -check-index "$job_modify_index" -json "$job_file"' in workflow
     assert '${NOMAD_ADDR:=http://192.168.1.119:4646}' in workflow
-    assert "authoritative Nomad job lacks the bulk transcode contract" in workflow
+    assert "scripts/update_nomad_image.cjs" in workflow
     assert "scripts/render_nomad.sh > /tmp/home-tv.nomad.hcl" not in workflow
 
 
-def test_ci_syncs_non_empty_gitea_secrets_into_the_nomad_task() -> None:
+def test_ci_deploy_environment_contains_only_nomad_credential() -> None:
     workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
-
-    for name in (
-        "HOME_TV_SECRET_KEY",
-        "OPENSUBTITLES_API_KEY",
-        "OPENSUBTITLES_USERNAME",
-        "OPENSUBTITLES_PASSWORD",
-        "SUBDL_API_KEY",
-        "OMDB_API_KEY",
-        "TMDB_API_KEY",
-        "TMDB_READ_ACCESS_TOKEN",
-        "AI_API_KEY",
-        "RESEND_API_KEY",
-        "HOME_TV_SMTP_USERNAME",
-        "HOME_TV_SMTP_PASSWORD",
-    ):
-        assert f"{name}: ${{{{ secrets.{name} }}}}" in workflow
-        assert f'"{name}",' in workflow
-    assert "task.Env ??= {};" in workflow
-    assert "if (value) {" in workflow
-    assert "task.Env[name] = value;" in workflow
+    deploy = yaml.safe_load(workflow)["jobs"]["build-and-deploy"]["steps"][-1]
+    assert deploy["env"] == {"NOMAD_TOKEN": "${{ secrets.NOMAD_TOKEN }}"}
+    assert "[skip ci]" in workflow
 
 
-def test_ci_restores_provider_and_worker_variables_into_the_nomad_task() -> None:
-    workflow = (ROOT / ".gitea/workflows/deploy.yml").read_text()
-
-    for name in (
-        "AI_API_URL", "AI_API_MODEL", "HOME_TV_WORKER_PRIORITY_ORDER",
-        "HOME_TV_WORKER_SPEED_WEIGHTS", "HOME_TV_WORKER_THROUGHPUT_LIMITS",
-    ):
-        assert f"{name}: ${{{{ vars.{name} }}}}" in workflow
-        assert f'"{name}",' in workflow
-    assert "const managedVariables = [" in workflow
+@pytest.mark.parametrize("unsafe", [None, "role", "template", "environment", "storage"])
+def test_ci_changes_only_image_and_rejects_unsafe_jobs(tmp_path, unsafe) -> None:
+    paths = ["config/data/home-tv/prod/server"] + [
+        "secret/data/home-tv/prod/" + name
+        for name in ("session", "opensubtitles", "subdl", "omdb", "tmdb", "ai", "mail")
+    ]
+    task = {
+        "Name": "home-tv", "Vault": {"Role": "home-tv-prod", "Env": False, "DisableFile": True},
+        "Env": {"HOME_TV_TRANSCODE_DIR": "/transcodes"},
+        "Config": {"image": "old", "force_pull": False, "network_mode": "host"},
+        "Templates": [{"Envvars": True, "EmbeddedTmpl": "\n".join('{{ with secret "' + p + '" }}' for p in paths)}],
+        "VolumeMounts": [{"Volume": "transcodes", "Destination": "/transcodes"}],
+        "Resources": {"CPU": 1500, "MemoryMB": 4096},
+    }
+    group = {"Name": "home-tv", "Tasks": [task], "Volumes": {"transcodes": {"Source": "home_tv_transcodes"}}}
+    document = {"Job": {"JobModifyIndex": 123, "TaskGroups": [group]}}
+    if unsafe == "role": task["Vault"]["Role"] = "other"
+    if unsafe == "template": task["Templates"] = []
+    if unsafe == "environment": task["Env"]["HOME_TV_SECRET_KEY"] = "legacy-value"
+    if unsafe == "storage": group["Volumes"] = {}
+    original = copy.deepcopy(document)
+    job_file = tmp_path / "job.json"
+    job_file.write_text(json.dumps(document))
+    result = subprocess.run(
+        [shutil.which("node") or str(Path.home() / ".local/bin/node"), str(ROOT / "scripts/update_nomad_image.cjs")],
+        env=dict(os.environ, JOB_FILE=str(job_file), HOME_TV_IMAGE="registry/home-tv:next"),
+        capture_output=True, text=True,
+    )
+    if unsafe:
+        assert result.returncode != 0
+        assert json.loads(job_file.read_text()) == original
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "123"
+        expected = original["Job"]["TaskGroups"][0]["Tasks"][0]["Config"]
+        expected.update(image="registry/home-tv:next", force_pull=True)
+        assert json.loads(job_file.read_text()) == original
 
 
 def test_ci_publishes_a_recoverable_registry_image_before_deploying() -> None:

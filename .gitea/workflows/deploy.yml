@@ -16,6 +16,7 @@ env:
 
 jobs:
   build-and-deploy:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on:
       - self-hosted
       - NAS
@@ -90,23 +91,6 @@ jobs:
       - name: Deploy to Nomad
         shell: bash
         env:
-          HOME_TV_SECRET_KEY: ${{ secrets.HOME_TV_SECRET_KEY }}
-          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
-          OPENSUBTITLES_USERNAME: ${{ secrets.OPENSUBTITLES_USERNAME }}
-          OPENSUBTITLES_PASSWORD: ${{ secrets.OPENSUBTITLES_PASSWORD }}
-          SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
-          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
-          AI_API_URL: ${{ vars.AI_API_URL }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_API_MODEL: ${{ vars.AI_API_MODEL }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          HOME_TV_SMTP_USERNAME: ${{ secrets.HOME_TV_SMTP_USERNAME }}
-          HOME_TV_SMTP_PASSWORD: ${{ secrets.HOME_TV_SMTP_PASSWORD }}
-          HOME_TV_WORKER_PRIORITY_ORDER: ${{ vars.HOME_TV_WORKER_PRIORITY_ORDER }}
-          HOME_TV_WORKER_SPEED_WEIGHTS: ${{ vars.HOME_TV_WORKER_SPEED_WEIGHTS }}
-          HOME_TV_WORKER_THROUGHPUT_LIMITS: ${{ vars.HOME_TV_WORKER_THROUGHPUT_LIMITS }}
           NOMAD_TOKEN: ${{ secrets.NOMAD_TOKEN }}
         run: |
           set -euo pipefail
@@ -127,75 +111,13 @@ jobs:
           export HOME_TV_IMAGE
           export HOME_TV_FORCE_PULL
 
+          umask 077
           job_file="$(mktemp)"
           trap 'rm -f "$job_file"' EXIT
           nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME" > "$job_file"
 
-          JOB_FILE="$job_file" node <<'NODE'
-          const fs = require("node:fs");
-
-          const file = process.env.JOB_FILE;
-          const document = JSON.parse(fs.readFileSync(file, "utf8"));
-          const job = document.Job ?? document;
-          const group = job.TaskGroups?.find((item) => item.Name === "home-tv");
-          const task = group?.Tasks?.find((item) => item.Name === "home-tv");
-          const transcodes = group?.Volumes?.transcodes;
-          const transcodeMount = task?.VolumeMounts?.find(
-            (item) => item.Volume === "transcodes" && item.Destination === "/transcodes"
-          );
-
-          if (!task) {
-            throw new Error("The authoritative Nomad job has no home-tv task");
-          }
-          if (
-            transcodes?.Source !== "home_tv_transcodes" ||
-            !transcodeMount ||
-            task.Env?.HOME_TV_TRANSCODE_DIR !== "/transcodes"
-          ) {
-            throw new Error("Refusing to deploy: authoritative Nomad job lacks the bulk transcode contract");
-          }
-
-          task.Config.image = process.env.HOME_TV_IMAGE;
-          task.Config.force_pull = process.env.HOME_TV_FORCE_PULL === "true";
-          task.Env ??= {};
-          task.Env.HOME_TV_OPEN_REGISTRATION = "false";
-          const managedSecrets = [
-            "HOME_TV_SECRET_KEY",
-            "OPENSUBTITLES_API_KEY",
-            "OPENSUBTITLES_USERNAME",
-            "OPENSUBTITLES_PASSWORD",
-            "SUBDL_API_KEY",
-            "OMDB_API_KEY",
-            "TMDB_API_KEY",
-            "TMDB_READ_ACCESS_TOKEN",
-            "AI_API_KEY",
-            "RESEND_API_KEY",
-            "HOME_TV_SMTP_USERNAME",
-            "HOME_TV_SMTP_PASSWORD",
-          ];
-          const managedVariables = [
-            "AI_API_URL",
-            "AI_API_MODEL",
-            "HOME_TV_WORKER_PRIORITY_ORDER",
-            "HOME_TV_WORKER_SPEED_WEIGHTS",
-            "HOME_TV_WORKER_THROUGHPUT_LIMITS",
-          ];
-          for (const name of managedSecrets) {
-            const value = process.env[name];
-            if (value) {
-              task.Env[name] = value;
-            }
-          }
-          for (const name of managedVariables) {
-            const value = process.env[name];
-            if (value) {
-              task.Env[name] = value;
-            }
-          }
-          fs.writeFileSync(file, JSON.stringify(document));
-          NODE
-
-          nomad job run -json "$job_file"
+          job_modify_index="$(JOB_FILE="$job_file" node scripts/update_nomad_image.cjs)"
+          nomad job run -check-index "$job_modify_index" -json "$job_file"
           target_job_version="$(nomad job inspect -json "$HOME_TV_NOMAD_JOB_NAME" | jq -r '.Version')"
 
           for attempt in $(seq 1 60); do
