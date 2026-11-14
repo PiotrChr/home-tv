@@ -315,7 +315,8 @@ def select_video_encoder(mode: str, *, gpu: int = 0, preset: str = "p4", cq: int
         result = subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=size=128x128:rate=24",
+                # GB10 NVENC rejects the old 128x128 probe as too small.
+                "-f", "lavfi", "-i", "color=size=640x480:rate=24",
                 "-frames:v", "2", "-an", "-c:v", "h264_nvenc",
                 "-gpu", str(gpu), "-preset", preset, "-rc", "vbr",
                 "-cq", str(cq), "-b:v", "0", "-pix_fmt", "yuv420p",
@@ -341,7 +342,7 @@ def select_hardware_decode(mode: str, encoder: str, *, gpu: int = 0) -> str:
         raise ValueError(f"Unknown hardware decode mode: {mode}")
     try:
         encoded = subprocess.run(
-            ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=128x128:rate=24",
+            ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=640x480:rate=24",
              "-frames:v", "2", "-c:v", "h264_nvenc", "-gpu", str(gpu), "-f", "h264", "pipe:1"],
             capture_output=True, timeout=30, check=True,
         )

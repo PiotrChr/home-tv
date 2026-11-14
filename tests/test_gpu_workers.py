@@ -300,6 +300,25 @@ def test_auto_gpu_decode_keeps_supported_frames_on_gpu(tmp_path, monkeypatch, co
     assert command[command.index("-pix_fmt") + 1] == ("cuda" if expected else "yuv420p")
 
 
+@pytest.mark.parametrize("probe", ["encode", "decode"])
+def test_gpu_preflight_supports_encoders_with_larger_minimum_frames(monkeypatch, probe):
+    from hometv.worker import select_hardware_decode
+
+    def run(args, **kwargs):
+        source = args[args.index("-i") + 1]
+        if source.startswith("color=size="):
+            width, height = map(int, source.split("size=", 1)[1].split(":")[0].split("x"))
+            if width < 256 or height < 256:
+                raise subprocess.CalledProcessError(1, args, stderr=b"Frame Dimension less than the minimum supported value")
+        return subprocess.CompletedProcess(args, 0, b"encoded frames", b"")
+
+    monkeypatch.setattr("hometv.worker.subprocess.run", run)
+    if probe == "encode":
+        assert select_video_encoder("nvenc") == "h264_nvenc"
+    else:
+        assert select_hardware_decode("cuda", "h264_nvenc") == "cuda"
+
+
 def test_hardware_decode_preflight_auto_fallback_and_required_failure(monkeypatch):
     from hometv.worker import select_hardware_decode
     def fail(*args, **kwargs):
