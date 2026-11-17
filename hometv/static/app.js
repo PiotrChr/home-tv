@@ -46,6 +46,7 @@ const state = {
   notificationPoll: null,
   searchResults: { local: [], remote: [] },
   searchToken: 0,
+  searchController: null,
   searchActiveIndex: -1,
   sidebarCounts: {},
   settings: null,
@@ -1534,14 +1535,14 @@ function bindEvents() {
   el("search").addEventListener("input", (event) => {
     const query = event.target.value.trim();
     state.query = "";
+    cancelGlobalSearch();
+    state.searchResults = { local: [], remote: [] };
     if (query.length < 2) {
-      state.searchToken += 1;
-      state.searchResults = { local: [], remote: [] };
       closeGlobalSearchPanel();
       return;
     }
     renderGlobalSearchLoading(query);
-    debouncedGlobalSearch(query);
+    debouncedGlobalSearch(query, state.searchToken);
   });
   el("search").addEventListener("focus", () => {
     if (el("search").value.trim().length >= 2) renderGlobalSearchResults();
@@ -2144,21 +2145,43 @@ function renderIptvLoadMore() {
   icons();
 }
 
-async function runGlobalSearch(query) {
-  const token = ++state.searchToken;
-  try {
-    const data = await api(`/api/search?${new URLSearchParams({ q: query, limit: "7" })}`);
-    if (token !== state.searchToken || el("search").value.trim() !== query) return;
-    state.searchResults = {
-      local: data.local || [],
-      remote: data.remote || [],
-    };
-    state.searchActiveIndex = -1;
-    renderGlobalSearchResults();
-  } catch (error) {
-    if (token !== state.searchToken) return;
-    renderGlobalSearchError(error.message);
-  }
+function cancelGlobalSearch() {
+  state.searchToken += 1;
+  state.searchController?.abort();
+  state.searchController = null;
+}
+
+async function runGlobalSearch(query, expectedToken = state.searchToken) {
+  if (expectedToken !== state.searchToken || el("search").value.trim() !== query || query.length < 2) return;
+  cancelGlobalSearch();
+  const token = state.searchToken;
+  const controller = new AbortController();
+  state.searchController = controller;
+  state.searchResults = {
+    local: [], remote: [], localLoading: true, remoteLoading: query.length >= 3,
+    localError: false, remoteError: false,
+  };
+  state.searchActiveIndex = -1;
+  const isCurrent = () => token === state.searchToken && el("search").value.trim() === query;
+  const load = async (scope) => {
+    try {
+      const data = await api(`/api/search?${new URLSearchParams({ q: query, limit: "7", scope })}`, { signal: controller.signal });
+      if (!isCurrent()) return;
+      const activeItem = globalSearchItems()[state.searchActiveIndex];
+      state.searchResults[scope] = data[scope] || [];
+      state.searchActiveIndex = activeItem ? globalSearchItems().indexOf(activeItem) : -1;
+    } catch (error) {
+      if (!isCurrent() || error.name === "AbortError") return;
+      state.searchResults[`${scope}Error`] = true;
+    } finally {
+      if (isCurrent()) {
+        state.searchResults[`${scope}Loading`] = false;
+        renderGlobalSearchResults();
+      }
+    }
+  };
+  await Promise.all([load("local"), ...(query.length >= 3 ? [load("remote")] : [])]);
+  if (state.searchController === controller) state.searchController = null;
 }
 
 function renderGlobalSearchLoading(query) {
@@ -2187,7 +2210,12 @@ function renderGlobalSearchResults() {
   const panel = el("global-search-panel");
   const local = state.searchResults.local || [];
   const remote = state.searchResults.remote || [];
-  if (!local.length && !remote.length) {
+  const status = [];
+  if (state.searchResults.localLoading) status.push("Searching your library...");
+  if (state.searchResults.remoteLoading) status.push("Searching public results...");
+  if (state.searchResults.localError) status.push("Library search unavailable.");
+  if (state.searchResults.remoteError) status.push("Public results unavailable.");
+  if (!local.length && !remote.length && !status.length) {
     panel.classList.remove("hidden");
     el("search").setAttribute("aria-expanded", "true");
     panel.innerHTML = '<div class="search-state">No matches found.</div>';
@@ -2203,6 +2231,7 @@ function renderGlobalSearchResults() {
     groups.push(`<div class="search-divider"><span></span><small>Discover</small><span></span></div>`);
     groups.push(searchGroupMarkup("Public results", remote, offset));
   }
+  for (const message of status) groups.push(`<div class="search-state" role="status">${escapeHtml(message)}</div>`);
   panel.innerHTML = groups.join("");
   updateOverlayScrollLock();
   panel.querySelectorAll("[data-search-index]").forEach((button) => {
@@ -2303,6 +2332,9 @@ function handleGlobalSearchKeydown(event) {
 }
 
 function closeGlobalSearchPanel() {
+  cancelGlobalSearch();
+  state.searchResults.localLoading = false;
+  state.searchResults.remoteLoading = false;
   const panel = el("global-search-panel");
   if (panel) panel.classList.add("hidden");
   if (el("search")) el("search").setAttribute("aria-expanded", "false");

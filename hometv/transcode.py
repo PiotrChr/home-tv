@@ -12,7 +12,8 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from .config import Settings
 HLS_SEGMENT_SECONDS = 4
 HLS_VERSION = 7
 HLS_PACKAGE_FORMAT_VERSION = 3
+HLS_READINESS_CACHE_MAX_ENTRIES = 512
 HLS_VIDEO_CODEC = "h264"
 HLS_AUDIO_CODEC = "aac"
 HLS_SAFE_VIDEO_PIXEL_FORMATS = {"yuv420p", "yuvj420p"}
@@ -41,6 +43,7 @@ FFPROBE_TIMEOUT_SECONDS = 60
 FFPROBE_TIMEOUT_ATTEMPTS = 2
 ProgressCallback = Callable[[str, int, int, float | None, float | None], None]
 FfmpegProgressCallback = Callable[[float], None]
+ReadinessFingerprint = tuple[tuple[Path, tuple[int, ...]], ...]
 
 
 def _number(value: Any) -> float | None:
@@ -172,8 +175,10 @@ class HlsManager:
         self.settings = settings
         self.processes: dict[tuple[int, int, int, str], subprocess.Popen[Any]] = {}
         self._process_lock = threading.Lock()
-        self._media_locks: dict[int, threading.Lock] = {}
+        self._media_locks: dict[int, threading.RLock] = {}
         self._media_locks_lock = threading.Lock()
+        self._ready_packages: OrderedDict[Path, ReadinessFingerprint] = OrderedDict()
+        self._readiness_cache_lock = threading.Lock()
         self._cancelled_media: set[int] = set()
         self._cancelled_media_lock = threading.Lock()
 
@@ -191,9 +196,9 @@ class HlsManager:
             "vod" if vod else "event",
         )
 
-    def _media_lock(self, media_id: int) -> threading.Lock:
+    def _media_lock(self, media_id: int) -> threading.RLock:
         with self._media_locks_lock:
-            return self._media_locks.setdefault(int(media_id), threading.Lock())
+            return self._media_locks.setdefault(int(media_id), threading.RLock())
 
     def _stop_process(self, key: tuple[int, int, int, str], timeout: float = 2.0) -> None:
         with self._process_lock:
@@ -265,21 +270,104 @@ class HlsManager:
         return thumbnail if thumbnail and thumbnail.is_file() else None
 
     def package_ready(self, media_id: int, version: str | None = None) -> bool:
-        root = self.published_root(media_id, version)
-        if not root:
-            return False
+        # Serialize misses for a title, while allowing unrelated titles to validate
+        # concurrently. Packaging also holds this reentrant title lock.
+        with self._media_lock(media_id):
+            root = self.published_root(media_id, version)
+            if not root:
+                return False
+            with self._readiness_cache_lock:
+                cached = self._ready_packages.get(root)
+            try:
+                if cached and self._readiness_fingerprint(path for path, _ in cached) == cached:
+                    with self._readiness_cache_lock:
+                        if root in self._ready_packages:
+                            self._ready_packages.move_to_end(root)
+                    return True
+                self.invalidate_readiness(media_id, version)
+                metadata = json.loads((root / "package.json").read_text(encoding="utf-8"))
+                if not isinstance(metadata, dict):
+                    return False
+                package_format_version = _integer(metadata.get("package_format_version"))
+                if package_format_version and package_format_version > HLS_PACKAGE_FORMAT_VERSION:
+                    return False
+                before = self._readiness_fingerprint(self._readiness_control_files(root))
+                self.validate_package(root, probe_streams=False)
+                after = self._readiness_fingerprint(path for path, _ in before)
+                if before != after:
+                    return False
+                self._cache_readiness(root, after)
+                return True
+            except (OSError, ValueError, RuntimeError):
+                self.invalidate_readiness(media_id, version)
+                return False
+
+    @staticmethod
+    def _readiness_fingerprint(paths: Iterable[Path]) -> ReadinessFingerprint:
+        result = []
+        for path in paths:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                raise RuntimeError("HLS control file is missing or empty")
+            result.append((path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)))
+        return tuple(result)
+
+    def _readiness_control_files(self, root: Path) -> list[Path]:
+        # Only manifests and init segments need checking on cache hits. Media
+        # segments are immutable after publication; a failed asset read evicts
+        # the receipt so the next start checks the complete package again.
+        resolved_root = root.resolve()
+        lexical_root = root.absolute()
+        controls = {lexical_root / "package.json"}
+        pending = [lexical_root / "master.m3u8"]
+        visited: set[Path] = set()
+        while pending:
+            playlist = pending.pop()
+            if playlist in controls:
+                continue
+            controls.add(playlist)
+            resolved_playlist = playlist.resolve()
+            if not resolved_playlist.is_relative_to(resolved_root):
+                raise RuntimeError("HLS playlist escapes its package root")
+            if resolved_playlist in visited:
+                continue
+            visited.add(resolved_playlist)
+            for reference in self._playlist_references(playlist):
+                target = playlist.parent / reference
+                if target.suffix not in {".m3u8", ".mp4"}:
+                    continue
+                target = Path(os.path.normpath(target))
+                if not target.resolve().is_relative_to(resolved_root):
+                    raise RuntimeError("HLS playlist escapes its package root")
+                if target.suffix == ".m3u8":
+                    pending.append(target)
+                elif target.suffix == ".mp4":
+                    controls.add(target)
+        return sorted(controls)
+
+    def _cache_readiness(self, root: Path, fingerprint: ReadinessFingerprint) -> None:
+        with self._readiness_cache_lock:
+            self._ready_packages[root] = fingerprint
+            self._ready_packages.move_to_end(root)
+            while len(self._ready_packages) > HLS_READINESS_CACHE_MAX_ENTRIES:
+                self._ready_packages.popitem(last=False)
+
+    def _remember_published_package(self, media_id: int, version: str) -> None:
+        root = self.version_dir(media_id, version)
         try:
-            metadata = json.loads((root / "package.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        package_format_version = _integer(metadata.get("package_format_version"))
-        if package_format_version and package_format_version > HLS_PACKAGE_FORMAT_VERSION:
-            return False
-        try:
-            self.validate_package(root, probe_streams=False)
-        except RuntimeError:
-            return False
-        return True
+            self._cache_readiness(root, self._readiness_fingerprint(self._readiness_control_files(root)))
+        except (OSError, RuntimeError):
+            self.invalidate_readiness(media_id, version)
+
+    def invalidate_readiness(self, media_id: int, version: str | None = None) -> None:
+        with self._readiness_cache_lock:
+            if version:
+                self._ready_packages.pop(self.version_dir(media_id, version), None)
+            else:
+                media_root = self.media_root(media_id)
+                for root in list(self._ready_packages):
+                    if root.parent == media_root:
+                        self._ready_packages.pop(root, None)
 
     def asset_path(self, media_id: int, version: str, filename: str) -> Path:
         if not re.fullmatch(r"v[0-9a-f]{16}", version):
@@ -1374,6 +1462,7 @@ class HlsManager:
             else:
                 os.replace(staged_root, final_root)
             self._publish_current(media_id, version)
+            self._remember_published_package(media_id, version)
             return validation
 
     def package(
@@ -1401,6 +1490,7 @@ class HlsManager:
             if final_root.exists():
                 self.validate_package(final_root)
                 self._publish_current(media_id, version)
+                self._remember_published_package(media_id, version)
                 return {
                     "status": "ready",
                     "mode": "cached",
@@ -1502,6 +1592,7 @@ class HlsManager:
                 else:
                     os.replace(temporary_root, final_root)
                 self._publish_current(media_id, version)
+                self._remember_published_package(media_id, version)
                 if progress:
                     progress("ready", work_items, work_items, None, None)
                 return {

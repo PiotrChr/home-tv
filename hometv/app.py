@@ -25,7 +25,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import quote
 
 import httpx
@@ -7756,12 +7756,16 @@ async def global_search(
     conn: Db,
     q: str = Query(..., min_length=1, max_length=120),
     limit: int = Query(8, ge=1, le=20),
+    scope: Literal["all", "local", "remote"] = "all",
 ) -> dict[str, Any]:
     query = " ".join(q.strip().split())
     if len(query) < 2:
         return {"query": query, "local": [], "remote": []}
-    local = local_search_results(conn, query, limit)
-    remote = annotate_remote_search_results(conn, int(user["id"]), await remote_search_results(settings, query, limit))
+    local = local_search_results(conn, query, limit) if scope != "remote" else []
+    remote = (
+        annotate_remote_search_results(conn, int(user["id"]), await remote_search_results(settings, query, limit))
+        if scope != "local" else []
+    )
     return {"query": query, "local": local, "remote": remote}
 
 
@@ -9570,6 +9574,7 @@ def _hls_asset_response(media_id: int, version: str, filename: str, conn: sqlite
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not target.is_file():
+        hls.invalidate_readiness(media_id, version)
         raise HTTPException(status_code=404, detail="HLS asset not found")
     if target.suffix == ".m3u8":
         media_type = "application/vnd.apple.mpegurl"
