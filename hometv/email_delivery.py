@@ -225,6 +225,7 @@ class EmailDispatcher:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.stop = threading.Event()
+        self._wake = threading.Event()
         self.thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -235,18 +236,20 @@ class EmailDispatcher:
 
     def close(self) -> None:
         self.stop.set()
+        self._wake.set()
         if self.thread:
             self.thread.join(timeout=5)
 
     def wake(self) -> None:
-        self.stop.wait(0)
+        self._wake.set()
 
     def _run(self) -> None:
         poll = max(1, int(self.settings.mail_poll_seconds))
         while not self.stop.is_set():
+            self._wake.clear()
             try:
                 delivered = deliver_one(self.settings)
             except (OSError, sqlite3.Error, json.JSONDecodeError):
                 delivered = False
-            if not delivered:
-                self.stop.wait(poll)
+            if not delivered and not self.stop.is_set():
+                self._wake.wait(poll)

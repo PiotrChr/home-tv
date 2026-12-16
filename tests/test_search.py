@@ -187,6 +187,22 @@ def test_global_search_returns_local_and_remote_results(monkeypatch) -> None:
         assert "Example Album" in local_titles
         assert body["remote"][0]["title"] == "Example Remote"
         assert body["remote"][0]["requestable"] is True
+
+        def unexpected_remote(*args):
+            raise AssertionError("Local search must never wait for public providers")
+
+        monkeypatch.setattr(app_module, "remote_search_results", unexpected_remote)
+        local_body = client.get("/api/search?q=Example&scope=local&limit=10").json()
+        assert local_body["local"] == body["local"]
+        assert local_body["remote"] == []
+        monkeypatch.setattr(app_module, "remote_search_results", fake_remote_search)
+        monkeypatch.setattr(app_module, "local_search_results", lambda *args: (_ for _ in ()).throw(
+            AssertionError("Public discovery must not repeat the local catalog search")
+        ))
+        remote_body = client.get("/api/search?q=Example&scope=remote&limit=10").json()
+        assert remote_body["local"] == []
+        assert remote_body["remote"] == body["remote"]
+        assert client.get("/api/search?q=Example&scope=invalid").status_code == 422
     finally:
         app_module.app.dependency_overrides.clear()
         conn.close()

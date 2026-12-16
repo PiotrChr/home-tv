@@ -414,12 +414,14 @@ class RemoteConversionWorker:
         nvenc_cq: int = 20,
         nvenc_gpu: int = 0,
         hardware_decode: str = "cpu",
+        staging_root: Path | None = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.worker_id = worker_id
         self.mappings = mappings
         self.publish_root = publish_root.expanduser().resolve()
         self.scratch_root = scratch_root.expanduser().resolve()
+        self.staging_root = staging_root.expanduser().resolve() if staging_root else None
         self.concurrency = max(1, int(concurrency))
         self.ffmpeg_threads = max(1, int(ffmpeg_threads))
         self.video_encoder_mode = video_encoder
@@ -497,6 +499,7 @@ class RemoteConversionWorker:
             "ffmpeg_version": self.ffmpeg_version,
             "ffprobe_version": self.ffprobe_version,
             "draining": draining,
+            "ssd_publication": bool(getattr(self, "staging_root", None)),
         }
 
     def _validate_publication_volume(self) -> None:
@@ -528,6 +531,11 @@ class RemoteConversionWorker:
         if missing:
             raise RuntimeError("Mapped source roots are unavailable: " + ", ".join(missing))
         self._validate_publication_volume()
+        if self.staging_root:
+            expected = info.get("publication_volume_id")
+            if not expected or read_volume_identity(self.staging_root) != expected:
+                raise RuntimeError("SSD publication volume identity differs from server")
+            self.expected_staging_volume_id = expected
         self.scratch_root.mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(self.scratch_root).free
         if free < self.min_free_bytes:
@@ -586,13 +594,17 @@ class RemoteConversionWorker:
             },
         )
 
-    def _upload(self, package_root: Path, staging_id: str) -> Path:
+    def _upload(self, package_root: Path, staging_id: str, *, destination_root: Path | None = None) -> Path:
         if not REMOTE_STAGING_ID.fullmatch(staging_id):
             raise ValueError("Remote staging identifier must be 40 lowercase hexadecimal characters")
         _validate_package_root(package_root)
-        if hasattr(self, "expected_volume_id"):
+        if destination_root is not None:
+            actual = read_volume_identity(destination_root)
+            if not actual or actual != getattr(self, "expected_staging_volume_id", None):
+                raise RuntimeError("SSD publication mount identity changed")
+        if destination_root is None and hasattr(self, "expected_volume_id"):
             self._validate_publication_volume()
-        remote_root = self.publish_root / ".remote-processing"
+        remote_root = (destination_root or self.publish_root) / ".remote-processing"
         remote_root.mkdir(parents=True, exist_ok=True)
         destination = remote_root / staging_id
         temporary = remote_root / f".copying-{staging_id}-{uuid.uuid4().hex}"
@@ -758,12 +770,18 @@ class RemoteConversionWorker:
                         {"stage": "uploading", "detail": "Uploading the complete HLS package.", "percent": 98.0}
                     )
                 self.heartbeat(job, dict(progress))
-                self._upload(package_root, str(job["staging_id"]))
+                use_ssd = job.get("publication_mode") == "ssd"
+                if use_ssd and not self.staging_root:
+                    raise RuntimeError("Server requested SSD handoff without a staging mount")
+                if use_ssd:
+                    self._upload(package_root, str(job["staging_id"]), destination_root=self.staging_root)
+                else:
+                    self._upload(package_root, str(job["staging_id"]))
                 if lease_lost.is_set():
                     raise LeaseLost("Conversion lease was lost while uploading")
                 self.request(
                     "POST",
-                    f"/api/workers/conversions/{media_id}/complete",
+                    f"/api/workers/conversions/{media_id}/{'stage' if use_ssd else 'complete'}",
                     json={
                         "worker_id": self.worker_id,
                         "lease_token": job["lease_token"],
@@ -773,7 +791,7 @@ class RemoteConversionWorker:
                         "plan": canonical_plan,
                     },
                 )
-                print(f"published {media_id} {version} {job.get('title') or ''}", flush=True)
+                print(f"{'staged' if use_ssd else 'published'} {media_id} {version} {job.get('title') or ''}", flush=True)
             finally:
                 heartbeat_stop.set()
                 heartbeat_thread.join(timeout=5)
@@ -845,6 +863,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(os.getenv("HOME_TV_WORKER_SCRATCH_ROOT", tempfile.gettempdir())) / "home-tv-worker",
     )
     parser.add_argument("--concurrency", type=int, default=int(os.getenv("HOME_TV_WORKER_CONCURRENCY", "2")))
+    parser.add_argument("--staging-root", type=Path,
+                        default=Path(os.environ["HOME_TV_WORKER_STAGING_ROOT"]) if os.getenv("HOME_TV_WORKER_STAGING_ROOT") else None)
     parser.add_argument("--video-encoder", choices=("cpu", "nvenc", "auto"),
                         default=os.getenv("HOME_TV_WORKER_VIDEO_ENCODER", "cpu"))
     parser.add_argument("--hardware-decode", choices=("cpu", "cuda", "auto"),
@@ -913,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
         nvenc_cq=args.nvenc_cq,
         nvenc_gpu=args.nvenc_gpu,
         hardware_decode=args.hardware_decode,
+        staging_root=args.staging_root,
     )
     # The client has copied the credential into its private Authorization
     # header. Do not let FFmpeg/FFprobe children inherit the worker token.

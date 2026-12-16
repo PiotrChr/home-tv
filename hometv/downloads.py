@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -98,6 +99,8 @@ def run_download(db_path: Path, settings: Settings, download_id: str) -> None:
             )
             conn.commit()
             downloaded = 0
+            last_reported_bytes = 0
+            last_reported_at = time.monotonic()
             with temp_destination.open("wb") as handle:
                 for chunk in response.iter_bytes(chunk_size=1024 * 1024):
                     if not chunk:
@@ -106,11 +109,21 @@ def run_download(db_path: Path, settings: Settings, download_id: str) -> None:
                     if downloaded > settings.direct_download_limit_bytes:
                         raise ValueError("Download exceeds the configured size limit")
                     handle.write(chunk)
-                    conn.execute(
-                        "UPDATE downloads SET bytes_downloaded = ?, updated_at = ? WHERE id = ?",
-                        (downloaded, utcnow(), download_id),
-                    )
-                    conn.commit()
+                    now_mono = time.monotonic()
+                    if downloaded - last_reported_bytes >= 16 * 1024 * 1024 or now_mono - last_reported_at >= 1.0:
+                        conn.execute(
+                            "UPDATE downloads SET bytes_downloaded = ?, updated_at = ? WHERE id = ?",
+                            (downloaded, utcnow(), download_id),
+                        )
+                        conn.commit()
+                        last_reported_bytes = downloaded
+                        last_reported_at = now_mono
+            if downloaded != last_reported_bytes:
+                conn.execute(
+                    "UPDATE downloads SET bytes_downloaded = ?, updated_at = ? WHERE id = ?",
+                    (downloaded, utcnow(), download_id),
+                )
+                conn.commit()
         temp_destination.replace(destination)
         conn.execute(
             """

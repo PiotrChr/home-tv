@@ -174,6 +174,24 @@ all playlist references and probes the generated streams before atomically
 publishing the version. Existing playback sessions therefore continue using
 their original version during a rebuild.
 
+Successful package validation is cached per immutable version in a bounded,
+in-process cache. Playback checks the package metadata, manifests, and init
+segments for changes instead of walking every media segment again. Publication
+seeds the cache; packages already on disk are validated once when first used
+after a server restart. Changed control files or a missing requested asset
+invalidate the cached result. Full validation still runs before publication.
+
+Header search fetches library matches independently of public discovery, so
+local results appear while providers are still loading. The search API keeps
+its combined response by default; `scope=local` and `scope=remote` select either
+part independently. New queries and dismissed searches cancel pending browser
+requests and ignore late responses.
+
+The homelab's Home TV Caddy route enables Zstandard and gzip compression for
+eligible text responses, including the app shell, JavaScript, CSS, and JSON.
+This is configured in `nas-server/nomad/jobs/caddy.nomad.hcl`; direct access to
+the application port bypasses that proxy configuration.
+
 Processing uses a bounded worker pool so browsing remains responsive. Tune it
 with `HOME_TV_PLAYBACK_CONVERSION_WORKERS` and
 `HOME_TV_PLAYBACK_FFMPEG_THREADS`. `HOME_TV_HLS_X264_PRESET` (default
@@ -251,6 +269,19 @@ claiming work, the worker validates FFmpeg/FFprobe, server protocol, every path
 mapping, scratch free space, TLS, credentials, and the shared publication
 volume identity. Registered workers, versions, capabilities, last contact, and
 active jobs are visible to admins in Settings → Conversion workers.
+
+For the on-demand worker on the development MacBook, managed by Nomad, use:
+
+```bash
+make worker-nomad-up
+make worker-nomad-status
+make worker-nomad-logs
+make worker-nomad-down
+```
+
+The `home-tv-worker-macbook` job provides two CPU conversion slots and defaults
+to zero allocations. The infrastructure setup and operational notes are in
+`nas-server/resources/docs/HomeTVMacBookWorker.md`.
 
 ### NVIDIA GPU workers and scheduling preference
 

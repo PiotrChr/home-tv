@@ -70,3 +70,15 @@ worker-up worker-down worker-restart worker-status worker-logs worker-doctor:
 
 worker-uninstall:
 	@scripts/uninstall_worker_macos.sh
+
+# On-demand native worker scheduled on this MacBook by the home Nomad cluster.
+NAS_SERVER_DIR ?= ../nas-server
+.PHONY: worker-nomad-up worker-nomad-down worker-nomad-status worker-nomad-logs
+worker-nomad-up:
+	@$(MAKE) -C "$(NAS_SERVER_DIR)" run-home-tv-worker-macbook
+worker-nomad-down:
+	@$(MAKE) -C "$(NAS_SERVER_DIR)" stop-home-tv-worker-macbook
+worker-nomad-status:
+	@$(MAKE) -C "$(NAS_SERVER_DIR)" status-home-tv-worker-macbook
+worker-nomad-logs:
+	@$(MAKE) -C "$(NAS_SERVER_DIR)" logs-home-tv-worker-macbook

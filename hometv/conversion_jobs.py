@@ -117,6 +117,10 @@ def requeue_expired_jobs(conn: sqlite3.Connection, *, now: str | None = None) ->
          WHERE status = 'running'
            AND lease_expires_at IS NOT NULL
            AND lease_expires_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM publication_queue p
+                            WHERE p.media_id = playback_conversion_jobs.media_id
+                              AND p.staging_id = playback_conversion_jobs.staging_id
+                              AND p.state IN ('queued', 'publishing'))
          ORDER BY priority, created_at, media_id
         """,
         (selected_now,),
@@ -275,7 +279,9 @@ def _scheduled_job(
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1, online_seconds))).isoformat()
     for row in conn.execute(
         "SELECT worker_id, path_prefixes, concurrency FROM conversion_workers "
-        "WHERE last_seen_at >= ? AND status IN ('idle', 'working')", (cutoff,),
+        "WHERE last_seen_at >= ? AND status IN ('idle', 'working') "
+        "AND NOT EXISTS (SELECT 1 FROM conversion_worker_drains d "
+        "WHERE d.worker_id=conversion_workers.worker_id)", (cutoff,),
     ):
         try:
             prefixes = json.loads(row["path_prefixes"])
@@ -375,6 +381,9 @@ def _claim(
     conn.execute("BEGIN IMMEDIATE")
     try:
         if worker_kind == "remote":
+            if conn.execute("SELECT 1 FROM conversion_worker_drains WHERE worker_id=?", (worker_id,)).fetchone():
+                conn.commit()
+                return None
             capacity = conn.execute(
                 "SELECT concurrency FROM conversion_workers WHERE worker_id = ?", (worker_id,)
             ).fetchone()
@@ -549,7 +558,7 @@ def heartbeat_job(
         """
         UPDATE playback_conversion_jobs
            SET lease_expires_at = ?,
-               progress = ?,
+               progress = CASE WHEN finalizing_at IS NULL THEN ? ELSE progress END,
                updated_at = ?
          WHERE media_id = ?
            AND status = 'running'

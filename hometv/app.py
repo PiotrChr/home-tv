@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import copy
+import gzip
 import hashlib
 import html
 import inspect
@@ -23,9 +24,10 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import quote
 
 import httpx
@@ -47,6 +49,7 @@ from .account_recovery import (
     record_and_check_rate_limit,
 )
 from .config import settings
+from . import publication_queue
 from .conversion_jobs import (
     parse_worker_speed_weights,
     begin_finalization_job,
@@ -206,11 +209,65 @@ MEDIA_CARD_COLUMNS = (
 )
 
 
+MEDIA_FEATURED_COLUMNS = MEDIA_CARD_COLUMNS + (
+    "summary",
+    "tagline",
+    "directors",
+    "studio",
+    "width",
+    "height",
+)
+
+
 def media_card_projection(alias: str | None = None) -> str:
     prefix = f"{alias}." if alias else ""
     return ",\n               ".join(f"{prefix}{column}" for column in MEDIA_CARD_COLUMNS)
 
-app = FastAPI(title="Home TV", version="0.1.0", swagger_ui_parameters={"persistAuthorization": True})
+
+def media_featured_projection(alias: str | None = None) -> str:
+    prefix = f"{alias}." if alias else ""
+    return ",\n               ".join(f"{prefix}{column}" for column in MEDIA_FEATURED_COLUMNS)
+
+
+IPTV_HTTP_CLIENT: httpx.AsyncClient | None = None
+_RESOLVED_DB_PATHS: dict[str, str] = {}
+_RENDERED_INDEX_CACHE: tuple[float, str] | None = None
+
+
+def get_iptv_http_client() -> httpx.AsyncClient:
+    global IPTV_HTTP_CLIENT
+    if IPTV_HTTP_CLIENT is None or IPTV_HTTP_CLIENT.is_closed:
+        IPTV_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=24),
+        )
+    return IPTV_HTTP_CLIENT
+
+
+def wake_email_dispatcher() -> None:
+    if EMAIL_DISPATCHER:
+        EMAIL_DISPATCHER.wake()
+
+
+@asynccontextmanager
+async def app_lifespan(_app: FastAPI):
+    startup()
+    try:
+        yield
+    finally:
+        shutdown()
+        global IPTV_HTTP_CLIENT
+        if IPTV_HTTP_CLIENT is not None and not IPTV_HTTP_CLIENT.is_closed:
+            await IPTV_HTTP_CLIENT.aclose()
+        IPTV_HTTP_CLIENT = None
+
+
+app = FastAPI(
+    title="Home TV",
+    version="0.1.0",
+    lifespan=app_lifespan,
+    swagger_ui_parameters={"persistAuthorization": True},
+)
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 api_bearer = HTTPBearer(auto_error=False)
 
@@ -244,7 +301,12 @@ def database_cache_namespace(conn: sqlite3.Connection) -> str:
     row = next((row for row in conn.execute("PRAGMA database_list") if row[1] == "main"), None)
     path = str(row[2] or "") if row else ""
     if path:
-        return str(Path(path).resolve())
+        resolved = _RESOLVED_DB_PATHS.get(path)
+        if resolved is None:
+            resolved = str(Path(path).resolve())
+            if len(_RESOLVED_DB_PATHS) < 64:
+                _RESOLVED_DB_PATHS[path] = resolved
+        return resolved
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS catalog_cache_namespace (value TEXT NOT NULL)")
     namespace_row = conn.execute("SELECT value FROM catalog_cache_namespace LIMIT 1").fetchone()
     if namespace_row:
@@ -265,6 +327,7 @@ def cached_catalog_value(
     for _attempt in range(2):
         revision = catalog_revision(conn)
         cache_key = (namespace, revision, key)
+        cached = None
         with CATALOG_CACHE_LOCK:
             previous_revision = CATALOG_CACHE_REVISIONS.get(namespace)
             if previous_revision != revision:
@@ -275,13 +338,15 @@ def cached_catalog_value(
             cached = CATALOG_CACHE.get(cache_key)
             if cached is not None:
                 CATALOG_CACHE.move_to_end(cache_key)
-                return revision, copy.deepcopy(cached)
+        if cached is not None:
+            return revision, copy.deepcopy(cached)
 
         value = loader()
         if catalog_revision(conn) != revision:
             continue
+        snapshot = copy.deepcopy(value)
         with CATALOG_CACHE_LOCK:
-            CATALOG_CACHE[cache_key] = copy.deepcopy(value)
+            CATALOG_CACHE[cache_key] = snapshot
             CATALOG_CACHE.move_to_end(cache_key)
             while len(CATALOG_CACHE) > CATALOG_CACHE_MAX_ENTRIES:
                 CATALOG_CACHE.popitem(last=False)
@@ -446,6 +511,7 @@ class WorkerClaimRequest(BaseModel):
     ffprobe_version: str | None = Field(default=None, max_length=300)
     video_encoder: str = Field(default="libx264", pattern="^(libx264|h264_nvenc)$")
     hardware_decode: str = Field(default="cpu", pattern="^(cpu|cuda|auto)$")
+    ssd_publication: bool = False
 
 
 class WorkerRegistrationRequest(WorkerClaimRequest):
@@ -470,6 +536,19 @@ class WorkerCompleteRequest(BaseModel):
     version: str = Field(pattern=r"^v[0-9a-f]{16}$")
     probe: dict[str, Any]
     plan: dict[str, Any]
+
+
+class PublicationReceipt(BaseModel):
+    staging_id: str = Field(pattern=r"^[0-9a-f]{40}$")
+    copy_seconds: float = Field(default=0, ge=0)
+    publish_seconds: float = Field(default=0, ge=0)
+    error: str = Field(default="", max_length=2000)
+    ssd_cleaned: bool = False
+
+
+class WorkerDrainRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    draining: bool
 
 
 class WorkerFailureRequest(BaseModel):
@@ -812,7 +891,6 @@ def playback_conversion_lease_reaper() -> None:
         time.sleep(interval)
 
 
-@app.on_event("startup")
 def startup() -> None:
     global EMAIL_DISPATCHER, TRANSCODE_VOLUME_ID
     init_db(settings)
@@ -861,7 +939,6 @@ def startup() -> None:
     ).start()
 
 
-@app.on_event("shutdown")
 def shutdown() -> None:
     global EMAIL_DISPATCHER
     if EMAIL_DISPATCHER:
@@ -912,6 +989,7 @@ def api_token_user(conn: sqlite3.Connection, token: str) -> dict[str, Any] | Non
         """
         SELECT t.id AS api_token_id,
                t.scope AS token_scope,
+               t.last_used_at AS token_last_used_at,
                u.id,
                u.username,
                u.role,
@@ -928,9 +1006,19 @@ def api_token_user(conn: sqlite3.Connection, token: str) -> dict[str, Any] | Non
     ).fetchone()
     if not row:
         return None
-    conn.execute("UPDATE user_api_tokens SET last_used_at = ? WHERE id = ?", (utcnow(), row["api_token_id"]))
-    conn.commit()
+    should_touch = not row["token_last_used_at"]
+    if not should_touch:
+        try:
+            prev = datetime.fromisoformat(str(row["token_last_used_at"]))
+            if (datetime.now(timezone.utc) - prev).total_seconds() >= 60:
+                should_touch = True
+        except ValueError:
+            should_touch = True
+    if should_touch:
+        conn.execute("UPDATE user_api_tokens SET last_used_at = ? WHERE id = ?", (utcnow(), row["api_token_id"]))
+        conn.commit()
     data = authenticated_user_from_row(row, "api_token", int(row["api_token_id"]))
+    data.pop("token_last_used_at", None)
     promote_configured_admin(conn, data)
     return data
 
@@ -1262,8 +1350,18 @@ def is_default_user_list(row: sqlite3.Row | dict[str, Any]) -> bool:
 
 
 def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int, *, commit: bool = True) -> None:
+    existing = {
+        (row["name"], row["kind"])
+        for row in conn.execute(
+            "SELECT name, kind FROM user_lists WHERE user_id = ? AND kind IN ('watching', 'listening')",
+            (user_id,),
+        ).fetchall()
+    }
+    missing = [(name, kind) for name, kind in DEFAULT_USER_LISTS if (name, kind) not in existing]
+    if not missing:
+        return
     now = utcnow()
-    for name, kind in DEFAULT_USER_LISTS:
+    for name, kind in missing:
         conn.execute(
             """
             INSERT OR IGNORE INTO user_lists (user_id, name, kind, created_at, updated_at)
@@ -1276,6 +1374,9 @@ def ensure_default_user_lists(conn: sqlite3.Connection, user_id: int, *, commit:
 
 
 def ensure_user_settings(conn: sqlite3.Connection, user_id: int, *, commit: bool = True) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+    if row is not None:
+        return row
     now = utcnow()
     conn.execute(
         """
@@ -1336,6 +1437,9 @@ def serialize_settings_for_user(
 
 
 def ensure_iptv_config(conn: sqlite3.Connection) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM iptv_config WHERE id = 1").fetchone()
+    if row is not None:
+        return row
     conn.execute(
         """
         INSERT OR IGNORE INTO iptv_config (
@@ -2070,8 +2174,8 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
     sort_word_prefix = f"% {sort_query}%"
     contains = f"%{folded}%"
     media_rows = conn.execute(
-        """
-        SELECT *
+        f"""
+        SELECT {media_card_projection()}
           FROM media
          WHERE duplicate_of_id IS NULL
            AND (
@@ -2081,7 +2185,7 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
              )
              OR (
                kind != 'tv'
-               AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR genres LIKE ? OR tags LIKE ? OR collections LIKE ?)
+               AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR genres LIKE ? OR tags LIKE ? OR collections LIKE ? OR directors LIKE ? OR actors LIKE ?)
              )
            )
          ORDER BY CASE
@@ -2105,6 +2209,8 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
          LIMIT ?
         """,
         (
+            like,
+            like,
             like,
             like,
             like,
@@ -2142,7 +2248,26 @@ def local_search_results(conn: sqlite3.Connection, query: str, limit: int) -> li
     ]
     series_results = local_series_search_results(conn, query, max(3, limit // 3))
     album_results = local_album_search_results(conn, query, max(3, limit // 3))
-    return (media_results + series_results + album_results)[:limit]
+    if not series_results and not album_results:
+        return media_results[:limit]
+    if len(media_results) + len(series_results) + len(album_results) <= limit:
+        return media_results + series_results + album_results
+    reserved_series = min(len(series_results), max(1, limit // 4))
+    reserved_albums = min(len(album_results), max(1, limit // 4))
+    primary_media = max(1, limit - reserved_series - reserved_albums)
+    combined = (
+        media_results[:primary_media]
+        + series_results[:reserved_series]
+        + album_results[:reserved_albums]
+    )
+    if len(combined) < limit:
+        leftovers = (
+            media_results[primary_media:]
+            + series_results[reserved_series:]
+            + album_results[reserved_albums:]
+        )
+        combined.extend(leftovers[: limit - len(combined)])
+    return combined[:limit]
 
 
 def search_media_title(item: dict[str, Any]) -> str:
@@ -2190,6 +2315,7 @@ def local_series_search_results(conn: sqlite3.Connection, query: str, limit: int
                COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
           FROM media
          WHERE kind = 'tv'
+           AND duplicate_of_id IS NULL
            AND show_title IS NOT NULL
            AND show_title != ''
            AND show_title LIKE ?
@@ -2236,6 +2362,7 @@ def local_album_search_results(conn: sqlite3.Connection, query: str, limit: int)
           FROM albums a
           JOIN media m ON m.album_id = a.id
          WHERE m.kind = 'music'
+           AND m.duplicate_of_id IS NULL
            AND (a.title LIKE ? OR a.artist LIKE ?)
          GROUP BY a.id
          ORDER BY COALESCE(a.artist, ''), a.title
@@ -4902,9 +5029,52 @@ def recommendation_items(conn: sqlite3.Connection, user_id: int) -> dict[str, li
         """,
         (user_id,),
     ).fetchall()
+    all_rows = list(incoming) + list(outgoing)
+    if not all_rows:
+        return {"incoming": [], "outgoing": []}
+    user_ids = sorted({int(row["from_user_id"]) for row in all_rows} | {int(row["to_user_id"]) for row in all_rows})
+    user_placeholders = ", ".join("?" for _ in user_ids)
+    user_rows = conn.execute(
+        f"""
+        SELECT u.id, u.username, u.role, u.created_at, us.avatar_path, us.updated_at AS settings_updated_at
+          FROM users u
+          LEFT JOIN user_settings us ON us.user_id = u.id
+         WHERE u.id IN ({user_placeholders})
+        """,
+        user_ids,
+    ).fetchall()
+    users_by_id = {int(row["id"]): public_user(row) for row in user_rows}
+    media_ids = sorted({int(row["media_id"]) for row in all_rows if row["item_type"] != "series" and row["media_id"]})
+    media_by_id: dict[int, dict[str, Any]] = {}
+    if media_ids:
+        media_placeholders = ", ".join("?" for _ in media_ids)
+        media_rows = conn.execute(
+            f"SELECT {media_card_projection()} FROM media WHERE id IN ({media_placeholders})",
+            media_ids,
+        ).fetchall()
+        for item in media_rows_to_dicts(media_rows):
+            media_by_id[int(item["id"])] = item
+    series_cache: dict[str, dict[str, Any] | None] = {}
+
+    def serialize_batch_row(row: sqlite3.Row) -> dict[str, Any]:
+        data = row_to_dict(row) or {}
+        data["from_user"] = users_by_id.get(int(row["from_user_id"])) or public_user(get_public_user(conn, int(row["from_user_id"])))
+        data["to_user"] = users_by_id.get(int(row["to_user_id"])) or public_user(get_public_user(conn, int(row["to_user_id"])))
+        if row["item_type"] == "series":
+            title = str(row["show_title"] or "")
+            if title not in series_cache:
+                series_cache[title] = series_summary(conn, title)
+            data["series"] = series_cache[title]
+            data["media"] = None
+        else:
+            mid = int(row["media_id"]) if row["media_id"] else 0
+            data["media"] = media_by_id.get(mid)
+            data["series"] = None
+        return data
+
     return {
-        "incoming": [serialize_recommendation(conn, row) for row in incoming],
-        "outgoing": [serialize_recommendation(conn, row) for row in outgoing],
+        "incoming": [serialize_batch_row(row) for row in incoming],
+        "outgoing": [serialize_batch_row(row) for row in outgoing],
     }
 
 
@@ -5011,6 +5181,22 @@ def static_shell_version() -> str:
 STATIC_ASSET_VERSION = static_shell_version()
 
 
+COMPRESSIBLE_CONTENT_TYPES = (
+    "application/json",
+    "application/javascript",
+    "text/javascript",
+    "text/css",
+    "text/html",
+    "text/plain",
+    "text/vtt",
+    "image/svg+xml",
+    "application/vnd.apple.mpegurl",
+)
+
+
+_GZIP_STATIC_CACHE: dict[tuple[str, str], bytes] = {}
+
+
 @app.middleware("http")
 async def cache_versioned_static_assets(request: Request, call_next: Callable[..., Any]) -> Response:
     response = await call_next(request)
@@ -5020,12 +5206,84 @@ async def cache_versioned_static_assets(request: Request, call_next: Callable[..
         and request.query_params.get("v") == STATIC_ASSET_VERSION
     ):
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    accept_encoding = request.headers.get("accept-encoding", "")
+    if (
+        request.method == "GET"
+        and response.status_code == 200
+        and "gzip" in accept_encoding.lower()
+        and "range" not in request.headers
+        and "content-encoding" not in response.headers
+        and "content-range" not in response.headers
+    ):
+        content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type in COMPRESSIBLE_CONTENT_TYPES:
+            raw_len_hdr = response.headers.get("content-length")
+            declared_len = int(raw_len_hdr) if raw_len_hdr and raw_len_hdr.isdigit() else None
+            if declared_len is not None and (declared_len < 1024 or declared_len > 8 * 1024 * 1024):
+                return response
+            etag = response.headers.get("etag") or ""
+            cache_key = (request.url.path, etag) if request.url.path.startswith("/assets/") and etag else None
+            compressed = _GZIP_STATIC_CACHE.get(cache_key) if cache_key else None
+            body_len: int | None = declared_len
+            if compressed is None:
+                body = getattr(response, "body", None)
+                if not isinstance(body, (bytes, bytearray)):
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.body_iterator:
+                        chunk_bytes = chunk if isinstance(chunk, (bytes, bytearray)) else bytes(chunk)
+                        chunks.append(chunk_bytes)
+                        total += len(chunk_bytes)
+                    body = b"".join(chunks)
+                body_len = len(body)
+                if body_len < 1024 or body_len > 8 * 1024 * 1024:
+                    return Response(
+                        content=body,
+                        status_code=response.status_code,
+                        headers=dict(response.headers),
+                        media_type=response.media_type,
+                    )
+                compressed = gzip.compress(body, compresslevel=5)
+                if cache_key and len(compressed) < body_len:
+                    if len(_GZIP_STATIC_CACHE) > 32:
+                        _GZIP_STATIC_CACHE.clear()
+                    _GZIP_STATIC_CACHE[cache_key] = compressed
+            else:
+                # Drain/close wrapped iterator cleanly if cache hit
+                iterator = getattr(response, "body_iterator", None)
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            if body_len is None or len(compressed) < body_len:
+                headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() not in {"content-length", "accept-ranges"}
+                }
+                headers["content-encoding"] = "gzip"
+                headers["content-length"] = str(len(compressed))
+                vary = headers.get("vary") or headers.get("Vary") or ""
+                if "accept-encoding" not in vary.lower():
+                    headers["vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+                return Response(
+                    content=compressed,
+                    status_code=response.status_code,
+                    headers=headers,
+                    media_type=response.media_type,
+                )
     return response
 
 
 def rendered_index_html() -> str:
-    template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    return template.replace("{{ASSET_VERSION}}", STATIC_ASSET_VERSION)
+    global _RENDERED_INDEX_CACHE
+    index_path = STATIC_DIR / "index.html"
+    mtime = index_path.stat().st_mtime
+    if _RENDERED_INDEX_CACHE and _RENDERED_INDEX_CACHE[0] == mtime:
+        return _RENDERED_INDEX_CACHE[1]
+    template = index_path.read_text(encoding="utf-8")
+    rendered = template.replace("{{ASSET_VERSION}}", STATIC_ASSET_VERSION)
+    _RENDERED_INDEX_CACHE = (mtime, rendered)
+    return rendered
 
 
 def set_session_cookie(response: Response, user_id: int, session_version: int = 0) -> None:
@@ -5172,6 +5430,7 @@ def forgot_password(payload: ForgotPasswordRequest, request: Request, conn: Db) 
                 token=token,
             )
     conn.commit()
+    wake_email_dispatcher()
     return {"status": "accepted"}
 
 
@@ -5204,6 +5463,7 @@ def reset_password(payload: PasswordResetRequest, conn: Db) -> dict[str, str]:
             email=str(row["email"]),
         )
     conn.commit()
+    wake_email_dispatcher()
     return {"status": "ok"}
 
 
@@ -5319,6 +5579,7 @@ def update_account_email(payload: EmailAddressRequest, user: User, conn: Db) -> 
             token=token,
         )
     conn.commit()
+    wake_email_dispatcher()
     return serialize_settings_for_user(conn, user_id)
 
 
@@ -5351,6 +5612,7 @@ def resend_account_verification(user: User, conn: Db) -> dict[str, str]:
         token=token,
     )
     conn.commit()
+    wake_email_dispatcher()
     return {"status": "sent"}
 
 
@@ -5454,13 +5716,17 @@ def cached_iptv_channel_count(conn: sqlite3.Connection) -> int:
 
 
 def set_cached_iptv_channel_count(conn: sqlite3.Connection, count: int) -> None:
+    normalized = max(0, int(count))
+    existing = conn.execute("SELECT value FROM app_state WHERE key = 'iptv_channel_count'").fetchone()
+    if existing is not None and int(existing["value"]) == normalized:
+        return
     conn.execute(
         """
         INSERT INTO app_state (key, value, updated_at)
         VALUES ('iptv_channel_count', ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
-        (max(0, int(count)), utcnow()),
+        (normalized, utcnow()),
     )
     conn.commit()
 
@@ -5728,7 +5994,7 @@ async def iptv_proxy_response(url: str, allow_private_hosts: bool, request: Requ
     headers = {"User-Agent": IPTV_USER_AGENT, "Accept": "*/*"}
     if request.headers.get("range"):
         headers["Range"] = request.headers["range"]
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=15.0, pool=10.0))
+    client = get_iptv_http_client()
     try:
         upstream = await open_remote(
             client,
@@ -5737,13 +6003,11 @@ async def iptv_proxy_response(url: str, allow_private_hosts: bool, request: Requ
             headers=headers,
         )
     except (IptvError, httpx.HTTPError, OSError) as exc:
-        await client.aclose()
         detail = str(exc) if isinstance(exc, IptvError) else "Could not connect to the IPTV stream"
         raise HTTPException(status_code=502, detail=detail) from exc
     if upstream.status_code >= 400:
         status_code = upstream.status_code
         await upstream.aclose()
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"IPTV stream returned HTTP {status_code}")
     if is_hls_response(upstream):
         try:
@@ -5757,7 +6021,6 @@ async def iptv_proxy_response(url: str, allow_private_hosts: bool, request: Requ
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         finally:
             await upstream.aclose()
-            await client.aclose()
         return Response(
             content=manifest,
             media_type="application/vnd.apple.mpegurl",
@@ -5766,7 +6029,6 @@ async def iptv_proxy_response(url: str, allow_private_hosts: bool, request: Requ
 
     async def close_upstream() -> None:
         await upstream.aclose()
-        await client.aclose()
 
     response_headers: dict[str, str] = {"Cache-Control": "no-store"}
     for header in ("content-length", "content-range", "accept-ranges"):
@@ -5887,13 +6149,25 @@ def delete_avatar(user: User, conn: Db) -> dict[str, Any]:
 
 
 @app.get("/api/users/{target_user_id}/avatar")
-def user_avatar(target_user_id: int, user: User, conn: Db) -> Response:
+def user_avatar(target_user_id: int, request: Request, user: User, conn: Db) -> Response:
     get_public_user(conn, target_user_id)
-    row = ensure_user_settings(conn, target_user_id)
-    path = avatar_file_path(row["avatar_path"])
+    row = conn.execute(
+        "SELECT avatar_path, updated_at FROM user_settings WHERE user_id = ?",
+        (target_user_id,),
+    ).fetchone()
+    path = avatar_file_path(row["avatar_path"]) if row else None
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail="Avatar not found")
-    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+    cache_control = (
+        "private, max-age=31536000, immutable"
+        if request.query_params.get("v")
+        else "private, max-age=3600, stale-while-revalidate=86400"
+    )
+    return FileResponse(
+        path,
+        media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        headers={"Cache-Control": cache_control},
+    )
 
 
 @app.get("/api/notifications")
@@ -6295,44 +6569,62 @@ def status(user: User, conn: Db) -> dict[str, Any]:
 @app.get("/api/sidebar")
 def sidebar_counts(user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
-    kind_rows = conn.execute(
-        "SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
-    ).fetchall()
-    series_count = conn.execute(
-        """
-        SELECT COUNT(DISTINCT show_title) AS count
-          FROM media
-         WHERE kind = 'tv'
-           AND show_title IS NOT NULL
-           AND show_title != ''
-           AND duplicate_of_id IS NULL
-        """
-    ).fetchone()["count"]
-    list_count = conn.execute("SELECT COUNT(*) AS count FROM user_lists WHERE user_id = ?", (user_id,)).fetchone()["count"]
-    people_count = conn.execute("SELECT COUNT(*) AS count FROM users WHERE id != ?", (user_id,)).fetchone()["count"]
-    import_count = conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"]
-    movie_request_count = conn.execute(
-        "SELECT COUNT(*) AS count FROM movie_requests WHERE status = 'pending'"
-    ).fetchone()["count"]
-    feedback_count = conn.execute(
-        "SELECT COUNT(*) AS count FROM user_feedback WHERE status != 'handled'"
-    ).fetchone()["count"]
-    media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
-    movie_like_count = media_counts.get("movie", 0) + media_counts.get("video", 0)
-    catalog_total = sum(media_counts.values())
-    return {
-        "counts": {
+    is_admin_user = user.get("role") == "admin"
+
+    def load_catalog_sidebar() -> dict[str, int]:
+        kind_rows = conn.execute(
+            "SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+        ).fetchall()
+        series_count = conn.execute(
+            """
+            SELECT COUNT(DISTINCT show_title) AS count
+              FROM media
+             WHERE kind = 'tv'
+               AND show_title IS NOT NULL
+               AND show_title != ''
+               AND duplicate_of_id IS NULL
+            """
+        ).fetchone()["count"]
+        media_counts = {row["kind"]: int(row["count"]) for row in kind_rows}
+        movie_like_count = media_counts.get("movie", 0) + media_counts.get("video", 0)
+        catalog_total = sum(media_counts.values())
+        return {
             "dashboard": catalog_total,
             "movies": movie_like_count,
             "series": int(series_count or 0),
-            "iptv": cached_iptv_channel_count(conn) if ensure_iptv_config(conn)["enabled"] else 0,
             "music": media_counts.get("music", 0),
             "catalog": catalog_total,
+        }
+
+    _, catalog_counts = cached_catalog_value(conn, ("sidebar",), load_catalog_sidebar)
+    list_count = conn.execute("SELECT COUNT(*) AS count FROM user_lists WHERE user_id = ?", (user_id,)).fetchone()["count"]
+    people_count = conn.execute("SELECT COUNT(*) AS count FROM users WHERE id != ?", (user_id,)).fetchone()["count"]
+    import_count = conn.execute("SELECT COUNT(*) AS count FROM downloads").fetchone()["count"] if is_admin_user else 0
+    movie_request_count = (
+        conn.execute("SELECT COUNT(*) AS count FROM movie_requests WHERE status = 'pending'").fetchone()["count"]
+        if is_admin_user
+        else 0
+    )
+    feedback_count = (
+        conn.execute("SELECT COUNT(*) AS count FROM user_feedback WHERE status != 'handled'").fetchone()["count"]
+        if is_admin_user
+        else 0
+    )
+    iptv_row = conn.execute("SELECT enabled FROM iptv_config WHERE id = 1").fetchone()
+    iptv_count = cached_iptv_channel_count(conn) if iptv_row and iptv_row["enabled"] else 0
+    return {
+        "counts": {
+            "dashboard": catalog_counts["dashboard"],
+            "movies": catalog_counts["movies"],
+            "series": catalog_counts["series"],
+            "iptv": iptv_count,
+            "music": catalog_counts["music"],
+            "catalog": catalog_counts["catalog"],
             "lists": int(list_count or 0),
             "people": int(people_count or 0),
             "downloads": int(import_count or 0),
-            "feedback": int(feedback_count or 0) if user.get("role") == "admin" else 0,
-            "movie_requests": int(movie_request_count or 0) if user.get("role") == "admin" else 0,
+            "feedback": int(feedback_count or 0),
+            "movie_requests": int(movie_request_count or 0),
             "notifications": notification_unread_count(conn, user_id),
         }
     }
@@ -6855,7 +7147,7 @@ def run_library_scan(
     conn.execute("ANALYZE")
     conn.commit()
     if progress:
-        progress("complete", "Scan complete", None, None)
+        progress("cataloged", "Catalog scan complete; preparing publication", None, None)
     return result
 
 
@@ -7451,6 +7743,15 @@ def scan_job_status(job_id: str, user: User) -> dict[str, Any]:
     return job
 
 
+@app.get("/api/libraries/scan")
+def current_scan_status(user: User) -> dict[str, Any]:
+    """Allow refreshed pages and other clients to reconnect to a running scan."""
+    with SCAN_JOB_LOCK:
+        active = active_scan_job_locked()
+        latest = max(SCAN_JOBS.values(), key=lambda job: str(job.get("created_at") or ""), default=None)
+        return {"active_job": active, "latest_job": dict(latest) if latest else None}
+
+
 def metadata_cleanup_job_update(job_id: str, **updates: Any) -> None:
     with METADATA_CLEANUP_JOB_LOCK:
         job = METADATA_CLEANUP_JOBS.get(job_id)
@@ -7756,12 +8057,16 @@ async def global_search(
     conn: Db,
     q: str = Query(..., min_length=1, max_length=120),
     limit: int = Query(8, ge=1, le=20),
+    scope: Literal["all", "local", "remote"] = "all",
 ) -> dict[str, Any]:
     query = " ".join(q.strip().split())
     if len(query) < 2:
         return {"query": query, "local": [], "remote": []}
-    local = local_search_results(conn, query, limit)
-    remote = annotate_remote_search_results(conn, int(user["id"]), await remote_search_results(settings, query, limit))
+    local = local_search_results(conn, query, limit) if scope != "remote" else []
+    remote = (
+        annotate_remote_search_results(conn, int(user["id"]), await remote_search_results(settings, query, limit))
+        if scope != "local" else []
+    )
     return {"query": query, "local": local, "remote": remote}
 
 
@@ -8088,6 +8393,78 @@ def current_playback(conn: sqlite3.Connection, user_id: int) -> dict[str, Any] |
     return apply_user_media_state(item, states.get(int(item["id"])))
 
 
+def _enrich_progress_metrics(item: dict[str, Any]) -> dict[str, Any]:
+    position = float(item.get("progress_seconds") or 0)
+    duration = float(item.get("progress_duration_seconds") or item.get("duration_seconds") or 0)
+    if duration > 0 and position > 0:
+        remaining = max(0.0, duration - position)
+        percent = max(0.0, min(100.0, (position / duration) * 100.0))
+        item["remaining_seconds"] = round(remaining, 1)
+        item["progress_percent"] = round(percent, 1)
+    else:
+        item["remaining_seconds"] = None
+        item["progress_percent"] = 0.0
+    return item
+
+
+def _up_next_tv_episodes(
+    conn: sqlite3.Connection,
+    user_id: int,
+    exclude_shows: set[str],
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    completed_shows = conn.execute(
+        """
+        SELECT m.show_title,
+               MAX(p.last_watched_at) AS last_watched_at
+          FROM user_media_progress p
+          JOIN media m ON m.id = p.media_id
+         WHERE p.user_id = ?
+           AND p.completed = 1
+           AND m.kind = 'tv'
+           AND m.duplicate_of_id IS NULL
+           AND m.show_title IS NOT NULL
+           AND m.show_title != ''
+         GROUP BY m.show_title
+         ORDER BY last_watched_at DESC
+         LIMIT 12
+        """,
+        (user_id,),
+    ).fetchall()
+    up_next: list[dict[str, Any]] = []
+    for show_row in completed_shows:
+        show_title = str(show_row["show_title"] or "")
+        if not show_title or show_title in exclude_shows:
+            continue
+        next_ep = conn.execute(
+            f"""
+            SELECT {media_card_projection("m")}
+              FROM media m
+              LEFT JOIN user_media_progress p
+                ON p.media_id = m.id AND p.user_id = ?
+             WHERE m.kind = 'tv'
+               AND m.duplicate_of_id IS NULL
+               AND m.show_title = ?
+               AND COALESCE(p.completed, 0) = 0
+             ORDER BY CASE WHEN COALESCE(m.season_number, 0) = 0 THEN 1 ELSE 0 END,
+                      COALESCE(m.season_number, 0) ASC,
+                      COALESCE(m.episode_number, 0) ASC,
+                      m.sort_title COLLATE NOCASE ASC,
+                      m.id ASC
+             LIMIT 1
+            """,
+            (user_id, show_title),
+        ).fetchone()
+        if next_ep:
+            ep_dict = media_item_to_dict(next_ep) or {}
+            ep_dict["up_next"] = True
+            ep_dict["last_watched_at"] = show_row["last_watched_at"]
+            up_next.append(ep_dict)
+            if len(up_next) >= limit:
+                break
+    return up_next
+
+
 @app.get("/api/dashboard")
 def dashboard(user: User, conn: Db) -> dict[str, Any]:
     user_id = int(user["id"])
@@ -8134,6 +8511,7 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         """,
         (user_id,),
     ).fetchall()
+
     def load_dashboard_catalog() -> dict[str, Any]:
         new_movie_rows = conn.execute(
             f"""
@@ -8146,18 +8524,93 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
             """,
             (cutoff,),
         ).fetchall()
-        stat_rows = conn.execute(
-            "SELECT kind, COUNT(*) AS count FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+        recent_movie_rows = conn.execute(
+            f"""
+            SELECT {media_card_projection()}
+              FROM media
+             WHERE kind IN ('movie', 'video')
+               AND duplicate_of_id IS NULL
+             ORDER BY added_at DESC, id DESC
+             LIMIT 14
+            """
         ).fetchall()
-        media_stats = {row["kind"]: row["count"] for row in stat_rows}
-        media_stats["movie"] = int(media_stats.get("movie") or 0) + int(media_stats.get("video") or 0)
-        size_rows = conn.execute(
-            "SELECT kind, COALESCE(SUM(size_bytes), 0) AS size_bytes FROM media WHERE duplicate_of_id IS NULL GROUP BY kind"
+        featured_movie_rows = conn.execute(
+            f"""
+            SELECT {media_featured_projection()}
+              FROM media
+             WHERE kind IN ('movie', 'video')
+               AND duplicate_of_id IS NULL
+             ORDER BY CASE WHEN art_path IS NOT NULL THEN 0 ELSE 1 END,
+                      CASE WHEN summary IS NOT NULL AND summary != '' THEN 0 ELSE 1 END,
+                      COALESCE(rating, audience_rating, 0) DESC,
+                      added_at DESC,
+                      id DESC
+             LIMIT 6
+            """
         ).fetchall()
-        storage_stats = {row["kind"]: int(row["size_bytes"] or 0) for row in size_rows}
-        storage_stats["movie"] = int(storage_stats.get("movie") or 0) + int(storage_stats.get("video") or 0)
+        featured_series_rows = conn.execute(
+            """
+            SELECT show_title,
+                   COUNT(*) AS episode_count,
+                   COUNT(DISTINCT COALESCE(season_number, 0)) AS season_count,
+                   MIN(year) AS first_year,
+                   MAX(year) AS last_year,
+                   AVG(COALESCE(audience_rating, rating)) AS avg_rating,
+                   MAX(added_at) AS latest_added_at,
+                   COALESCE(MIN(CASE WHEN art_path IS NOT NULL THEN id END), MIN(id)) AS art_media_id
+              FROM media
+             WHERE kind = 'tv'
+               AND duplicate_of_id IS NULL
+               AND show_title IS NOT NULL
+               AND show_title != ''
+             GROUP BY show_title
+             ORDER BY latest_added_at DESC, show_title COLLATE NOCASE ASC
+             LIMIT 10
+            """
+        ).fetchall()
+        recent_album_rows = conn.execute(
+            """
+            SELECT a.id,
+                   a.artist,
+                   a.title AS album,
+                   a.folder_key,
+                   COUNT(m.id) AS track_count,
+                   COALESCE(a.year, MIN(m.year)) AS year,
+                   a.folder_title,
+                   COALESCE(a.art_media_id, MIN(CASE WHEN m.art_path IS NOT NULL THEN m.id END), MIN(m.id)) AS art_media_id,
+                   MAX(m.added_at) AS latest_added_at
+              FROM albums a
+              JOIN media m ON m.album_id = a.id
+             WHERE m.kind = 'music'
+               AND m.duplicate_of_id IS NULL
+             GROUP BY a.id
+             ORDER BY latest_added_at DESC, a.id DESC
+             LIMIT 8
+            """
+        ).fetchall()
+        kind_stat_rows = conn.execute(
+            """
+            SELECT kind,
+                   COUNT(*) AS count,
+                   COALESCE(SUM(size_bytes), 0) AS size_bytes
+              FROM media
+             WHERE duplicate_of_id IS NULL
+             GROUP BY kind
+            """
+        ).fetchall()
+        media_stats: dict[str, int] = {}
+        storage_stats: dict[str, int] = {}
+        for row in kind_stat_rows:
+            media_stats[row["kind"]] = int(row["count"] or 0)
+            storage_stats[row["kind"]] = int(row["size_bytes"] or 0)
+        media_stats["movie"] = media_stats.get("movie", 0) + media_stats.get("video", 0)
+        storage_stats["movie"] = storage_stats.get("movie", 0) + storage_stats.get("video", 0)
         return {
             "new_movies": media_rows_to_dicts(new_movie_rows),
+            "recently_added": media_rows_to_dicts(recent_movie_rows),
+            "featured_catalog": media_rows_to_dicts(featured_movie_rows),
+            "featured_series": rows_to_dicts(featured_series_rows),
+            "recent_albums": rows_to_dicts(recent_album_rows),
             "media_stats": media_stats,
             "storage_stats": storage_stats,
         }
@@ -8167,22 +8620,89 @@ def dashboard(user: User, conn: Db) -> dict[str, Any]:
         "SELECT COUNT(*) AS count FROM user_media_progress WHERE user_id = ? AND completed = 1",
         (user_id,),
     ).fetchone()["count"]
-    continue_items = annotate_media_items_with_user_state(conn, user_id, media_rows_to_dicts(continue_rows))
-    recent_items = annotate_media_items_with_user_state(conn, user_id, media_rows_to_dicts(recent_rows))
-    new_movie_items = annotate_media_items_with_user_state(conn, user_id, catalog_data["new_movies"])
+    continue_items = [_enrich_progress_metrics(item) for item in media_rows_to_dicts(continue_rows)]
+    recent_items = [_enrich_progress_metrics(item) for item in media_rows_to_dicts(recent_rows)]
+    new_movie_items = list(catalog_data["new_movies"])
+    recently_added_items = list(catalog_data["recently_added"])
+    featured_catalog = list(catalog_data["featured_catalog"])
+
+    in_progress_shows = {
+        str(item.get("show_title") or "")
+        for item in continue_items
+        if item.get("kind") == "tv" and item.get("show_title")
+    }
+    up_next_items = _up_next_tv_episodes(conn, user_id, in_progress_shows, limit=6)
+
+    # Batch user-state lookup across all dashboard media lists in a single query.
+    all_dashboard_items = continue_items + recent_items + new_movie_items + recently_added_items + featured_catalog + up_next_items
+    all_media_ids = [int(item["id"]) for item in all_dashboard_items if item.get("id")]
+    if all_media_ids:
+        states = media_state_rows(conn, user_id, all_media_ids)
+        for item in all_dashboard_items:
+            mid = item.get("id")
+            if mid:
+                apply_user_media_state(item, states.get(int(mid)))
+                if item in continue_items or item in recent_items:
+                    _enrich_progress_metrics(item)
+
+    # Build cinematic Hero featured carousel: prioritize active/in-progress video items, then curated catalog picks.
+    featured_items: list[dict[str, Any]] = []
+    seen_hero_ids: set[int] = set()
+    hero_video_candidates = [
+        item for item in ([now_playing] if now_playing else []) + continue_items
+        if item and item.get("id") and item.get("kind") != "music"
+    ]
+    hero_ids_needing_detail = [int(item["id"]) for item in hero_video_candidates[:2] if int(item["id"]) not in seen_hero_ids]
+    hero_details_by_id: dict[int, dict[str, Any]] = {}
+    if hero_ids_needing_detail:
+        placeholders = ", ".join("?" for _ in hero_ids_needing_detail)
+        detail_rows = conn.execute(
+            f"SELECT {media_featured_projection()} FROM media WHERE id IN ({placeholders})",
+            hero_ids_needing_detail,
+        ).fetchall()
+        for detail in media_rows_to_dicts(detail_rows):
+            hero_details_by_id[int(detail["id"])] = detail
+    for candidate in hero_video_candidates[:2]:
+        mid = int(candidate["id"])
+        if mid in seen_hero_ids:
+            continue
+        seen_hero_ids.add(mid)
+        enriched = {**(hero_details_by_id.get(mid) or {}), **candidate}
+        _enrich_progress_metrics(enriched)
+        enriched["hero_reason"] = "continue"
+        featured_items.append(enriched)
+    for pick in featured_catalog:
+        mid = int(pick["id"])
+        if mid in seen_hero_ids:
+            continue
+        seen_hero_ids.add(mid)
+        enriched = dict(pick)
+        enriched["hero_reason"] = "featured"
+        featured_items.append(enriched)
+        if len(featured_items) >= 5:
+            break
+
+    continue_listening = [item for item in recent_items if item.get("kind") == "music"][:4]
     return {
         "stats": {
             "media": catalog_data["media_stats"],
             "storage": catalog_data["storage_stats"],
             "completed": completed,
         },
+        "featured": featured_items,
         "continue_watching": continue_items,
+        "up_next": up_next_items,
+        "continue_listening": continue_listening,
         "recently_watched": recent_items,
         "new_movies": new_movie_items,
+        "recently_added": recently_added_items,
+        "featured_series": catalog_data["featured_series"],
+        "recent_albums": catalog_data["recent_albums"],
         "lists": user_lists_with_items(conn, user_id),
         "now_playing": now_playing,
         "resume_items": recent_items,
         "current_playback": now_playing,
+        "ai_enabled": settings.ai_enabled,
         "catalog_revision": revision,
     }
 
@@ -8454,7 +8974,7 @@ def list_albums(
     offset: int = Query(0, ge=0),
     sort: str = Query("artist_asc"),
 ) -> dict[str, Any]:
-    clauses = ["m.kind = 'music'"]
+    clauses = ["m.kind = 'music'", "m.duplicate_of_id IS NULL"]
     params: list[Any] = []
     if q:
         clauses.append("(a.title LIKE ? OR a.artist LIKE ?)")
@@ -8528,6 +9048,7 @@ def get_album(
                 SELECT *
                   FROM media
                  WHERE kind = 'music'
+                   AND duplicate_of_id IS NULL
                    AND album_id = ?
                  ORDER BY sort_title, title
                 """,
@@ -8544,6 +9065,7 @@ def get_album(
             raise HTTPException(status_code=422, detail="album_id or artist and album are required")
         clauses = [
             "kind = 'music'",
+            "duplicate_of_id IS NULL",
             "album = ?",
             "(artist = ? OR (artist IS NULL AND ? = ''))",
         ]
@@ -8563,12 +9085,24 @@ def get_album(
     if not rows:
         raise HTTPException(status_code=404, detail="Album not found")
     tracks = sorted(media_rows_to_dicts(rows), key=music_track_order)
+    tracks = annotate_media_items_with_user_state(conn, int(user["id"]), tracks)
     for track in tracks:
         track["disc_number"] = music_disc_number_from_path(track.get("path"))
+        track.pop("media_probe", None)
+        track.pop("processing_plan", None)
     album_data = row_to_dict(album_row) if album_row else None
     art_media_id = (album_data or {}).get("art_media_id") or next((track["id"] for track in tracks if track.get("art_path")), tracks[0]["id"])
     year = next((track.get("year") for track in tracks if track.get("year")), None)
     disc_numbers = {track.get("disc_number") for track in tracks if track.get("disc_number")}
+    total_duration_seconds = round(sum(float(track.get("duration_seconds") or 0) for track in tracks), 1)
+    genre_seen: set[str] = set()
+    album_genres: list[str] = []
+    for track in tracks:
+        for genre in track.get("genres") or []:
+            key = str(genre).strip().lower()
+            if key and key not in genre_seen:
+                genre_seen.add(key)
+                album_genres.append(str(genre).strip())
     display_album = str((album_data or {}).get("title") or album or tracks[0].get("album") or "")
     display_artist = str((album_data or {}).get("artist") or tracks[0].get("artist") or artist or "")
     return {
@@ -8581,6 +9115,8 @@ def get_album(
         or next((track.get("parent_title") for track in tracks if track.get("parent_title") and track.get("parent_title") != display_album), None),
         "disc_count": len(disc_numbers) or 1,
         "track_count": len(tracks),
+        "total_duration_seconds": total_duration_seconds,
+        "genres": album_genres[:4],
         "art_media_id": art_media_id,
         "tracks": tracks,
     }
@@ -8668,22 +9204,85 @@ def get_series(show_title: str, user: User, conn: Db) -> dict[str, Any]:
     if not rows:
         raise HTTPException(status_code=404, detail="Series not found")
     items = annotate_media_items_with_user_state(conn, int(user["id"]), media_rows_to_dicts(rows))
+    for item in items:
+        item.pop("media_probe", None)
+        item.pop("processing_plan", None)
+        _enrich_progress_metrics(item)
     watched_items = [item for item in items if item.get("last_watched_at")]
     last_watched_episode = max(
         watched_items,
         key=lambda item: str(item.get("last_watched_at") or ""),
         default=None,
     )
+    watched_episode_count = sum(1 for item in items if item.get("progress_completed") or item.get("user_seen"))
+    ordered_for_next = sorted(
+        items,
+        key=lambda ep: (
+            1 if int(ep.get("season_number") or 0) == 0 else 0,
+            int(ep.get("season_number") or 0),
+            int(ep.get("episode_number") or 0),
+            int(ep.get("id") or 0),
+        ),
+    )
+    next_episode: dict[str, Any] | None = None
+    if last_watched_episode and not last_watched_episode.get("progress_completed"):
+        next_episode = last_watched_episode
+    elif last_watched_episode:
+        try:
+            idx = next(i for i, ep in enumerate(ordered_for_next) if int(ep["id"]) == int(last_watched_episode["id"]))
+            next_episode = next(
+                (ep for ep in ordered_for_next[idx + 1 :] if not ep.get("progress_completed")),
+                None,
+            )
+        except StopIteration:
+            next_episode = None
+    if next_episode is None:
+        next_episode = next((ep for ep in ordered_for_next if not ep.get("progress_completed")), ordered_for_next[0] if ordered_for_next else None)
+
+    next_episode_code = None
+    if next_episode:
+        s_num = next_episode.get("season_number")
+        e_num = next_episode.get("episode_number")
+        if s_num is not None and e_num is not None:
+            next_episode_code = f"S{int(s_num):02d}E{int(e_num):02d}"
+
     seasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    years: list[int] = []
+    ratings: list[float] = []
+    genres_seen: set[str] = set()
+    series_genres: list[str] = []
+    series_summary_text: str | None = None
     for item in items:
         seasons[int(item.get("season_number") or 0)].append(item)
+        if item.get("year"):
+            years.append(int(item["year"]))
+        score = item.get("audience_rating") or item.get("rating")
+        if score:
+            ratings.append(float(score))
+        if not series_summary_text and item.get("summary"):
+            series_summary_text = str(item["summary"])
+        for genre in item.get("genres") or []:
+            g_key = str(genre).strip().lower()
+            if g_key and g_key not in genres_seen:
+                genres_seen.add(g_key)
+                series_genres.append(str(genre).strip())
     art_media_id = next((item["id"] for item in items if item.get("art_path")), items[0]["id"])
     return {
         "show_title": show_title,
         "season_count": len(seasons),
         "episode_count": len(items),
+        "watched_episode_count": watched_episode_count,
+        "first_year": min(years) if years else None,
+        "last_year": max(years) if years else None,
+        "avg_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
+        "genres": series_genres[:5],
+        "summary": series_summary_text,
         "art_media_id": art_media_id,
         "last_watched_episode_id": last_watched_episode.get("id") if last_watched_episode else None,
+        "next_episode_id": next_episode.get("id") if next_episode else None,
+        "next_episode_code": next_episode_code,
+        "next_episode_title": (next_episode.get("episode_title") or next_episode.get("title")) if next_episode else None,
+        "next_episode_resuming": bool(next_episode and float(next_episode.get("progress_seconds") or 0) > 20 and not next_episode.get("progress_completed")),
         "playback_optimization_candidate": 1 if any(int(item.get("playback_optimization_candidate") or 0) for item in items) else 0,
         "playback_conversion": aggregate_playback_conversion_state(items),
         "seasons": [
@@ -8707,7 +9306,7 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Media not found")
     item = media_item_to_dict(row) or {}
     apply_user_media_state(item, media_state_rows(conn, int(user["id"]), [media_id]).get(media_id))
-    needs_audio_probe = item.get("kind") != "music" and not item.get("audio_tracks")
+    needs_audio_probe = item.get("kind") != "music" and row["audio_tracks"] is None
     if item.get("duration_seconds") is None or needs_audio_probe:
         updates = probe_media(Path(item["path"]))
         if updates:
@@ -8746,6 +9345,8 @@ def get_media(media_id: int, user: User, conn: Db) -> dict[str, Any]:
             if not optimization_reason:
                 item["playback_optimized_at"] = None
     apply_playback_conversion_state(item)
+    item.pop("media_probe", None)
+    item.pop("processing_plan", None)
     return item
 
 
@@ -8973,19 +9574,33 @@ def download_media(media_id: int, user: User, conn: Db) -> Response:
 
 
 @app.get("/api/media/{media_id}/art")
-def media_art(media_id: int, user: User, conn: Db) -> Response:
-    row = conn.execute("SELECT art_path FROM media WHERE id = ?", (media_id,)).fetchone()
+def media_art(media_id: int, request: Request, user: User, conn: Db) -> Response:
+    row = conn.execute("SELECT art_path, hls_version FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
+    cache_control = (
+        "private, max-age=31536000, immutable"
+        if request.query_params.get("v")
+        else "private, max-age=86400, stale-while-revalidate=604800"
+    )
     if row["art_path"]:
         imported_art = Path(row["art_path"])
         if imported_art.exists():
-            return FileResponse(imported_art, media_type=mimetypes.guess_type(imported_art.name)[0] or "image/jpeg")
+            return FileResponse(
+                imported_art,
+                media_type=mimetypes.guess_type(imported_art.name)[0] or "image/jpeg",
+                headers={"Cache-Control": cache_control},
+            )
     # Browsing only serves saved artwork. FFmpeg belongs to conversion workers.
-    for art_path in (hls.thumbnail_path(media_id), settings.art_dir / f"{media_id}-thumb.jpg"):
+    candidates: list[Path | None] = []
+    if row["hls_version"]:
+        candidates.append(hls.version_dir(media_id, str(row["hls_version"])) / "thumbnail.jpg")
+    candidates.append(hls.thumbnail_path(media_id))
+    candidates.append(settings.art_dir / f"{media_id}-thumb.jpg")
+    for art_path in candidates:
         if art_path and art_path.is_file():
-            return FileResponse(art_path, media_type="image/jpeg")
-    return PlainTextResponse("", status_code=204)
+            return FileResponse(art_path, media_type="image/jpeg", headers={"Cache-Control": cache_control})
+    return PlainTextResponse("", status_code=204, headers={"Cache-Control": "private, max-age=300"})
 
 
 
@@ -9052,7 +9667,10 @@ def get_subtitle(
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Subtitle not found")
-    body, media_type = subtitle_body(Path(row["path"]), offset_seconds=offset_seconds)
+    subtitle_path = Path(row["path"])
+    if not subtitle_path.is_file():
+        raise HTTPException(status_code=404, detail="Subtitle file not found")
+    body, media_type = subtitle_body(subtitle_path, offset_seconds=offset_seconds)
     return PlainTextResponse(body, media_type=media_type)
 
 
@@ -9157,6 +9775,7 @@ def worker_server_info(user: User) -> dict[str, Any]:
         "protocol_version": WORKER_PROTOCOL_VERSION,
         "volume_id": volume_id,
         "heartbeat_seconds": max(5, int(settings.worker_heartbeat_seconds)),
+        "publication_volume_id": (ensure_volume_identity(settings.publication_staging_root) if settings.publication_staging_root else None),
     }
 
 
@@ -9178,11 +9797,25 @@ def admin_conversion_workers(user: User, conn: Db) -> dict[str, Any]:
     return conversion_worker_snapshot(conn)
 
 
+PUBLICATION_ADMISSION_LOCK = threading.Lock()
+
+
 @app.post("/api/workers/conversions/claim")
 def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -> dict[str, Any]:
+    with PUBLICATION_ADMISSION_LOCK:
+        return _claim_worker_conversion(payload, user, conn)
+
+
+def _claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -> dict[str, Any]:
     require_worker_token(user)
     require_worker_protocol(payload.protocol_version)
-    register_conversion_worker(conn, payload, status="idle")
+    draining = bool(conn.execute("SELECT 1 FROM conversion_worker_drains WHERE worker_id=?", (payload.worker_id,)).fetchone())
+    register_conversion_worker(conn, payload, status="draining" if draining else "idle")
+    if draining:
+        return {"job": None, "retry_after_seconds": 5, "reason": "draining"}
+    use_ssd = bool(payload.ssd_publication and settings.publication_staging_root)
+    if use_ssd and not publication_queue.admission_available(settings, conn):
+        return {"job": None, "retry_after_seconds": 15, "reason": "publication_storage_budget"}
     expired = requeue_expired_jobs(conn)
     conn.commit()
     for stale in expired:
@@ -9203,6 +9836,8 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
     if not claimed:
         touch_conversion_worker(conn, payload.worker_id, status="idle")
         return {"job": None, "retry_after_seconds": 5}
+    if use_ssd:
+        publication_queue.reserve(settings, conn, claimed)
     media_id = int(claimed["media_id"])
     row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
@@ -9245,6 +9880,7 @@ def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -
     return {
         "job": {
             "media_id": media_id,
+            "publication_mode": "ssd" if use_ssd else "direct",
             "title": playback_conversion_title(item),
             "show_title": item.get("show_title"),
             "source_path": str(source),
@@ -9299,41 +9935,25 @@ def heartbeat_worker_conversion(
     )
     if not job:
         raise HTTPException(status_code=409, detail="Conversion lease is no longer valid")
+    if job.get("finalizing_at"):
+        progress = {**job["progress"], "detail": "Server is validating the uploaded package."}
     playback_conversion_job_update(
         media_id,
         status="running",
         source="remote",
-        detail=payload.detail or "Remote HLS packaging is running.",
-        current=payload.current,
-        total=payload.total,
-        percent=payload.percent,
-        overall_percent=payload.percent,
-        stage=payload.stage,
+        detail=progress.get("detail") or "Remote HLS packaging is running.",
+        current=progress.get("current"),
+        total=progress.get("total"),
+        percent=progress.get("percent"),
+        overall_percent=progress.get("percent"),
+        stage=progress.get("stage"),
         error="",
     )
     touch_conversion_worker(conn, payload.worker_id, status="working")
     return {"status": "ok", "cancel_requested": bool(job.get("cancel_requested"))}
 
 
-@app.post("/api/workers/conversions/{media_id}/complete")
-def complete_worker_conversion(
-    media_id: int,
-    payload: WorkerCompleteRequest,
-    user: User,
-    conn: Db,
-) -> dict[str, Any]:
-    require_worker_token(user)
-    if not re.fullmatch(r"[0-9a-f]{40}", payload.staging_id):
-        raise HTTPException(status_code=400, detail="Invalid staging identifier")
-    job = begin_finalization_job(
-        conn,
-        media_id,
-        worker_id=payload.worker_id,
-        lease_token=payload.lease_token,
-        finalization_seconds=max(15 * 60, int(settings.worker_lease_seconds) * 3),
-    )
-    if not job or job.get("staging_id") != payload.staging_id:
-        raise HTTPException(status_code=409, detail="Conversion lease or staging identifier is no longer valid")
+def validate_worker_publication(media_id: int, payload: WorkerCompleteRequest, conn: sqlite3.Connection):
     row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
@@ -9356,6 +9976,81 @@ def complete_worker_conversion(
     expected_version = hls.package_version(source, plan, version_context=version_context)
     if payload.version != expected_version:
         raise HTTPException(status_code=409, detail="Source or HLS plan changed while the job was running")
+    return row, plan
+
+
+@app.post("/api/workers/drain")
+def drain_conversion_worker(payload: WorkerDrainRequest, user: User, conn: Db):
+    require_worker_token(user)
+    if payload.draining:
+        conn.execute("INSERT OR REPLACE INTO conversion_worker_drains VALUES (?,?)", (payload.worker_id, "SSD queue rollout"))
+    else:
+        conn.execute("DELETE FROM conversion_worker_drains WHERE worker_id=?", (payload.worker_id,))
+    conn.commit()
+    return {"draining": payload.draining}
+
+
+@app.get("/api/workers/publications")
+def publication_status(user: User, conn: Db):
+    require_worker_token(user)
+    return publication_queue.queue_snapshot(conn)
+
+
+@app.post("/api/workers/conversions/{media_id}/stage")
+def stage_worker_conversion(media_id: int, payload: WorkerCompleteRequest, user: User, conn: Db):
+    require_worker_token(user)
+    if not settings.publication_staging_root:
+        raise HTTPException(status_code=409, detail="SSD publication is disabled")
+    validate_worker_publication(media_id, payload, conn)
+    try:
+        return publication_queue.enqueue(settings, conn, media_id, payload.model_dump(), hls)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/workers/publications/next")
+def next_staged_publication(user: User, conn: Db):
+    require_worker_token(user)
+    return {"job": publication_queue.next_publication(conn)}
+
+
+@app.post("/api/workers/publications/{media_id}/ack")
+def acknowledge_publication(media_id: int, payload: PublicationReceipt, user: User, conn: Db):
+    require_worker_token(user)
+    try:
+        return publication_queue.acknowledge(settings, conn, media_id, payload.staging_id,
+            payload.copy_seconds, payload.publish_seconds, cleanup_done=payload.ssd_cleaned)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/workers/publications/{media_id}/retry")
+def retry_publication(media_id: int, payload: PublicationReceipt, user: User, conn: Db):
+    require_worker_token(user)
+    publication_queue.retry(conn, media_id, payload.staging_id, payload.error)
+    return {"status": "queued"}
+
+
+@app.post("/api/workers/conversions/{media_id}/complete")
+def complete_worker_conversion(
+    media_id: int,
+    payload: WorkerCompleteRequest,
+    user: User,
+    conn: Db,
+) -> dict[str, Any]:
+    require_worker_token(user)
+    if not re.fullmatch(r"[0-9a-f]{40}", payload.staging_id):
+        raise HTTPException(status_code=400, detail="Invalid staging identifier")
+    job = begin_finalization_job(
+        conn,
+        media_id,
+        worker_id=payload.worker_id,
+        lease_token=payload.lease_token,
+        finalization_seconds=max(15 * 60, int(settings.worker_lease_seconds) * 3),
+    )
+    if not job or job.get("staging_id") != payload.staging_id:
+        raise HTTPException(status_code=409, detail="Conversion lease or staging identifier is no longer valid")
+    row, plan = validate_worker_publication(media_id, payload, conn)
     settings.remote_processing_dir.mkdir(parents=True, exist_ok=True)
     staging_root = (settings.remote_processing_dir / payload.staging_id).resolve()
     if staging_root.parent != settings.remote_processing_dir.resolve():
@@ -9405,6 +10100,12 @@ def complete_worker_conversion(
     ):
         conn.rollback()
         raise HTTPException(status_code=409, detail="Conversion lease expired during publication")
+    if payload.worker_id == publication_queue.PUBLISHER_ID:
+        # Publication owns the live lease; retain the encoder's attribution in
+        # completed conversion history and keep publisher timings in the outbox.
+        conn.execute("""UPDATE playback_conversion_jobs SET worker_id=(
+            SELECT original_worker_id FROM publication_queue p WHERE p.media_id=playback_conversion_jobs.media_id)
+            WHERE media_id=? AND EXISTS (SELECT 1 FROM publication_queue p WHERE p.media_id=playback_conversion_jobs.media_id)""", (media_id,))
     conn.commit()
     playback_conversion_job_update(
         media_id,
@@ -9570,6 +10271,7 @@ def _hls_asset_response(media_id: int, version: str, filename: str, conn: sqlite
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not target.is_file():
+        hls.invalidate_readiness(media_id, version)
         raise HTTPException(status_code=404, detail="HLS asset not found")
     if target.suffix == ".m3u8":
         media_type = "application/vnd.apple.mpegurl"
