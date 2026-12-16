@@ -36,16 +36,40 @@ def queue_snapshot(conn: sqlite3.Connection) -> dict:
             "pending": sum(r["state"] in ("queued", "publishing") for r in items)}
 
 
-def admission_available(settings, conn: sqlite3.Connection) -> bool:
+def admission_status(settings, conn: sqlite3.Connection) -> dict:
     root = staging_dir(settings).parent
     # Reclaim reservations only after the corresponding conversion lease ended.
     conn.execute("DELETE FROM publication_reservations WHERE NOT EXISTS (SELECT 1 FROM playback_conversion_jobs j WHERE j.media_id=publication_reservations.media_id AND j.staging_id=publication_reservations.staging_id AND j.status='running')")
-    reserved = conn.execute("SELECT COALESCE(SUM(reserved_bytes),0) FROM publication_reservations").fetchone()[0]
-    pending = conn.execute("SELECT COALESCE(SUM(output_bytes),0) FROM publication_queue WHERE state!='ready'").fetchone()[0]
-    reserve = settings.publication_reserve_gb * GIB
+    reserved = int(conn.execute("SELECT COALESCE(SUM(reserved_bytes),0) FROM publication_reservations").fetchone()[0] or 0)
+    pending = int(conn.execute("SELECT COALESCE(SUM(output_bytes),0) FROM publication_queue WHERE state!='ready'").fetchone()[0] or 0)
+    reserve_bytes = int(settings.publication_reserve_gb) * GIB
+    min_free_bytes = int(settings.publication_min_free_gb) * GIB
+    max_bytes = int(settings.publication_max_gb) * GIB
+    free_bytes = int(shutil.disk_usage(root).free)
+    required_free_bytes = min_free_bytes + reserved + reserve_bytes
+    projected_budget_bytes = pending + reserved + reserve_bytes
     conn.commit()
-    return (pending + reserved + reserve <= settings.publication_max_gb * GIB
-            and shutil.disk_usage(root).free >= (settings.publication_min_free_gb * GIB + reserved + reserve))
+    reason = None
+    if projected_budget_bytes > max_bytes:
+        reason = "publication_queue_budget_full"
+    elif free_bytes < required_free_bytes:
+        reason = "insufficient_free_space"
+    return {
+        "available": reason is None,
+        "reason": reason,
+        "free_bytes": free_bytes,
+        "required_free_bytes": required_free_bytes,
+        "min_free_bytes": min_free_bytes,
+        "reserve_bytes": reserve_bytes,
+        "reserved_bytes": reserved,
+        "pending_bytes": pending,
+        "max_bytes": max_bytes,
+        "staging_root": str(root),
+    }
+
+
+def admission_available(settings, conn: sqlite3.Connection) -> bool:
+    return bool(admission_status(settings, conn)["available"])
 
 
 def reserve(settings, conn: sqlite3.Connection, job: dict) -> None:

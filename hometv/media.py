@@ -21,7 +21,7 @@ import httpx
 from .config import Settings
 from .database import ensure_album_for_media, reconcile_music_albums
 
-VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m2ts"}
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m2ts", ".mts"}
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
 SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -200,7 +200,40 @@ MUSIC_CATEGORY_FOLDERS = {
     "soundtrack",
     "soundtracks",
 }
-MUSIC_LIBRARY_ROOTS = {"data", "downloads", "music", "movies", "tv", "plex"}
+DOWNLOAD_CATEGORY_DIRS = {
+    "movies",
+    "films",
+    "series",
+    "tv",
+    "tv-shows",
+    "anime",
+    "filmweb-backlog",
+    "music",
+    "_nvme",
+}
+DOWNLOAD_MOVIE_CATEGORY_DIRS = {"movies", "films", "filmweb-backlog"}
+IGNORED_DIRECTORY_NAMES = {
+    "#recycle",
+    "@eaDir",
+    ".migration-import-overlaps",
+    ".remote-processing",
+    ".Trash",
+    ".Trashes",
+}
+MUSIC_LIBRARY_ROOTS = {
+    "data",
+    "downloads",
+    "music",
+    "movies",
+    "tv",
+    "plex",
+    "series",
+    "filmweb-backlog",
+    "films",
+    "tv-shows",
+    "anime",
+    "_nvme",
+}
 MUSIC_DISC_FOLDER_RE = re.compile(r"^(?:cd|disc|disk)\s*[-_ ]?\s*0*\d{1,2}(?:\s*(?:[\[(].*[\])]|\b.*))?$", flags=re.I)
 VIDEO_RELEASE_MARKER_RE = re.compile(
     r"\b(?:1080p?|720p?|2160p?|4k|uhd|bluray|blu[-_. ]?ray|web[-_. ]?dl|webrip|hdtv|hdrip|dvdrip|"
@@ -238,16 +271,27 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def supported_media(path: Path) -> bool:
+def supported_media(path: Path, root: Path | None = None) -> bool:
     return (
-        not ignored_media_path(path)
+        not ignored_media_path(path, root=root)
         and path.suffix.lower() in VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
         and not auxiliary_media_path(path)
     )
 
 
-def ignored_media_path(path: Path) -> bool:
-    return path.name.startswith(".") or any(part.startswith("._") for part in path.parts)
+def ignored_media_path(path: Path, root: Path | None = None) -> bool:
+    if path.name.startswith(".") or any(
+        part.startswith("._") or part in IGNORED_DIRECTORY_NAMES for part in path.parts
+    ):
+        return True
+    if root is not None:
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return False
+        if any(part.startswith(".") or part in IGNORED_DIRECTORY_NAMES for part in relative.parts):
+            return True
+    return False
 
 
 def auxiliary_media_path(path: Path) -> bool:
@@ -271,13 +315,20 @@ def auxiliary_media_path(path: Path) -> bool:
     return False
 
 
-def media_kind_for_path(path: Path, default_kind: str = "movie") -> str:
+def media_kind_for_path(path: Path, default_kind: str = "movie", downloads_dir: Path | None = None) -> str:
     suffix = path.suffix.lower()
     if suffix in AUDIO_EXTENSIONS:
         return "music"
     if default_kind == "tv":
         return "tv"
     if default_kind == "download":
+        if downloads_dir is not None:
+            try:
+                relative = path.relative_to(downloads_dir)
+            except ValueError:
+                relative = None
+            if relative and len(relative.parts) >= 2 and relative.parts[0].lower() in DOWNLOAD_MOVIE_CATEGORY_DIRS:
+                return "movie"
         return "video"
     return "movie"
 
@@ -321,9 +372,24 @@ def generic_video_folder_name(value: str | None) -> bool:
     if not value:
         return True
     text = re.sub(r"[\s._-]+", " ", value).strip().lower()
-    return text in {"data", "downloads", "download", "movies", "movie", "tv", "video", "videos"} or bool(
-        re.fullmatch(r"season\s*\d{1,3}", text)
-    )
+    return text in {
+        "data",
+        "downloads",
+        "download",
+        "movies",
+        "movie",
+        "films",
+        "film",
+        "tv",
+        "tv shows",
+        "series",
+        "anime",
+        "music",
+        "filmweb backlog",
+        "nvme",
+        "video",
+        "videos",
+    } or bool(re.fullmatch(r"season\s*\d{1,3}", text))
 
 
 def video_title_key(value: str) -> str:
@@ -772,7 +838,7 @@ def parse_folder_episode(path: Path) -> dict[str, Any] | None:
     parent = path.parent
     season = re.fullmatch(r"(?:season|sezon|s)\s*(\d{1,2})", parent.name, flags=re.I)
     show_folder = parent.parent if season else parent
-    if show_folder.name.lower() in {"movies", "tv", "downloads", "videos", "seriale", "filmy"}:
+    if show_folder.name.lower() in ({"movies", "tv", "downloads", "videos", "seriale", "filmy"} | DOWNLOAD_CATEGORY_DIRS):
         return None
     show_title = grouped_episode_show_title(show_folder.name)
     if not show_title:
@@ -982,9 +1048,10 @@ def parse_media_file(
     library: str,
     default_kind: str,
     episode_hint: dict[str, Any] | None = None,
+    downloads_dir: Path | None = None,
 ) -> dict[str, Any]:
     title, year = clean_title(path.stem)
-    kind = media_kind_for_path(path, default_kind)
+    kind = media_kind_for_path(path, default_kind, downloads_dir=downloads_dir)
     episode = parse_episode_filename(path.stem) if path.suffix.lower() in VIDEO_EXTENSIONS else None
     episode = episode or parse_folder_episode(path) or episode_hint
     if episode:
@@ -1414,12 +1481,61 @@ def dedupe_media_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [best[key] for key in order]
 
 
+def _identical_media_file_keys(item: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """Return strong file-identity keys for duplicate copies of the same media file."""
+    size = int(item.get("size_bytes") or 0)
+    if size < 50 * 1024 * 1024:
+        return []
+    kind = str(item.get("kind") or "")
+    kind_bucket = "tv" if kind == "tv" else ("movie" if kind in MOVIE_LIKE_KINDS else "")
+    if not kind_bucket:
+        return []
+    keys: list[tuple[Any, ...]] = []
+    raw_path = str(item.get("path") or "")
+    if raw_path:
+        keys.append(("file-name-size", kind_bucket, Path(raw_path).name.casefold(), size))
+    fingerprint = str(item.get("source_fingerprint") or "").strip()
+    if fingerprint and ":" in fingerprint:
+        try:
+            fp_size, fp_time = (int(part) for part in fingerprint.split(":", 1))
+            if fp_size == size:
+                keys.append(("source-fingerprint", kind_bucket, fp_size, fp_time // 100))
+        except ValueError:
+            pass
+    return keys
+
+
 def mark_duplicate_media(conn: sqlite3.Connection) -> int:
     rows = conn.execute("SELECT * FROM media WHERE kind IN ('movie', 'video', 'tv')").fetchall()
     items = media_rows_to_dicts(rows)
-    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-    for item in items:
-        groups.setdefault(media_duplicate_key(item), []).append(item)
+    if not items:
+        return 0
+    parent = list(range(len(items)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        root_first, root_second = find(first), find(second)
+        if root_first != root_second:
+            parent[root_second] = root_first
+
+    key_owners: dict[tuple[Any, ...], int] = {}
+    for index, item in enumerate(items):
+        keys = [media_duplicate_key(item), *_identical_media_file_keys(item)]
+        for key in keys:
+            owner = key_owners.get(key)
+            if owner is None:
+                key_owners[key] = index
+            else:
+                union(owner, index)
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for index, item in enumerate(items):
+        groups.setdefault(find(index), []).append(item)
 
     desired_duplicates: dict[int, int] = {}
     marked = 0
@@ -1631,7 +1747,7 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
     now = utcnow()
     payload = sanitize_media_item(dict(item))
     existing = conn.execute("SELECT * FROM media WHERE path = ?", (payload["path"],)).fetchone()
-    fingerprint = str(payload.get("source_fingerprint") or "").strip()
+    fingerprint = str(payload.get("source_fingerprint") or payload.get("scan_fingerprint") or "").strip()
     if not existing and fingerprint:
         moved_candidates = conn.execute(
             """
@@ -1645,7 +1761,7 @@ def upsert_media(conn: sqlite3.Connection, item: dict[str, Any]) -> int:
         ).fetchall()
         missing_candidates = [
             row for row in moved_candidates
-            if source_fingerprints_match(row["source_fingerprint"], fingerprint)
+            if source_fingerprints_match(row["source_fingerprint"] or row["scan_fingerprint"], fingerprint)
             and not Path(str(row["path"])).exists()
         ]
         if len(missing_candidates) == 1:
@@ -1865,6 +1981,14 @@ def repair_catalog_metadata(
                 if title != next_item.get("title"):
                     next_item["title"] = title
                     next_item["sort_title"] = normalize_sort_title(title)
+            if (
+                next_item.get("kind") == "video"
+                and settings is not None
+                and path_is_relative_to(path, settings.downloads_dir)
+            ):
+                rel = path.relative_to(settings.downloads_dir)
+                if len(rel.parts) >= 2 and rel.parts[0].lower() in DOWNLOAD_MOVIE_CATEGORY_DIRS:
+                    next_item["kind"] = "movie"
         elif next_item.get("kind") == "tv":
             if tv_item_should_be_movie(next_item, settings):
                 movie_title = next_item.get("episode_title") or next_item.get("title") or Path(str(next_item.get("path") or "")).stem
@@ -1986,25 +2110,44 @@ class MediaScanner:
         changed_ids: set[int] = set()
         subtitles = 0
         report("pruning", "Removing ignored catalog entries")
-        pruned = prune_ignored_media(conn, progress=progress)
+        pruned = prune_ignored_media(conn, settings=self.settings, progress=progress)
         cached_media = {str(row["path"]): row for row in conn.execute("SELECT * FROM media")}
         known_subtitles: dict[int, set[str]] = {}
         for row in conn.execute("SELECT media_id, path FROM subtitles"):
             known_subtitles.setdefault(int(row["media_id"]), set()).add(str(row["path"]))
         directory_entries: dict[Path, list[Path]] = {}
         media_paths: list[tuple[str, str, Path]] = []
+        seen_paths: set[str] = set()
+        healthy_roots: list[Path] = []
         report("discovering", "Finding media files")
         for library, default_kind, root in self.settings.libraries:
             if not root.exists():
                 continue
             report("discovering", f"Reading {library}")
-            for dirpath, _, filenames in os.walk(root):
+            walk_errors = 0
+            root_saw_entries = False
+
+            def on_walk_error(_exc: OSError) -> None:
+                nonlocal walk_errors
+                walk_errors += 1
+
+            for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
+                dirnames[:] = [
+                    name
+                    for name in dirnames
+                    if not name.startswith(".") and name not in IGNORED_DIRECTORY_NAMES
+                ]
+                if dirnames or filenames:
+                    root_saw_entries = True
                 directory_entries[Path(dirpath)] = [Path(dirpath) / name for name in filenames]
                 for filename in filenames:
                     path = Path(dirpath) / filename
-                    if not supported_media(path):
+                    if not supported_media(path, root=root):
                         continue
+                    seen_paths.add(str(path))
                     media_paths.append((library, default_kind, path))
+            if walk_errors == 0 and root_saw_entries:
+                healthy_roots.append(root)
         episode_hints = infer_grouped_episode_hints([path for _, _, path in media_paths])
         total = len(media_paths)
         report("checking", "Checking for new or changed media", 0, total)
@@ -2033,6 +2176,10 @@ class MediaScanner:
                     parse_episode_filename(path.stem) or parse_folder_episode(path) or episode_hints.get(str(path))
                 ):
                     changed_ids.add(media_id)
+                elif existing["kind"] == "video" and path_is_relative_to(path, self.settings.downloads_dir):
+                    rel = path.relative_to(self.settings.downloads_dir)
+                    if len(rel.parts) >= 2 and rel.parts[0].lower() in DOWNLOAD_MOVIE_CATEGORY_DIRS:
+                        changed_ids.add(media_id)
                 subtitles += discover_subtitles(
                     conn, media_id, path, self.settings, directory_entries,
                     known_subtitles.setdefault(media_id, set()),
@@ -2043,7 +2190,13 @@ class MediaScanner:
                     report("checking", "Reusing unchanged media", index, total)
                 continue
             report("cataloging", f"{library}: {path.name}", index, total)
-            item = parse_media_file(path, library, default_kind, episode_hint=episode_hints.get(str(path)))
+            item = parse_media_file(
+                path,
+                library,
+                default_kind,
+                episode_hint=episode_hints.get(str(path)),
+                downloads_dir=self.settings.downloads_dir,
+            )
             item["scan_fingerprint"] = fingerprint
             if self.settings.probe_on_scan:
                 probe = probe_media(path)
@@ -2077,6 +2230,9 @@ class MediaScanner:
                 known_subtitles.setdefault(media_id, set()),
             )
             scanned += 1
+        if healthy_roots:
+            report("pruning", "Removing missing media entries")
+            pruned += prune_missing_media(conn, healthy_roots, seen_paths)
         report("repairing", "Repairing catalog metadata")
         scope = None if full else changed_ids
         repairs = repair_catalog_metadata(conn, self.settings, media_ids=scope)
@@ -2113,16 +2269,49 @@ class MediaScanner:
         }
 
 
-def prune_ignored_media(conn: sqlite3.Connection, progress: ScanProgressCallback | None = None) -> int:
+def prune_ignored_media(
+    conn: sqlite3.Connection,
+    settings: Settings | None = None,
+    progress: ScanProgressCallback | None = None,
+) -> int:
     rows = conn.execute("SELECT id, path FROM media").fetchall()
+    roots = [root for _, _, root in settings.libraries] if settings else []
     pruned = 0
     for index, row in enumerate(rows, start=1):
         if progress and (index == 1 or index % 25 == 0 or index == len(rows)):
             progress("pruning", "Checking existing catalog entries", index, len(rows))
         path = Path(row["path"])
-        if ignored_media_path(path) or auxiliary_media_path(path):
+        matched_root = next((root for root in roots if path_is_relative_to(path, root)), None)
+        if ignored_media_path(path, root=matched_root) or auxiliary_media_path(path):
             conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))
             pruned += 1
+    return pruned
+
+
+def prune_missing_media(
+    conn: sqlite3.Connection,
+    healthy_roots: list[Path],
+    seen_paths: set[str],
+) -> int:
+    """Delete catalog rows whose files vanished from a healthy, non-empty library root."""
+    if not healthy_roots:
+        return 0
+    rows = conn.execute("SELECT id, path FROM media").fetchall()
+    pruned = 0
+    for row in rows:
+        raw_path = str(row["path"])
+        if raw_path in seen_paths:
+            continue
+        path = Path(raw_path)
+        if not any(path_is_relative_to(path, root) for root in healthy_roots):
+            continue
+        try:
+            if path.exists():
+                continue
+        except OSError:
+            continue
+        conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))
+        pruned += 1
     return pruned
 
 

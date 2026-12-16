@@ -8,7 +8,7 @@ const structural = new Set([
   'HOME_TV_HOST', 'HOME_TV_PORT', 'HOME_TV_DATA_DIR', 'HOME_TV_TRANSCODE_DIR',
   'HOME_TV_MOVIES_DIR', 'HOME_TV_TV_DIR', 'HOME_TV_MUSIC_DIR',
   'HOME_TV_DOWNLOADS_DIR', 'HOME_TV_SUBTITLES_DIR',
-  'HOME_TV_PUBLICATION_STAGING_ROOT',
+  'HOME_TV_PUBLICATION_STAGING_ROOT', 'HOME_TV_SCAN_REQUEST_FILE',
 ]);
 if (!task || task.Vault?.Role !== 'home-tv-prod' || task.Vault.Env !== false || task.Vault.DisableFile !== true) {
   throw new Error('Refusing to deploy without the Home TV OpenBao workload role');

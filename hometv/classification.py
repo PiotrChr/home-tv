@@ -198,7 +198,7 @@ def classify_downloads(
     progress: Callable[[str, str | None, int | None, int | None], None] | None = None,
     media_ids: set[int] | None = None,
 ) -> dict[str, int]:
-    from .media import VIDEO_EXTENSIONS
+    from .media import DOWNLOAD_CATEGORY_DIRS, VIDEO_EXTENSIONS
 
     stats = {"ai_classified": 0, "ai_classification_requests": 0,
              "ai_classification_cached": 0, "ai_classification_skipped": 0,
@@ -215,8 +215,12 @@ def classify_downloads(
             continue
         if path.suffix.lower() not in VIDEO_EXTENSIONS or ".." in relative.parts:
             continue
-        group = settings.downloads_dir / relative.parts[0]
-        name = path.name if len(relative.parts) == 1 else path.relative_to(group).as_posix()
+        if len(relative.parts) >= 2 and relative.parts[0].lower() in DOWNLOAD_CATEGORY_DIRS:
+            group = settings.downloads_dir / relative.parts[0] / relative.parts[1]
+            name = path.name if len(relative.parts) == 2 else path.relative_to(group).as_posix()
+        else:
+            group = settings.downloads_dir / relative.parts[0]
+            name = path.name if len(relative.parts) == 1 else path.relative_to(group).as_posix()
         groups.setdefault(group, []).append((name, item))
     pending = [
         (group, sorted(entries)) for group, entries in groups.items()

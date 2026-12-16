@@ -10,6 +10,7 @@ import html
 import inspect
 import itertools
 import json
+import logging
 import mimetypes
 import os
 import queue
@@ -891,9 +892,80 @@ def playback_conversion_lease_reaper() -> None:
         time.sleep(interval)
 
 
+logger = logging.getLogger(__name__)
+SCAN_REQUEST_STOP: threading.Event | None = None
+PUBLICATION_BUDGET_WARN_LOCK = threading.Lock()
+LAST_PUBLICATION_BUDGET_WARN_AT = 0.0
+PUBLICATION_BUDGET_WARN_INTERVAL_SECONDS = 900.0
+
+
+def cleanup_sqlite_files(path: Path | None) -> None:
+    if path is None:
+        return
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        candidate.unlink(missing_ok=True)
+
+
+def cleanup_orphaned_scan_stage_files(data_dir: Path) -> int:
+    removed = 0
+    if not data_dir.is_dir():
+        return 0
+    for candidate in data_dir.glob("home-tv-scan-*.sqlite*"):
+        if candidate.is_file() or candidate.is_symlink():
+            try:
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _read_scan_request_marker(request_file: Path) -> tuple[int, str] | None:
+    try:
+        stat = request_file.stat()
+        content = request_file.read_text(encoding="utf-8", errors="replace").strip()[:256]
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, content)
+
+
+def scan_request_watcher(stop_event: threading.Event) -> None:
+    request_file = settings.scan_request_file
+    if request_file is None:
+        return
+    poll_seconds = max(1, int(settings.scan_request_poll_seconds))
+    debounce_seconds = max(0, int(settings.scan_request_debounce_seconds))
+    last_handled = _read_scan_request_marker(request_file)
+    pending_marker: tuple[int, str] | None = None
+    pending_since = 0.0
+    while not stop_event.wait(poll_seconds):
+        marker = _read_scan_request_marker(request_file)
+        if marker is None or marker == last_handled:
+            continue
+        now = time.monotonic()
+        if marker != pending_marker:
+            pending_marker = marker
+            pending_since = now
+            if debounce_seconds > 0:
+                continue
+        if now - pending_since < debounce_seconds:
+            continue
+        try:
+            start_scan_job(full=False)
+            last_handled = marker
+            pending_marker = None
+            logger.info("Triggered incremental library scan from %s", request_file)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                logger.warning("Scan request trigger failed: %s", exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Scan request trigger failed: %s", exc)
+
+
 def startup() -> None:
-    global EMAIL_DISPATCHER, TRANSCODE_VOLUME_ID
+    global EMAIL_DISPATCHER, SCAN_REQUEST_STOP, TRANSCODE_VOLUME_ID
     init_db(settings)
+    cleanup_orphaned_scan_stage_files(settings.data_dir)
     TRANSCODE_VOLUME_ID = ensure_volume_identity(settings.transcode_dir)
     initialize_backend_events_from_disk()
     with connect(settings.db_path) as conn:
@@ -937,10 +1009,21 @@ def startup() -> None:
         name="home-tv-hls-lease-reaper",
         daemon=True,
     ).start()
+    if settings.scan_request_file is not None:
+        SCAN_REQUEST_STOP = threading.Event()
+        threading.Thread(
+            target=scan_request_watcher,
+            args=(SCAN_REQUEST_STOP,),
+            name="home-tv-scan-request-watcher",
+            daemon=True,
+        ).start()
 
 
 def shutdown() -> None:
-    global EMAIL_DISPATCHER
+    global EMAIL_DISPATCHER, SCAN_REQUEST_STOP
+    if SCAN_REQUEST_STOP is not None:
+        SCAN_REQUEST_STOP.set()
+        SCAN_REQUEST_STOP = None
     if EMAIL_DISPATCHER:
         EMAIL_DISPATCHER.close()
         EMAIL_DISPATCHER = None
@@ -6672,7 +6755,13 @@ def conversion_worker_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
          ORDER BY updated_at DESC
         """
     ).fetchall()
-    return {"items": items, "active_jobs": rows_to_dicts(jobs)}
+    admission: dict[str, Any] | None = None
+    if settings.publication_staging_root is not None:
+        try:
+            admission = publication_queue.admission_status(settings, conn)
+        except Exception as exc:  # noqa: BLE001
+            admission = {"available": False, "reason": "staging_unavailable", "error": str(exc)}
+    return {"items": items, "active_jobs": rows_to_dicts(jobs), "publication_admission": admission}
 
 
 def health_check(name: str, status: str, detail: str, label: str | None = None) -> dict[str, str]:
@@ -6793,6 +6882,43 @@ def app_health_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "Failures present" if failed_conversions else "Operational",
     )
     worker_items = [local_worker_check, remote_worker_check, conversion_queue_check]
+    admission = remote_snapshot.get("publication_admission")
+    if isinstance(admission, dict):
+        if admission.get("available"):
+            free_gib = float(admission.get("free_bytes", 0)) / publication_queue.GIB
+            req_gib = float(admission.get("required_free_bytes", 0)) / publication_queue.GIB
+            worker_items.append(
+                health_check(
+                    "SSD publication queue",
+                    "healthy",
+                    f"{free_gib:.1f} GiB free on staging volume ({req_gib:.1f} GiB required to admit).",
+                    "Admitting",
+                )
+            )
+        elif admission.get("reason") == "staging_unavailable":
+            worker_items.append(
+                health_check(
+                    "SSD publication queue",
+                    "error",
+                    str(admission.get("error") or "SSD publication staging root is unavailable."),
+                    "Unavailable",
+                )
+            )
+        else:
+            free_gib = float(admission.get("free_bytes", 0)) / publication_queue.GIB
+            req_gib = float(admission.get("required_free_bytes", 0)) / publication_queue.GIB
+            worker_items.append(
+                health_check(
+                    "SSD publication queue",
+                    "warning",
+                    (
+                        f"Workers paused ({admission.get('reason')}): "
+                        f"{free_gib:.1f} GiB free on {admission.get('staging_root')} "
+                        f"({req_gib:.1f} GiB required)."
+                    ),
+                    "Paused (low space)",
+                )
+            )
     worker_items.extend(
         health_check(
             str(worker.get("display_name") or worker.get("worker_id") or "Remote worker"),
@@ -7184,11 +7310,11 @@ def rebind_moved_stage_media(
     for row in media_rows:
         stage_id = int(row["id"])
         stage_path = str(row["path"])
-        stage_fingerprint = str(row["source_fingerprint"] or "")
+        stage_fingerprint = str(row["source_fingerprint"] or row["scan_fingerprint"] or "")
         if not stage_fingerprint:
             continue
         live_row = live_conn.execute(
-            "SELECT id, path, source_fingerprint FROM media WHERE id = ?",
+            "SELECT id, path, source_fingerprint, scan_fingerprint FROM media WHERE id = ?",
             (stage_id,),
         ).fetchone()
         if not live_row:
@@ -7196,7 +7322,9 @@ def rebind_moved_stage_media(
         old_path = str(live_row["path"])
         if old_path == stage_path or old_path not in pruned_paths:
             continue
-        if not source_fingerprints_match(live_row["source_fingerprint"], stage_fingerprint):
+        if not source_fingerprints_match(
+            live_row["source_fingerprint"] or live_row["scan_fingerprint"], stage_fingerprint
+        ):
             continue
         path_owner = live_conn.execute("SELECT id FROM media WHERE path = ?", (stage_path,)).fetchone()
         if path_owner and int(path_owner["id"]) != stage_id:
@@ -7682,8 +7810,7 @@ def run_scan_job(job_id: str, full: bool = False) -> None:
         scan_job_update(job_id, status="error", step="error", detail=str(exc), error=str(exc))
         emit_backend_event("scan", "Scan failed", level="error", detail=str(exc), data={"job_id": job_id})
     finally:
-        if stage_path:
-            stage_path.unlink(missing_ok=True)
+        cleanup_sqlite_files(stage_path)
 
 
 def active_scan_job_locked() -> dict[str, Any] | None:
@@ -9800,6 +9927,30 @@ def admin_conversion_workers(user: User, conn: Db) -> dict[str, Any]:
 PUBLICATION_ADMISSION_LOCK = threading.Lock()
 
 
+def _warn_publication_storage_budget(admission: dict[str, Any], worker_id: str) -> None:
+    global LAST_PUBLICATION_BUDGET_WARN_AT
+    now = time.monotonic()
+    with PUBLICATION_BUDGET_WARN_LOCK:
+        if now - LAST_PUBLICATION_BUDGET_WARN_AT < PUBLICATION_BUDGET_WARN_INTERVAL_SECONDS:
+            return
+        LAST_PUBLICATION_BUDGET_WARN_AT = now
+    free_gib = float(admission.get("free_bytes", 0)) / publication_queue.GIB
+    req_gib = float(admission.get("required_free_bytes", 0)) / publication_queue.GIB
+    detail = (
+        f"SSD publication paused ({admission.get('reason')}): "
+        f"{free_gib:.1f} GiB free on {admission.get('staging_root')} "
+        f"({req_gib:.1f} GiB required). Worker {worker_id} could not claim work."
+    )
+    logger.warning(detail)
+    emit_backend_event(
+        "playback_conversion",
+        "SSD publication paused: insufficient staging space",
+        level="warning",
+        detail=detail,
+        data={"worker_id": worker_id, **admission},
+    )
+
+
 @app.post("/api/workers/conversions/claim")
 def claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) -> dict[str, Any]:
     with PUBLICATION_ADMISSION_LOCK:
@@ -9814,8 +9965,16 @@ def _claim_worker_conversion(payload: WorkerClaimRequest, user: User, conn: Db) 
     if draining:
         return {"job": None, "retry_after_seconds": 5, "reason": "draining"}
     use_ssd = bool(payload.ssd_publication and settings.publication_staging_root)
-    if use_ssd and not publication_queue.admission_available(settings, conn):
-        return {"job": None, "retry_after_seconds": 15, "reason": "publication_storage_budget"}
+    if use_ssd:
+        admission = publication_queue.admission_status(settings, conn)
+        if not admission["available"]:
+            _warn_publication_storage_budget(admission, payload.worker_id)
+            return {
+                "job": None,
+                "retry_after_seconds": 15,
+                "reason": "publication_storage_budget",
+                "publication_admission": admission,
+            }
     expired = requeue_expired_jobs(conn)
     conn.commit()
     for stale in expired:
