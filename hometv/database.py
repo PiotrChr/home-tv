@@ -208,6 +208,38 @@ CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_claim
 CREATE INDEX IF NOT EXISTS idx_playback_conversion_jobs_lease
   ON playback_conversion_jobs(status, lease_expires_at);
 
+CREATE TABLE IF NOT EXISTS publication_queue (
+  media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+  staging_id TEXT NOT NULL UNIQUE,
+  original_worker_id TEXT NOT NULL,
+  original_token_hash TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  output_bytes INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  retry_at REAL NOT NULL DEFAULT 0,
+  queued_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  copy_seconds REAL,
+  publish_seconds REAL
+);
+
+CREATE TABLE IF NOT EXISTS publication_reservations (
+  media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+  staging_id TEXT NOT NULL UNIQUE,
+  reserved_bytes INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_publication_queue_dispatch
+  ON publication_queue(state, retry_at, queued_at);
+
+CREATE TABLE IF NOT EXISTS conversion_worker_drains (
+  worker_id TEXT PRIMARY KEY,
+  reason TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS conversion_workers (
   worker_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -898,6 +930,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -32000")
+    conn.execute("PRAGMA mmap_size = 268435456")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
@@ -990,14 +1027,9 @@ def ensure_catalog_indexes(conn: sqlite3.Connection) -> None:
           ON media(kind, added_at DESC, id DESC)
           WHERE duplicate_of_id IS NULL;
 
-        DROP INDEX IF EXISTS idx_media_tv_show_episode_visible;
-
-        CREATE INDEX idx_media_tv_show_episode_visible
-          ON media(show_title, season_number, episode_number, sort_title COLLATE NOCASE, id)
-          WHERE kind = 'tv'
-            AND duplicate_of_id IS NULL
-            AND show_title IS NOT NULL
-            AND show_title != '';
+        CREATE INDEX IF NOT EXISTS idx_media_kind_album_visible
+          ON media(kind, album_id)
+          WHERE duplicate_of_id IS NULL;
 
         CREATE INDEX IF NOT EXISTS idx_media_movie_identity_visible
           ON media(lower(sort_title), year)
@@ -1009,8 +1041,38 @@ def ensure_catalog_indexes(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_user_notifications_user_ordered
           ON user_notifications(user_id, created_at DESC, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_user_media_progress_user_completed
+          ON user_media_progress(user_id, completed, last_watched_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_user_media_progress_media
+          ON user_media_progress(media_id);
+
+        CREATE INDEX IF NOT EXISTS idx_user_list_items_media
+          ON user_list_items(media_id);
+
+        CREATE INDEX IF NOT EXISTS idx_user_list_items_show
+          ON user_list_items(show_title);
+
+        CREATE INDEX IF NOT EXISTS idx_user_watch_events_media
+          ON user_watch_events(media_id);
+
+        CREATE INDEX IF NOT EXISTS idx_user_recommendations_media
+          ON user_recommendations(media_id);
         """
     )
+    tv_index_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_tv_show_episode_visible'"
+    ).fetchone()
+    expected_tv_index_sql = (
+        "CREATE INDEX idx_media_tv_show_episode_visible "
+        "ON media(show_title, season_number, episode_number, sort_title COLLATE NOCASE, id) "
+        "WHERE kind = 'tv' AND duplicate_of_id IS NULL AND show_title IS NOT NULL AND show_title != ''"
+    )
+    current_sql = " ".join(str(tv_index_row["sql"] or "").split()) if tv_index_row else ""
+    if current_sql != expected_tv_index_sql:
+        conn.execute("DROP INDEX IF EXISTS idx_media_tv_show_episode_visible")
+        conn.execute(expected_tv_index_sql)
 
 
 def ensure_user_api_token_columns(conn: sqlite3.Connection) -> None:

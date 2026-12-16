@@ -611,6 +611,11 @@ def test_finalization_extends_lease_and_protects_job_from_reaper(tmp_path: Path)
     assert finalizing and finalizing["finalizing_at"]
     assert finalizing["finalize_expires_at"] == finalizing["lease_expires_at"]
     assert datetime.fromisoformat(str(finalizing["lease_expires_at"])) > original_expiry
+    heartbeat = heartbeat_job(
+        conn, media_id, worker_id="mac", lease_token=claimed["lease_token"],
+        lease_seconds=120, progress={"stage": "uploading", "percent": 98},
+    )
+    assert heartbeat and heartbeat["progress"] == {"stage": "validating", "percent": 99.0}
     assert requeue_expired_jobs(
         conn,
         now=(original_expiry + timedelta(seconds=1)).isoformat(),

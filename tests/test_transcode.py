@@ -1040,6 +1040,45 @@ def test_validation_rejects_zero_target_duration(tmp_path) -> None:
         manager.validate_package(root, probe_streams=False)
 
 
+def test_validation_resolves_shared_segment_parents_once_and_rejects_escapes(tmp_path, monkeypatch):
+    root = tmp_path / "package"
+    video = root / "video"
+    video.mkdir(parents=True)
+    (root / "master.m3u8").write_text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nvideo/index.m3u8\n")
+    segments = [f"segment_{index:05}.m4s" for index in range(100)]
+    playlist = video / "index.m3u8"
+    prefix = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:4\n"
+    playlist.write_text(prefix + "\n".join(segments) + "\n#EXT-X-ENDLIST\n")
+    for name in segments:
+        (video / name).write_bytes(b"segment")
+    manager = HlsManager(DummySettings(tmp_path / "hls"))
+    original = Path.resolve
+    calls = []
+
+    def resolve(path, *args, **kwargs):
+        calls.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert manager.validate_package(root, probe_streams=False)["playlists"] == 2
+    assert len(calls) <= 5, "Each segment must not trigger a complete network path walk"
+
+    outside = tmp_path / "outside.m4s"
+    outside.write_bytes(b"outside")
+    playlist.write_text(prefix + "../../outside.m4s\n#EXT-X-ENDLIST\n")
+    with pytest.raises(RuntimeError, match="escapes its package root"):
+        manager.validate_package(root, probe_streams=False)
+
+    playlist.write_text(prefix + "linked.m4s\n#EXT-X-ENDLIST\n")
+    (video / "linked.m4s").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="escapes its package root"):
+        manager.validate_package(root, probe_streams=False)
+
+    (video / "linked.m4s").unlink()
+    (video / "linked.m4s").symlink_to(video / segments[0])
+    assert manager.validate_package(root, probe_streams=False)["playlists"] == 2
+
+
 def test_zero_mode_download_and_sidecar_are_packaged_with_cached_probe_and_plan(tmp_path):
     downloads = tmp_path / 'downloads'
     downloads.mkdir()

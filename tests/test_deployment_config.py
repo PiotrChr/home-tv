@@ -91,8 +91,8 @@ def test_ci_deploy_environment_contains_only_nomad_credential() -> None:
     assert "[skip ci]" in workflow
 
 
-@pytest.mark.parametrize("unsafe", [None, "role", "template", "environment", "storage"])
-def test_ci_changes_only_image_and_rejects_unsafe_jobs(tmp_path, unsafe) -> None:
+@pytest.mark.parametrize("case", ["legacy", "ssd", "role", "template", "environment", "storage", "ssd_storage", "ssd_limits"])
+def test_ci_changes_only_image_and_rejects_unsafe_jobs(tmp_path, case) -> None:
     paths = ["config/data/home-tv/prod/server"] + [
         "secret/data/home-tv/prod/" + name
         for name in ("session", "opensubtitles", "subdl", "omdb", "tmdb", "ai", "mail")
@@ -107,10 +107,15 @@ def test_ci_changes_only_image_and_rejects_unsafe_jobs(tmp_path, unsafe) -> None
     }
     group = {"Name": "home-tv", "Tasks": [task], "Volumes": {"transcodes": {"Source": "home_tv_transcodes"}}}
     document = {"Job": {"JobModifyIndex": 123, "TaskGroups": [group]}}
-    if unsafe == "role": task["Vault"]["Role"] = "other"
-    if unsafe == "template": task["Templates"] = []
-    if unsafe == "environment": task["Env"]["HOME_TV_SECRET_KEY"] = "legacy-value"
-    if unsafe == "storage": group["Volumes"] = {}
+    if case == "role": task["Vault"]["Role"] = "other"
+    if case == "template": task["Templates"] = []
+    if case == "environment": task["Env"]["HOME_TV_SECRET_KEY"] = "legacy-value"
+    if case == "storage": group["Volumes"] = {}
+    if case in {"ssd", "ssd_storage", "ssd_limits"}:
+        task["Env"]["HOME_TV_PUBLICATION_STAGING_ROOT"] = "/publication-ssd"
+        task["Config"]["volumes"] = ["/mnt/home-tv-bulk1/home-tv-publication-ssd:/publication-ssd"]
+    if case == "ssd_storage": task["Config"]["volumes"] = []
+    if case == "ssd_limits": task["Env"]["HOME_TV_PUBLICATION_MAX_GB"] = "500"
     original = copy.deepcopy(document)
     job_file = tmp_path / "job.json"
     job_file.write_text(json.dumps(document))
@@ -119,7 +124,7 @@ def test_ci_changes_only_image_and_rejects_unsafe_jobs(tmp_path, unsafe) -> None
         env=dict(os.environ, JOB_FILE=str(job_file), HOME_TV_IMAGE="registry/home-tv:next"),
         capture_output=True, text=True,
     )
-    if unsafe:
+    if case not in {"legacy", "ssd"}:
         assert result.returncode != 0
         assert json.loads(job_file.read_text()) == original
     else:

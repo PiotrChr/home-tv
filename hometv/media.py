@@ -1986,7 +1986,7 @@ class MediaScanner:
         changed_ids: set[int] = set()
         subtitles = 0
         report("pruning", "Removing ignored catalog entries")
-        pruned = prune_ignored_media(conn)
+        pruned = prune_ignored_media(conn, progress=progress)
         cached_media = {str(row["path"]): row for row in conn.execute("SELECT * FROM media")}
         known_subtitles: dict[int, set[str]] = {}
         for row in conn.execute("SELECT media_id, path FROM subtitles"):
@@ -2113,10 +2113,12 @@ class MediaScanner:
         }
 
 
-def prune_ignored_media(conn: sqlite3.Connection) -> int:
+def prune_ignored_media(conn: sqlite3.Connection, progress: ScanProgressCallback | None = None) -> int:
     rows = conn.execute("SELECT id, path FROM media").fetchall()
     pruned = 0
-    for row in rows:
+    for index, row in enumerate(rows, start=1):
+        if progress and (index == 1 or index % 25 == 0 or index == len(rows)):
+            progress("pruning", "Checking existing catalog entries", index, len(rows))
         path = Path(row["path"])
         if ignored_media_path(path) or auxiliary_media_path(path):
             conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))

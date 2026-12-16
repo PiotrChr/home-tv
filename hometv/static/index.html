@@ -2,24 +2,39 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#08090c" />
     <title>Home TV</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
     <link rel="stylesheet" href="/assets/styles.css?v={{ASSET_VERSION}}" />
   </head>
   <body>
     <main id="boot" class="boot-view" aria-label="Loading Home TV">
       <div class="boot-panel">
-        <span class="boot-mark">HT</span>
-        <span>Loading Home TV</span>
+        <span class="boot-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="none"><path d="M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18a1 1 0 0 0 0-1.69L9.54 5.98A.998.998 0 0 0 8 6.82z" fill="currentColor"/></svg>
+        </span>
+        <div class="boot-copy">
+          <strong>Home TV</strong>
+          <span>Loading Home TV</span>
+        </div>
       </div>
     </main>
 
     <main id="auth" class="auth-view hidden">
+      <div class="auth-ambient" aria-hidden="true"></div>
       <section class="auth-panel">
-        <div>
-          <p class="eyebrow">Home TV</p>
-          <h1 id="auth-title">Sign in</h1>
-          <p id="auth-subtitle" class="auth-subtitle">Use your Home TV account.</p>
+        <div class="auth-brand-header">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18a1 1 0 0 0 0-1.69L9.54 5.98A.998.998 0 0 0 8 6.82z" fill="currentColor"/></svg>
+          </span>
+          <div>
+            <p class="eyebrow">Home TV</p>
+            <h1 id="auth-title">Sign in</h1>
+            <p id="auth-subtitle" class="auth-subtitle">Use your Home TV account.</p>
+          </div>
         </div>
         <div class="auth-mode-switch hidden" role="tablist" aria-label="Authentication mode">
           <button id="auth-login-tab" type="button" class="active" role="tab" aria-selected="true">Sign in</button>
@@ -28,18 +43,23 @@
         <form id="auth-form" novalidate>
           <label>
             Username
-            <input id="username" autocomplete="username" required minlength="2" />
+            <input id="username" autocomplete="username" placeholder="Enter your username" required minlength="2" />
           </label>
           <label>
             Password
-            <input id="password" type="password" autocomplete="current-password" required minlength="8" />
+            <div class="password-input-wrap">
+              <input id="password" type="password" autocomplete="current-password" placeholder="Enter your password" required minlength="8" />
+              <button id="auth-password-toggle" class="icon-button password-toggle" type="button" aria-label="Show password" title="Show password">
+                <i data-lucide="eye"></i>
+              </button>
+            </div>
           </label>
           <label id="auth-email-row" class="hidden">
             Email
-            <input id="auth-email" type="email" autocomplete="email" maxlength="254" />
+            <input id="auth-email" type="email" autocomplete="email" maxlength="254" placeholder="you@example.com" />
             <small>Optional, but required for password recovery.</small>
           </label>
-          <button id="auth-submit" type="submit"><i data-lucide="log-in"></i><span>Sign in</span></button>
+          <button id="auth-submit" class="btn-accent" type="submit"><i data-lucide="log-in"></i><span>Sign in</span></button>
           <button id="forgot-password-open" class="link-button" type="button">Forgot password?</button>
           <p id="auth-error" class="error"></p>
         </form>
@@ -48,14 +68,14 @@
             Username or email
             <input id="forgot-password-identifier" autocomplete="username" required maxlength="254" />
           </label>
-          <button type="submit"><i data-lucide="mail"></i><span>Send reset link</span></button>
+          <button class="btn-accent" type="submit"><i data-lucide="mail"></i><span>Send reset link</span></button>
           <button id="forgot-password-back" class="link-button" type="button">Back to sign in</button>
           <p id="forgot-password-status" class="auth-subtitle" aria-live="polite"></p>
         </form>
         <form id="reset-password-form" class="hidden" novalidate>
           <label>New password<input id="reset-password-new" type="password" minlength="8" maxlength="256" autocomplete="new-password" required /></label>
           <label>Confirm password<input id="reset-password-confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required /></label>
-          <button type="submit"><i data-lucide="key-round"></i><span>Reset password</span></button>
+          <button class="btn-accent" type="submit"><i data-lucide="key-round"></i><span>Reset password</span></button>
           <p id="reset-password-status" class="auth-subtitle" aria-live="polite"></p>
         </form>
       </section>
@@ -64,31 +84,61 @@
     <main id="app" class="app-shell hidden">
       <aside class="sidebar">
         <div class="brand">
-          <span id="brand-mark" class="brand-mark">HT</span>
-          <div>
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18a1 1 0 0 0 0-1.69L9.54 5.98A.998.998 0 0 0 8 6.82z" fill="currentColor"/></svg>
+          </span>
+          <div class="brand-copy">
             <strong>Home TV</strong>
-            <small id="signed-in"></small>
           </div>
           <button id="sidebar-toggle" class="icon-button sidebar-toggle" type="button" data-tooltip="Collapse sidebar" title="Collapse sidebar" aria-label="Collapse sidebar">
             <i data-lucide="panel-left-close"></i>
           </button>
         </div>
-        <nav>
-          <div class="nav-section nav-primary">
+        <nav aria-label="Primary navigation">
+          <div class="nav-section nav-library">
             <button class="nav active" data-view="dashboard" data-count-key="dashboard" data-tooltip="Dashboard overview" title="Dashboard overview">
-              <i data-lucide="layout-dashboard"></i><span>Dashboard</span><small class="nav-count hidden"></small>
+              <i data-lucide="home"></i><span>Dashboard</span><small class="nav-count hidden"></small>
             </button>
+            <button class="nav" data-kind="movie" data-count-key="movies" data-tooltip="Movies in your library" title="Movies in your library">
+              <i data-lucide="clapperboard"></i><span>Movies</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="series" data-count-key="series" data-tooltip="Series grouped by show" title="Series grouped by show">
+              <i data-lucide="tv"></i><span>Series</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-kind="music" data-count-key="music" data-tooltip="Songs and albums" title="Songs and albums">
+              <i data-lucide="music"></i><span>Music</span><small class="nav-count hidden"></small>
+            </button>
+            <button id="iptv-nav" class="nav hidden" data-view="iptv" data-count-key="iptv" data-tooltip="Live public and configured IPTV channels" title="Live public and configured IPTV channels">
+              <i data-lucide="radio"></i><span>Live TV</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="catalog" data-count-key="catalog" data-tooltip="Browse filters and tags" title="Browse filters and tags">
+              <i data-lucide="layout-grid"></i><span>Catalog</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="lists" data-count-key="lists" data-tooltip="Watchlists and playlists" title="Watchlists and playlists">
+              <i data-lucide="bookmark"></i><span>Lists</span><small class="nav-count hidden"></small>
+            </button>
+            <button class="nav" data-view="people" data-count-key="people" data-tooltip="Friends and recommendations" title="Friends and recommendations">
+              <i data-lucide="users"></i><span>People</span><small class="nav-count hidden"></small>
+            </button>
+            <button id="sidebar-resume" class="nav resume-nav hidden" type="button" data-tooltip="Resume the current item" title="Resume the current item">
+              <i data-lucide="circle-play"></i><span>Resume</span>
+            </button>
+          </div>
+          <div class="nav-section nav-primary">
             <button class="nav" data-view="settings" data-tooltip="User preferences" title="User preferences">
               <i data-lucide="settings"></i><span>Settings</span>
             </button>
+          </div>
+          <div class="nav-section nav-admin" data-admin-only="true">
+            <p class="nav-section-label">Admin</p>
             <button class="nav" data-view="metrics" data-admin-only="true" data-tooltip="App metrics" title="App metrics">
-              <i data-lucide="chart-no-axes-combined"></i><span>Metrics</span>
+              <i data-lucide="bar-chart-3"></i><span>Metrics</span>
             </button>
             <button class="nav" data-view="health" data-admin-only="true" data-tooltip="System health" title="System health">
               <i data-lucide="heart-pulse"></i><span>Health</span>
             </button>
             <button class="nav" data-view="events" data-admin-only="true" data-tooltip="Backend events" title="Backend events">
-              <i data-lucide="square-terminal"></i><span>Events</span>
+              <i data-lucide="terminal"></i><span>Events</span>
             </button>
             <button class="nav" data-view="feedback" data-count-key="feedback" data-admin-only="true" data-tooltip="User feedback" title="User feedback">
               <i data-lucide="message-square-warning"></i><span>Feedback</span><small class="nav-count hidden"></small>
@@ -99,39 +149,20 @@
             <button class="nav" data-view="downloads" data-count-key="downloads" data-admin-only="true" data-tooltip="Direct URL imports" title="Direct URL imports">
               <i data-lucide="download"></i><span>Imports</span><small class="nav-count hidden"></small>
             </button>
-            <button id="sidebar-resume" class="nav resume-nav hidden" type="button" data-tooltip="Resume the current item" title="Resume the current item">
-              <i data-lucide="circle-play"></i><span>Resume</span>
-            </button>
-          </div>
-          <div class="nav-section nav-library">
-            <button class="nav" data-kind="movie" data-count-key="movies" data-tooltip="Movies in your library" title="Movies in your library">
-              <i data-lucide="film"></i><span>Movies</span><small class="nav-count hidden"></small>
-            </button>
-            <button class="nav" data-view="series" data-count-key="series" data-tooltip="Series grouped by show" title="Series grouped by show">
-              <i data-lucide="tv"></i><span>Series</span><small class="nav-count hidden"></small>
-            </button>
-            <button id="iptv-nav" class="nav hidden" data-view="iptv" data-count-key="iptv" data-tooltip="Live public and configured IPTV channels" title="Live public and configured IPTV channels">
-              <i data-lucide="radio-tower"></i><span>Live TV</span><small class="nav-count hidden"></small>
-            </button>
-            <button class="nav" data-kind="music" data-count-key="music" data-tooltip="Songs and albums" title="Songs and albums">
-              <i data-lucide="music"></i><span>Music</span><small class="nav-count hidden"></small>
-            </button>
-            <button class="nav" data-view="catalog" data-count-key="catalog" data-tooltip="Browse filters and tags" title="Browse filters and tags">
-              <i data-lucide="tags"></i><span>Catalog</span><small class="nav-count hidden"></small>
-            </button>
-            <button class="nav" data-view="lists" data-count-key="lists" data-tooltip="Watchlists and playlists" title="Watchlists and playlists">
-              <i data-lucide="list-checks"></i><span>Lists</span><small class="nav-count hidden"></small>
-            </button>
-            <button class="nav" data-view="people" data-count-key="people" data-tooltip="Friends and recommendations" title="Friends and recommendations">
-              <i data-lucide="users"></i><span>People</span><small class="nav-count hidden"></small>
-            </button>
           </div>
         </nav>
+        <button id="sidebar-user-chip" class="sidebar-user" type="button" data-tooltip="User preferences" title="User preferences">
+          <span id="brand-mark" class="brand-mark">HT</span>
+          <span class="sidebar-user-copy">
+            <strong id="signed-in"></strong>
+            <small class="sidebar-user-status"><span class="online-dot"></span>Online</small>
+          </span>
+        </button>
       </aside>
 
       <section class="content">
         <header class="topbar">
-          <div>
+          <div class="topbar-heading">
             <h2 id="view-title">Dashboard</h2>
             <p id="status-line"></p>
           </div>
@@ -139,12 +170,14 @@
             <div class="global-search" role="search">
               <label class="search">
                 <i data-lucide="search"></i>
-                <input id="search" placeholder="Search" autocomplete="off" aria-controls="global-search-panel" aria-expanded="false" />
+                <input id="search" placeholder="Search..." autocomplete="off" aria-controls="global-search-panel" aria-expanded="false" />
+                <button id="search-clear" class="icon-button search-clear hidden" type="button" aria-label="Clear search" title="Clear search"><i data-lucide="x"></i></button>
+                <kbd class="search-kbd" aria-hidden="true">⌘K</kbd>
               </label>
               <section id="global-search-panel" class="global-search-panel hidden" aria-label="Search results"></section>
             </div>
             <button id="scan" class="icon-button topbar-icon-action" type="button" data-tooltip="Scan new or changed media" title="Scan new or changed media" aria-label="Scan new or changed media">
-              <i data-lucide="scan-line"></i>
+              <i data-lucide="refresh-cw"></i>
             </button>
             <button id="feedback-open" class="icon-button topbar-icon-action" type="button" data-tooltip="Leave feedback" title="Leave feedback" aria-label="Leave feedback">
               <i data-lucide="message-square-plus"></i>
@@ -158,6 +191,17 @@
             </button>
           </div>
         </header>
+        <section id="library-scan-status" class="library-scan-status hidden" aria-label="Library scan status" aria-live="polite">
+          <div class="scan-status-heading">
+            <span class="scan-status-dot" aria-hidden="true"></span>
+            <strong id="library-scan-title">Scanning libraries</strong>
+            <span id="library-scan-elapsed"></span>
+            <button id="library-scan-dismiss" class="icon-button" type="button" aria-label="Dismiss scan result" hidden><i data-lucide="x"></i></button>
+          </div>
+          <p id="library-scan-detail"></p>
+          <progress id="library-scan-progress" max="100" aria-label="Current scan stage progress"></progress>
+          <small id="library-scan-note">Library counts update when the scan finishes.</small>
+        </section>
         <section id="notification-panel" class="notification-panel hidden" aria-label="Notifications">
           <div class="notification-heading">
             <div>
@@ -176,54 +220,125 @@
         </div>
 
         <section id="dashboard-view">
-          <div id="dashboard-summary" class="catalog-summary dashboard-metrics"></div>
+          <section id="dashboard-hero" class="dashboard-hero hidden" aria-label="Featured title"></section>
+
           <section id="resume-section" class="dashboard-section hidden">
             <div class="section-heading">
               <h3>Now playing</h3>
             </div>
             <div id="resume-card"></div>
           </section>
+
           <div class="dashboard-rails">
-            <section class="dashboard-section dashboard-rail">
+            <section class="dashboard-section dashboard-rail continue-rail-section">
               <div class="section-heading">
-                <h3>Recently watched</h3>
+                <div class="section-heading-copy">
+                  <h3>Recently watched</h3>
+                </div>
+                <div class="rail-scroll-controls">
+                  <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="continue-grid" data-dir="-1" aria-label="Scroll left"><i data-lucide="chevron-left"></i></button>
+                  <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="continue-grid" data-dir="1" aria-label="Scroll right"><i data-lucide="chevron-right"></i></button>
+                </div>
               </div>
               <div class="dashboard-rail-body media-rail-body">
-                <div id="continue-grid" class="media-rail"></div>
+                <div id="continue-grid" class="media-rail continue-cinema-rail"></div>
                 <div id="continue-empty" class="empty compact-empty hidden">No watch history yet.</div>
               </div>
             </section>
-            <section class="dashboard-section dashboard-rail">
+
+            <section class="dashboard-section dashboard-rail movies-rail-section">
               <div class="section-heading">
-                <h3>New movies</h3>
-                <button id="new-movies-link" type="button"><i data-lucide="calendar-days"></i><span>Last 7 days</span></button>
+                <div class="section-heading-copy">
+                  <h3 id="new-movies-heading">New movies</h3>
+                </div>
+                <div class="section-heading-actions">
+                  <button id="new-movies-link" class="ghost-link-btn" type="button"><span>Last 7 days</span><i data-lucide="chevron-right"></i></button>
+                  <div class="rail-scroll-controls">
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="new-movies-grid" data-dir="-1" aria-label="Scroll left"><i data-lucide="chevron-left"></i></button>
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="new-movies-grid" data-dir="1" aria-label="Scroll right"><i data-lucide="chevron-right"></i></button>
+                  </div>
+                </div>
               </div>
               <div class="dashboard-rail-body media-rail-body">
-                <div id="new-movies-grid" class="media-rail"></div>
+                <div id="new-movies-grid" class="media-rail poster-cinema-rail"></div>
                 <div id="new-movies-empty" class="empty compact-empty hidden">No new movies in the last week.</div>
               </div>
             </section>
-            <section class="dashboard-section dashboard-rail dashboard-lists-section">
-              <div class="section-heading list-heading">
-                <h3>My lists</h3>
-                <form id="dashboard-list-form" class="inline-create">
-                  <input id="dashboard-list-name" placeholder="New list" maxlength="80" aria-label="New list name" />
-                  <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
-                </form>
+
+            <section id="dashboard-series-section" class="dashboard-section dashboard-rail series-rail-section hidden">
+              <div class="section-heading">
+                <div class="section-heading-copy">
+                  <h3>Series</h3>
+                </div>
+                <div class="section-heading-actions">
+                  <button id="dashboard-series-all" class="ghost-link-btn" type="button"><span>View all</span><i data-lucide="chevron-right"></i></button>
+                  <div class="rail-scroll-controls">
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="dashboard-series-grid" data-dir="-1" aria-label="Scroll left"><i data-lucide="chevron-left"></i></button>
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="dashboard-series-grid" data-dir="1" aria-label="Scroll right"><i data-lucide="chevron-right"></i></button>
+                  </div>
+                </div>
               </div>
-              <div class="dashboard-rail-body">
-                <div id="dashboard-lists" class="list-summary-grid"></div>
-                <div id="dashboard-lists-empty" class="empty compact-empty hidden">No lists yet.</div>
+              <div class="dashboard-rail-body media-rail-body">
+                <div id="dashboard-series-grid" class="media-rail poster-cinema-rail"></div>
               </div>
             </section>
+
+            <section id="dashboard-music-section" class="dashboard-section dashboard-rail music-rail-section hidden">
+              <div class="section-heading">
+                <div class="section-heading-copy">
+                  <h3>Music</h3>
+                </div>
+                <div class="section-heading-actions">
+                  <button id="dashboard-music-all" class="ghost-link-btn" type="button"><span>View all</span><i data-lucide="chevron-right"></i></button>
+                  <div class="rail-scroll-controls">
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="dashboard-music-grid" data-dir="-1" aria-label="Scroll left"><i data-lucide="chevron-left"></i></button>
+                    <button type="button" class="icon-button rail-scroll-btn" data-rail-scroll="dashboard-music-grid" data-dir="1" aria-label="Scroll right"><i data-lucide="chevron-right"></i></button>
+                  </div>
+                </div>
+              </div>
+              <div class="dashboard-rail-body media-rail-body">
+                <div id="dashboard-music-grid" class="media-rail album-cinema-rail"></div>
+              </div>
+            </section>
+
+            <div class="dashboard-bottom-grid">
+              <section id="dashboard-ai-spotlight" class="dashboard-section ai-spotlight-panel hidden">
+                <div class="ai-spotlight-header">
+                  <span class="ai-spark-badge"><i data-lucide="sparkles"></i><span>Made for Tonight</span></span>
+                  <h3>Personal picks from your library</h3>
+                  <p>Tailored to your watch history, lists, and taste notes.</p>
+                </div>
+                <div class="ai-spotlight-actions">
+                  <button type="button" class="btn-accent" id="dashboard-ai-movie"><i data-lucide="clapperboard"></i><span>Pick a Movie</span></button>
+                  <button type="button" class="btn-glass" id="dashboard-ai-series"><i data-lucide="tv"></i><span>Pick a Series</span></button>
+                  <button type="button" class="btn-glass" id="dashboard-ai-music"><i data-lucide="music"></i><span>AI Playlist</span></button>
+                </div>
+              </section>
+
+              <section class="dashboard-section dashboard-rail dashboard-lists-section">
+                <div class="section-heading list-heading">
+                  <h3>My lists</h3>
+                  <form id="dashboard-list-form" class="inline-create">
+                    <input id="dashboard-list-name" placeholder="New list" maxlength="80" aria-label="New list name" />
+                    <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
+                  </form>
+                </div>
+                <div class="dashboard-rail-body">
+                  <div id="dashboard-lists" class="list-summary-grid"></div>
+                  <div id="dashboard-lists-empty" class="empty compact-empty hidden">No lists yet.</div>
+                </div>
+              </section>
+            </div>
           </div>
+
+          <div id="dashboard-summary" class="catalog-summary dashboard-metrics"></div>
         </section>
 
         <section id="library-view">
           <div id="active-filters" class="active-filters hidden"></div>
           <div id="library-list-controls" class="list-controls hidden"></div>
           <div class="library-layout">
-            <div>
+            <div class="library-main-col">
               <section id="music-playlists" class="music-playlists hidden"></section>
               <div id="grid" class="media-grid"></div>
               <div id="empty" class="empty hidden">No media found.</div>
@@ -285,7 +400,7 @@
                 <option value="watching">Watching</option>
                 <option value="listening">Listening</option>
               </select>
-              <button type="submit"><i data-lucide="plus"></i><span>Create</span></button>
+              <button class="btn-accent" type="submit"><i data-lucide="plus"></i><span>Create</span></button>
             </form>
           </section>
           <div class="lists-page-layout">
@@ -355,7 +470,7 @@
                   <div class="profile-avatar-actions">
                     <input id="settings-avatar-input" class="hidden-file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
                     <button id="settings-avatar-upload" type="button"><i data-lucide="upload"></i><span>Upload avatar</span></button>
-                    <button id="settings-avatar-clear" class="icon-button" type="button" data-tooltip="Remove avatar" title="Remove avatar" aria-label="Remove avatar"><i data-lucide="trash-2"></i></button>
+                    <button id="settings-avatar-clear" class="icon-button danger-button" type="button" data-tooltip="Remove avatar" title="Remove avatar" aria-label="Remove avatar"><i data-lucide="trash-2"></i></button>
                   </div>
                 </div>
               </div>
@@ -410,7 +525,7 @@
                   <small>Used by AI recommendations for music picks.</small>
                 </span>
                 <textarea id="settings-music-taste" maxlength="6000" placeholder="Artists, albums, genres, moods, eras, energy, things to avoid..."></textarea>
-                <button id="settings-save-taste" type="button"><i data-lucide="sparkles"></i><span>Save taste</span></button>
+                <button id="settings-save-taste" class="btn-accent" type="button"><i data-lucide="sparkles"></i><span>Save taste</span></button>
               </label>
               <p id="settings-status" class="subtitle-search-state"></p>
             </section>
@@ -442,7 +557,7 @@
                     <option value="30">30 days</option>
                   </select>
                 </label>
-                <button type="submit"><i data-lucide="user-plus"></i><span>Create invite link</span></button>
+                <button class="btn-accent" type="submit"><i data-lucide="user-plus"></i><span>Create invite link</span></button>
               </form>
               <label id="invitation-link-row" class="hidden">
                 <span>Copy this link and share it privately. It is shown only once.</span>
@@ -651,7 +766,7 @@
         </section>
 
         <section id="series-view" class="series-view hidden">
-          <div>
+          <div class="series-browser-col">
             <div id="series-list-controls" class="list-controls hidden"></div>
             <div id="series-grid" class="media-grid"></div>
             <div id="series-empty" class="empty hidden">No series found.</div>
@@ -679,7 +794,7 @@
               Filename
               <input id="download-filename" />
             </label>
-            <button type="submit"><i data-lucide="download"></i><span>Import</span></button>
+            <button class="btn-accent" type="submit"><i data-lucide="download"></i><span>Import</span></button>
           </form>
           <p class="policy">Direct HTTP(S) imports only. Magnet and torrent inputs are blocked.</p>
           <div id="downloads-list" class="downloads-list"></div>
@@ -707,7 +822,7 @@
         <p id="feedback-status" class="section-subtitle"></p>
         <div class="dialog-actions">
           <button type="button" id="feedback-cancel"><span>Cancel</span></button>
-          <button type="submit"><i data-lucide="send"></i><span>Submit</span></button>
+          <button class="btn-accent" type="submit"><i data-lucide="send"></i><span>Submit</span></button>
         </div>
       </form>
     </dialog>
@@ -734,7 +849,7 @@
           <small id="mini-player-meta"></small>
         </button>
         <div class="mini-player-actions">
-          <button id="mini-player-restore-control" class="icon-button" type="button" title="Restore player" aria-label="Restore player"><i data-lucide="maximize"></i></button>
+          <button id="mini-player-restore-control" class="icon-button" type="button" title="Restore player" aria-label="Restore player"><i data-lucide="maximize-2"></i></button>
           <button id="mini-player-play" class="icon-button" type="button" title="Play or pause" aria-label="Play or pause"><i data-lucide="play"></i></button>
           <button id="mini-player-close" class="icon-button" type="button" title="Stop playback" aria-label="Stop playback"><i data-lucide="x"></i></button>
         </div>
@@ -749,11 +864,13 @@
       <div class="player-layout">
         <section class="player-main">
           <div class="player-heading">
-            <div>
+            <div class="player-heading-copy">
               <h3 id="player-title"></h3>
               <p id="player-meta"></p>
             </div>
             <div class="player-heading-actions">
+              <button id="toggle-player-drawer" class="icon-button" type="button" title="Toggle info drawer" aria-label="Toggle info drawer" aria-pressed="true"><i data-lucide="panel-right-close"></i></button>
+              <button id="minimize-player" class="icon-button" type="button" title="Mini player" aria-label="Mini player"><i data-lucide="picture-in-picture-2"></i></button>
               <div id="player-action-menu"></div>
               <button id="close-player" class="icon-button" aria-label="Close"><i data-lucide="x"></i></button>
             </div>
@@ -788,7 +905,8 @@
               </div>
               <div class="custom-player-tools">
                 <button id="bar-subtitles" type="button" class="icon-button hidden" title="Turn subtitles on" aria-label="Turn subtitles on" aria-pressed="false"><i data-lucide="captions-off"></i></button>
-                <i data-lucide="volume-2"></i>
+                <button id="bar-speed" type="button" class="speed-pill-btn" title="Playback speed" aria-label="Playback speed">1×</button>
+                <button id="bar-mute" type="button" class="icon-button" title="Mute or unmute" aria-label="Mute or unmute"><i data-lucide="volume-2"></i></button>
                 <input id="bar-volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
                 <button id="bar-fullscreen" type="button" class="icon-button" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
               </div>
@@ -808,6 +926,7 @@
           <div id="metadata-panel" class="metadata-panel"></div>
           <div id="music-queue-panel" class="music-queue-panel hidden"></div>
           <div id="subtitle-sidebar" class="subtitle-sidebar">
+            <p class="drawer-section-label">Playback settings</p>
             <label id="audio-track-control" class="subtitle-sidebar-button audio-track-control hidden">
               <span class="subtitle-sidebar-icon"><i data-lucide="languages"></i></span>
               <span class="subtitle-sidebar-copy">
@@ -865,7 +984,7 @@
                   Languages
                   <input id="subtitle-languages" placeholder="en,pl" />
                 </label>
-                <button type="submit"><i data-lucide="search"></i><span>Search</span></button>
+                <button class="btn-accent" type="submit"><i data-lucide="search"></i><span>Search</span></button>
               </form>
               <div id="subtitle-search-state" class="subtitle-search-state"></div>
               <div id="subtitle-results"></div>
@@ -898,7 +1017,7 @@
               <option value="listening">Listening</option>
             </select>
           </label>
-          <button type="submit"><i data-lucide="plus"></i><span>Create and add</span></button>
+          <button class="btn-accent" type="submit"><i data-lucide="plus"></i><span>Create and add</span></button>
         </form>
         <p id="list-dialog-status" class="subtitle-search-state"></p>
       </div>
@@ -924,7 +1043,7 @@
         <div id="recommend-friends" class="list-options"></div>
         <div class="dialog-footer-actions">
           <span id="recommend-selection-summary" class="muted">No recipients selected.</span>
-          <button id="send-recommendations" type="button"><i data-lucide="send"></i><span>Send</span></button>
+          <button id="send-recommendations" class="btn-accent" type="button"><i data-lucide="send"></i><span>Send</span></button>
         </div>
         <p id="recommend-dialog-status" class="subtitle-search-state"></p>
       </div>
@@ -949,7 +1068,7 @@
           <button id="ai-recommend-next" type="button" disabled><i data-lucide="skip-forward"></i><span>Next</span></button>
           <button id="ai-recommend-watched" type="button" disabled><i data-lucide="eye"></i><span>Watched</span></button>
           <button id="ai-recommend-refine" type="button"><i data-lucide="sparkles"></i><span>Refine</span></button>
-          <button id="ai-recommend-open" type="button" disabled><i data-lucide="play"></i><span>Play</span></button>
+          <button id="ai-recommend-open" class="btn-accent" type="button" disabled><i data-lucide="play"></i><span>Play</span></button>
         </div>
       </div>
     </dialog>
@@ -978,7 +1097,7 @@
         <div class="dialog-footer-actions ai-recommend-actions">
           <span id="ai-list-status" class="muted"></span>
           <button id="ai-list-generate" type="button"><i data-lucide="sparkles"></i><span>Generate</span></button>
-          <button id="ai-list-create" type="button" disabled><i data-lucide="check"></i><span>Create playlist</span></button>
+          <button id="ai-list-create" class="btn-accent" type="button" disabled><i data-lucide="check"></i><span>Create playlist</span></button>
         </div>
       </div>
     </dialog>

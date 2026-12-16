@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import re
@@ -34,6 +35,50 @@ def srt_to_vtt(text: str) -> str:
         if "-->" in line:
             line = line.replace(",", ".")
         output.append(line)
+    return "\n".join(output)
+
+
+def _ass_time_to_vtt(value: str) -> str | None:
+    match = re.fullmatch(r"\s*(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*", value or "")
+    if not match:
+        return None
+    hours, minutes, seconds, frac = match.groups()
+    millis = int(frac.ljust(3, "0")[:3])
+    return f"{int(hours):02d}:{int(minutes):02d}:{int(seconds):02d}.{millis:03d}"
+
+
+def ass_to_vtt(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    output = ["WEBVTT", ""]
+    start_idx, end_idx, text_idx = 1, 2, 9
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("format:"):
+            fields = [part.strip().lower() for part in line.split(":", 1)[1].split(",")]
+            if "start" in fields and "end" in fields and "text" in fields:
+                start_idx = fields.index("start")
+                end_idx = fields.index("end")
+                text_idx = fields.index("text")
+            continue
+        if not line.lower().startswith("dialogue:"):
+            continue
+        payload = line.split(":", 1)[1].lstrip()
+        parts = payload.split(",", text_idx)
+        if len(parts) <= text_idx:
+            continue
+        start = _ass_time_to_vtt(parts[start_idx])
+        end = _ass_time_to_vtt(parts[end_idx])
+        if not start or not end:
+            continue
+        body = re.sub(r"\{[^}]*\}", "", parts[text_idx])
+        body = body.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
+        if not body:
+            continue
+        output.append(f"{start} --> {end}")
+        output.append(body)
+        output.append("")
     return "\n".join(output)
 
 
@@ -183,8 +228,17 @@ def subtitle_download_count(value: Any) -> int:
         return 0
 
 
-def rank_subtitle_items(context: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def rank_subtitle_items(
+    context: dict[str, Any],
+    items: list[dict[str, Any]],
+    languages: list[str] | None = None,
+) -> list[dict[str, Any]]:
     context_tokens = subtitle_context_tokens(context)
+    lang_priority = {
+        str(lang).strip().lower(): index
+        for index, lang in enumerate(languages or [])
+        if str(lang).strip()
+    }
     ranked: list[dict[str, Any]] = []
     for item in items:
         release_tokens = subtitle_match_tokens(item.get("release"))
@@ -209,6 +263,9 @@ def rank_subtitle_items(context: dict[str, Any], items: list[dict[str, Any]]) ->
         downloads = subtitle_download_count(item.get("downloads"))
         if downloads > 0:
             score += min(18, int(math.log10(downloads + 1) * 5))
+        item_lang = str(item.get("language") or "").strip().lower().split("-", 1)[0]
+        if lang_priority and item_lang in lang_priority:
+            score += max(0, 6 - lang_priority[item_lang] * 2)
         if overlap and not reasons:
             reasons.append("title overlap")
         next_item = dict(item)
@@ -219,23 +276,27 @@ def rank_subtitle_items(context: dict[str, Any], items: list[dict[str, Any]]) ->
     ranked.sort(
         key=lambda item: (
             -int(item.get("match_score") or 0),
+            lang_priority.get(str(item.get("language") or "").strip().lower().split("-", 1)[0], 99),
             not bool(item.get("from_trusted")),
             -subtitle_download_count(item.get("downloads")),
             str(item.get("provider_label") or item.get("provider") or ""),
             str(item.get("release") or ""),
         )
     )
-    if ranked:
+    if ranked and (int(ranked[0].get("match_score") or 0) > 0 or subtitle_download_count(ranked[0].get("downloads")) > 0):
         ranked[0]["best_match"] = True
     return ranked
 
 
 def subtitle_body(path: Path, offset_seconds: float = 0.0) -> tuple[str, str]:
     text = decode_subtitle_bytes(path.read_bytes())
-    if path.suffix.lower() == ".vtt":
+    suffix = path.suffix.lower()
+    if suffix == ".vtt":
         return shifted_vtt_body(text, offset_seconds), "text/vtt; charset=utf-8"
-    if path.suffix.lower() == ".srt":
+    if suffix == ".srt":
         return shifted_vtt_body(srt_to_vtt(text), offset_seconds), "text/vtt; charset=utf-8"
+    if suffix in {".ass", ".ssa"}:
+        return shifted_vtt_body(ass_to_vtt(text), offset_seconds), "text/vtt; charset=utf-8"
     return text, "text/plain; charset=utf-8"
 
 
@@ -309,6 +370,14 @@ class OpenSubtitlesClient:
                 headers=self._headers(),
                 params=params,
             )
+            if response.status_code == 401 and self._token:
+                self._token = None
+                await self._ensure_login()
+                response = await client.get(
+                    f"{self._base_url}/subtitles",
+                    headers=self._headers(),
+                    params=params,
+                )
             response.raise_for_status()
             data = response.json()
         results: list[dict[str, Any]] = []
@@ -345,6 +414,14 @@ class OpenSubtitlesClient:
                 headers=self._headers(),
                 json={"file_id": int(file_id)},
             )
+            if response.status_code == 401 and self._token:
+                self._token = None
+                await self._ensure_login()
+                response = await client.post(
+                    f"{self._base_url}/download",
+                    headers=self._headers(),
+                    json={"file_id": int(file_id)},
+                )
             response.raise_for_status()
             data = response.json()
             link = data.get("link")
@@ -465,14 +542,18 @@ class SubtitleProviderManager:
     async def search(self, context: dict[str, Any], languages: list[str]) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
-        for provider in self.providers:
-            if not provider.configured:
-                continue
-            try:
-                items.extend(await provider.search(context, languages))
-            except Exception as exc:  # noqa: BLE001 - provider-specific errors are returned to the UI.
-                errors.append({"provider": provider.name, "detail": str(exc)})
-        items = rank_subtitle_items(context, items)
+        configured_providers = [provider for provider in self.providers if provider.configured]
+        if configured_providers:
+            outcomes = await asyncio.gather(
+                *(provider.search(context, languages) for provider in configured_providers),
+                return_exceptions=True,
+            )
+            for provider, outcome in zip(configured_providers, outcomes):
+                if isinstance(outcome, Exception):
+                    errors.append({"provider": provider.name, "detail": str(outcome)})
+                else:
+                    items.extend(outcome)
+        items = rank_subtitle_items(context, items, languages=languages)
         return {"items": items[:50], "providers": self.status(), "errors": errors}
 
     async def download(self, provider_name: str, file_id: str) -> SubtitleDownload:

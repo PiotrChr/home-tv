@@ -270,6 +270,19 @@ mapping, scratch free space, TLS, credentials, and the shared publication
 volume identity. Registered workers, versions, capabilities, last contact, and
 active jobs are visible to admins in Settings → Conversion workers.
 
+For the on-demand worker on the development MacBook, managed by Nomad, use:
+
+```bash
+make worker-nomad-up
+make worker-nomad-status
+make worker-nomad-logs
+make worker-nomad-down
+```
+
+The `home-tv-worker-macbook` job provides two CPU conversion slots and defaults
+to zero allocations. The infrastructure setup and operational notes are in
+`nas-server/resources/docs/HomeTVMacBookWorker.md`.
+
 ### NVIDIA GPU workers and scheduling preference
 
 Use `--video-encoder nvenc` (or `HOME_TV_WORKER_VIDEO_ENCODER=nvenc`) on a

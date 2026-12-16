@@ -555,7 +555,15 @@ def channel_by_id(channel_id: str) -> dict[str, Any] | None:
         return dict(channel) if channel else None
 
 
-def _prune_proxy_targets(now: float) -> None:
+_LAST_PROXY_PRUNE = 0.0
+_PROXY_PRUNE_INTERVAL_SECONDS = 30.0
+
+
+def _prune_proxy_targets(now: float, *, force: bool = False) -> None:
+    global _LAST_PROXY_PRUNE
+    if not force and len(_PROXY_TARGETS) < MAX_PROXY_TARGETS and now - _LAST_PROXY_PRUNE < _PROXY_PRUNE_INTERVAL_SECONDS:
+        return
+    _LAST_PROXY_PRUNE = now
     expired = [key for key, target in _PROXY_TARGETS.items() if target.expires_at <= now]
     for key in expired:
         _PROXY_TARGETS.pop(key, None)
@@ -575,9 +583,11 @@ def register_proxy_target(url: str, allow_private_hosts: bool) -> str:
 def proxy_target(token: str) -> ProxyTarget | None:
     now = time.time()
     with _CACHE_LOCK:
-        _prune_proxy_targets(now)
         target = _PROXY_TARGETS.get(token)
         if not target:
+            return None
+        if target.expires_at <= now:
+            _PROXY_TARGETS.pop(token, None)
             return None
         target.expires_at = now + PROXY_TARGET_TTL_SECONDS
         return ProxyTarget(target.url, target.allow_private_hosts, target.expires_at)

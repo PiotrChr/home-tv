@@ -8,6 +8,7 @@ const structural = new Set([
   'HOME_TV_HOST', 'HOME_TV_PORT', 'HOME_TV_DATA_DIR', 'HOME_TV_TRANSCODE_DIR',
   'HOME_TV_MOVIES_DIR', 'HOME_TV_TV_DIR', 'HOME_TV_MUSIC_DIR',
   'HOME_TV_DOWNLOADS_DIR', 'HOME_TV_SUBTITLES_DIR',
+  'HOME_TV_PUBLICATION_STAGING_ROOT',
 ]);
 if (!task || task.Vault?.Role !== 'home-tv-prod' || task.Vault.Env !== false || task.Vault.DisableFile !== true) {
   throw new Error('Refusing to deploy without the Home TV OpenBao workload role');
@@ -20,6 +21,11 @@ for (const path of ['config/data/home-tv/prod/server', ...['session', 'opensubti
 }
 if (Object.keys(task.Env ?? {}).some(name => !structural.has(name))) {
   throw new Error('Refusing to deploy a job with application settings outside OpenBao');
+}
+if (task.Env?.HOME_TV_PUBLICATION_STAGING_ROOT &&
+    (task.Env.HOME_TV_PUBLICATION_STAGING_ROOT !== '/publication-ssd' ||
+     !task.Config?.volumes?.includes('/mnt/home-tv-bulk1/home-tv-publication-ssd:/publication-ssd'))) {
+  throw new Error('Refusing to deploy without the declared SSD publication mount');
 }
 if (group.Volumes?.transcodes?.Source !== 'home_tv_transcodes' ||
     !task.VolumeMounts?.some(item => item.Volume === 'transcodes' && item.Destination === '/transcodes') ||

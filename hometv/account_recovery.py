@@ -78,7 +78,8 @@ def action_token_row(
 
 
 def _url(settings: Settings, path: str, token: str) -> str:
-    return f"{settings.public_url}{path}?token={token}"
+    separator = "&" if "?" in path else "?"
+    return f"{settings.public_url}{path}{separator}token={token}"
 
 
 def enqueue_verification_email(

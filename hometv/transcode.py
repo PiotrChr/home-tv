@@ -1334,18 +1334,39 @@ class HlsManager:
                     )
         playlists = [master]
         visited: set[Path] = set()
+        # A worker renames its completed copy into staging before publication.
+        # Resolve each immutable parent once, rather than walking the same NAS
+        # path for every segment and resolving the package root twice per file.
+        resolved_root = root.resolve()
+        resolved_parents: dict[Path, Path] = {}
         while playlists:
             playlist = playlists.pop()
             if playlist in visited:
                 continue
             visited.add(playlist)
             for reference in self._playlist_references(playlist):
-                target = (playlist.parent / reference).resolve()
+                unresolved = playlist.parent / reference
+                parent = unresolved.parent
+                if parent not in resolved_parents:
+                    resolved_parents[parent] = parent.resolve()
+                target = resolved_parents[parent] / unresolved.name
                 try:
-                    target.relative_to(root.resolve())
+                    target.relative_to(resolved_root)
                 except ValueError as exc:
                     raise RuntimeError(f"HLS playlist escapes its package root: {reference}") from exc
-                if not target.is_file() or target.stat().st_size <= 0:
+                try:
+                    metadata = target.lstat()
+                    if stat.S_ISLNK(metadata.st_mode):
+                        target = target.resolve()
+                        try:
+                            target.relative_to(resolved_root)
+                        except ValueError as exc:
+                            raise RuntimeError(f"HLS playlist escapes its package root: {reference}") from exc
+                        metadata = target.stat()
+                    valid = stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
+                except OSError:
+                    valid = False
+                if not valid:
                     raise RuntimeError(f"HLS playlist references missing or empty asset: {target.relative_to(root)}")
                 if target.suffix == ".m3u8":
                     playlists.append(target)
